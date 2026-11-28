@@ -4,6 +4,7 @@
 
 ## 1.7.18
 
+- Creating RSA keys no longer waits for on-the-spot key generation.
 - Remote attestation picks the attestation identity matching the key algorithm again, so RSA and EC are signed separately.
 - Panel colours and copy polished; keybox repair text now covers Traditional Chinese, Japanese, Korean and Russian.
 - SOTER records with an abnormal timestamp show "time unavailable" instead of 1971.
