@@ -31,6 +31,59 @@ use std::vec::Vec;
 /// Smallest allowed public exponent.
 const MIN_RSA_EXPONENT: RsaExponent = RsaExponent(3);
 
+// ---- RSA 钥匙预生成池 ------------------------------------------------------
+//
+// 纯 Rust 的 `rsa` 素数搜索慢（2048 位一次几十到几百毫秒），建钥匙时会明显
+// 卡。AOSP 那边快是因为走 C 的 `RSA_generate_key_ex`；我们这套工具链交叉编译
+// 不了 OpenSSL，所以把生成挪到后台线程预先做好，请求直接取现成的。
+//
+// 只缓存默认参数（2048 位、指数 65537）；其它组合照旧现场生成。
+const POOL_TARGET: usize = 4;
+
+fn pool() -> &'static std::sync::Mutex<std::collections::VecDeque<RsaPrivateKey>> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<RsaPrivateKey>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        // 第一次用到时起一个补货线程：池里少于 POOL_TARGET 就再生成一把。
+        std::thread::Builder::new()
+            .name("rsa-pool".to_string())
+            .spawn(|| loop {
+                let need = {
+                    let q = pool().lock().unwrap_or_else(|e| e.into_inner());
+                    q.len() < POOL_TARGET
+                };
+                if need {
+                    let mut rng = OsRng;
+                    let exp = rsa::BigUint::from_bytes_be(&65537u32.to_be_bytes());
+                    if let Ok(key) = RsaPrivateKey::new_with_exp(&mut rng, 2048, &exp) {
+                        let mut q = pool().lock().unwrap_or_else(|e| e.into_inner());
+                        if q.len() < POOL_TARGET {
+                            q.push_back(key);
+                        }
+                    }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            })
+            .ok();
+        std::sync::Mutex::new(std::collections::VecDeque::new())
+    })
+}
+
+/// 启动时调一次：把补货线程拉起来，第一笔 RSA 建钥不用等生成。
+pub fn warm_rsa_pool() {
+    let _ = pool();
+}
+
+/// 从池里取一把默认参数的钥匙；池空就返回 None（调用方现场生成）。
+fn take_pooled(size: usize, exponent: &rsa::BigUint) -> Option<RsaPrivateKey> {
+    if size != 2048 || exponent != &rsa::BigUint::from_bytes_be(&65537u32.to_be_bytes()) {
+        return None;
+    }
+    let mut q = pool().lock().unwrap_or_else(|e| e.into_inner());
+    q.pop_front()
+}
+
 /// [`crypto::Rsa`] implementation based on RustCrypto `rsa`.
 #[derive(Default)]
 pub struct OmmegaRsa {
@@ -62,13 +115,16 @@ impl crypto::Rsa for OmmegaRsa {
         }
         let mut rng = rand_core::OsRng;
         let exp = rsa::BigUint::from_bytes_be(&pub_exponent.0.to_be_bytes());
-        let rsa_key =
-            RsaPrivateKey::new_with_exp(&mut rng, key_size.0 as usize, &exp).map_err(|e| {
+        let size = key_size.0 as usize;
+        let rsa_key = match take_pooled(size, &exp) {
+            Some(key) => key,
+            None => RsaPrivateKey::new_with_exp(&mut rng, size, &exp).map_err(|e| {
                 km_err!(
                     UnknownError,
                     "failed to generate RSA key size {key_size:?}: {e:?}"
                 )
-            })?;
+            })?,
+        };
         let asn1_data = rsa_key
             .to_pkcs1_der()
             .map_err(|e| km_err!(UnknownError, "failed to serialize RSA key: {e:?}"))?
