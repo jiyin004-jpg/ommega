@@ -330,6 +330,34 @@ impl Db {
         }
     }
 
+    /// 随便挑一条能用的身份（`active = 1`），但**限定同算法**。
+    ///
+    /// 叶子必须由同算法钥匙签发：RSA 叶子不拿 EC 钥匙签。这台设备自己没存这种
+    /// 算法的身份时，直接复用库里同算法的另一条（自动采集的优先）；真没有才由
+    /// 调用方现铸 —— 铸了只为不混算法，不是为了新身份。
+    pub fn get_any_usable_identity_for_algorithm(
+        &self,
+        algorithm: &str,
+    ) -> anyhow::Result<Option<DeviceIdentity>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<mysql::Row> = conn.exec(
+            "SELECT device_id, algorithm, certificate_chain_pem, private_key_pem_cipher,
+                    active, machine_id, created_at
+             FROM device_server_identity WHERE active = 1 AND algorithm = :algorithm
+             ORDER BY (machine_id LIKE 'auto%') DESC, created_at DESC, device_id LIMIT 1",
+            params! { "algorithm" => algorithm },
+        )?;
+        match rows.into_iter().next() {
+            Some(r) => {
+                let mut d = Self::device_identity_from_row(r)?;
+                d.private_key_pem_cipher =
+                    crate::crypto::decrypt_private_pem(&d.private_key_pem_cipher);
+                Ok(Some(d))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// 按链上标的级别挑一条能用的身份（`want_strongbox` = 要 StrongBox 那份）。
     /// 级别对不上的一律不能顶：库里同时有 TEE 和 StrongBox 时，TEE 请求会拿到
     /// `O=StrongBox` 的链。没标级别的链（软件链 / 自签链 / 老 keybox）排在最后，
@@ -382,22 +410,24 @@ impl Db {
         Ok(None)
     }
 
-    /// 取一台设备任意一条 `active = 1` 的身份，不按算法过滤。
-    /// `ORDER BY` 不能省：一台设备可能按算法存着好几行（EC 一行、RSA 一行），
-    /// 没有排序时 `LIMIT 1` 取哪行由存储引擎决定，EC 和 RSA 两次认证会取到不同身份，
-    /// 链的签发者就不一样 —— 检测方报 `hardware.attestation.algorithm_differential`。
-    /// 按 algorithm 定序后两条算法永远落在同一行（一行身份能同时铸 EC 与 RSA 叶子）。
+    /// 取一台设备的一条 `active = 1` 身份，**优先请求的算法**。
+    ///
+    /// 一台设备可能按算法存着好几行（EC 一行、RSA 一行）。排序要按「是不是请求的
+    /// 那种算法」打头，否则 `LIMIT 1` 会永远落在 `ec` 上，RSA 叶子就只能拿 EC 钥匙
+    /// 签 —— 那就是跨算法签发，可被直接看出来。同算法优先、定序固定，两条算法
+    /// 各自拿自己那一行。
     pub fn get_any_device_identity(
         &self,
         device_id: &str,
+        prefer_algorithm: &str,
     ) -> anyhow::Result<Option<DeviceIdentity>> {
         let mut conn = self.conn()?;
         let rows: Vec<mysql::Row> = conn.exec(
             "SELECT device_id, algorithm, certificate_chain_pem, private_key_pem_cipher,
                     active, machine_id, created_at
              FROM device_server_identity WHERE device_id = :device_id AND active = 1
-             ORDER BY algorithm, created_at LIMIT 1",
-            params! { "device_id" => device_id },
+             ORDER BY (algorithm = :prefer) DESC, algorithm, created_at LIMIT 1",
+            params! { "device_id" => device_id, "prefer" => prefer_algorithm },
         )?;
         match rows.into_iter().next() {
             Some(r) => {

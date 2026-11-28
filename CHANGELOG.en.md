@@ -4,6 +4,7 @@
 
 ## 1.7.18
 
+- Remote attestation picks the attestation identity matching the key algorithm again, so RSA and EC are signed separately.
 - Panel colours and copy polished; keybox repair text now covers Traditional Chinese, Japanese, Korean and Russian.
 - SOTER records with an abnormal timestamp show "time unavailable" instead of 1971.
 - The panel supports a light theme with a one-tap switch in the header.

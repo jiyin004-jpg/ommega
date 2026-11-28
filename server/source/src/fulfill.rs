@@ -526,16 +526,47 @@ impl Fulfill {
             .flatten()
     }
 
-    /// 按设备 id 找一份存下的身份：先不挑算法（一台设备的 EC / RSA 共用一份身份），
-    /// 再退到指定算法那条（处理整台设备的行都不 active 的情况）。
+    /// 按设备 id 找一份存下的身份，**先按请求的算法挑**。
+    ///
+    /// 厂商 keybox 里 EC / RSA 各一把；RKP 的钥匙本身只带一种算法，所以请求另一种
+    /// 算法时只能用同一把（正常形态，不新铸）。挑选顺序：本设备同算法 → 库里同算法
+    /// → 本设备另一种算法（复用）。
     fn identity_for_id(&self, device_id: &str, algorithm: &str) -> Option<DeviceIdentity> {
         let db = self.db.as_ref()?;
-        if let Some(id) = db.get_any_device_identity(device_id).ok().flatten() {
-            return Some(id);
-        }
-        db.get_device_identity_by_id(device_id, algorithm)
+        if let Some(id) = db
+            .get_device_identity_by_id(device_id, algorithm)
             .ok()
             .flatten()
+        {
+            return Some(id);
+        }
+        // 同算法那一行没有：先复用库里同算法的其它身份（自动采集的优先）。
+        if let Some(id) = db
+            .get_any_usable_identity_for_algorithm(algorithm)
+            .ok()
+            .flatten()
+        {
+            tracing::info!(
+                "server_keybox: device={device_id} 没有 {algorithm} 身份，复用 {} 的同算法身份（machine_id={}）",
+                id.device_id,
+                id.machine_id
+            );
+            return Some(id);
+        }
+        // 库里一条同算法的都没有：复用这台设备另一种算法的那把（跨算法允许，
+        // RKP 密钥本身就只带一种算法，两种叶子用同一把是正常的）。不现铸。
+        let fallback = db
+            .get_any_device_identity(device_id, algorithm)
+            .ok()
+            .flatten();
+        if let Some(id) = fallback.as_ref() {
+            tracing::info!(
+                "server_keybox: device={device_id} 没有 {algorithm} 身份，复用另一种算法的那把（algorithm={}, machine_id={}）",
+                id.algorithm,
+                id.machine_id
+            );
+        }
+        fallback
     }
 
     /// Parse the A-side `device_attest_context` object into AttestationParams.
