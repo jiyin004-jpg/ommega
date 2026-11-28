@@ -12,19 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pure-Rust implementation of HMAC (replaces BoringSSL; RustCrypto `hmac`).
-//! Also provides HKDF via the default `impl<T: Hmac> Hkdf for T`.
+//! HMAC backed by OpenSSL.
+//!
+//! 同时提供 HKDF —— `kmr_common` 里对 `impl<T: Hmac> Hkdf for T` 有默认实现，
+//! 所以 HKDF 也跟着走同一条 HMAC 路径。
 
-use hmac::{Hmac, Mac as _};
 use kmr_common::{crypto, crypto::OpaqueOr, explicit, km_err, try_to_vec, Error};
 use kmr_wire::keymint::Digest;
-use md5::Md5;
-use sha1::Sha1;
-use sha2::{Sha224, Sha256, Sha384, Sha512};
+use openssl::pkey::{PKey, Private};
 use std::boxed::Box;
 use std::vec::Vec;
 
-/// [`crypto::Hmac`] implementation backed by RustCrypto `hmac`.
+/// [`crypto::Hmac`] implementation backed by OpenSSL.
 pub struct OmmegaHmac;
 
 impl crypto::Hmac for OmmegaHmac {
@@ -34,88 +33,52 @@ impl crypto::Hmac for OmmegaHmac {
         digest: Digest,
     ) -> Result<Box<dyn crypto::AccumulatingOperation>, Error> {
         let key = explicit!(key)?;
+        let pkey = PKey::<Private>::hmac(&key.0)
+            .map_err(|e| km_err!(UnknownError, "invalid HMAC key: {e:?}"))?;
         Ok(Box::new(OmmegaHmacOperation {
-            inner: match digest {
-                Digest::Md5 => HmacImpl::Md5(
-                    Hmac::<Md5>::new_from_slice(&key.0)
-                        .map_err(|_| km_err!(UnknownError, "invalid HMAC-MD5 key"))?,
-                ),
-                Digest::Sha1 => HmacImpl::Sha1(
-                    Hmac::<Sha1>::new_from_slice(&key.0)
-                        .map_err(|_| km_err!(UnknownError, "invalid HMAC-SHA1 key"))?,
-                ),
-                Digest::Sha224 => HmacImpl::Sha224(
-                    Hmac::<Sha224>::new_from_slice(&key.0)
-                        .map_err(|_| km_err!(UnknownError, "invalid HMAC-SHA224 key"))?,
-                ),
-                Digest::Sha256 => HmacImpl::Sha256(
-                    Hmac::<Sha256>::new_from_slice(&key.0)
-                        .map_err(|_| km_err!(UnknownError, "invalid HMAC-SHA256 key"))?,
-                ),
-                Digest::Sha384 => HmacImpl::Sha384(
-                    Hmac::<Sha384>::new_from_slice(&key.0)
-                        .map_err(|_| km_err!(UnknownError, "invalid HMAC-SHA384 key"))?,
-                ),
-                Digest::Sha512 => HmacImpl::Sha512(
-                    Hmac::<Sha512>::new_from_slice(&key.0)
-                        .map_err(|_| km_err!(UnknownError, "invalid HMAC-SHA512 key"))?,
-                ),
-                d => return Err(km_err!(UnsupportedDigest, "unknown digest {:?}", d)),
-            },
+            key: pkey,
+            digest: digest_md(digest)?,
+            pending: Vec::new(),
         }))
     }
 }
 
-/// HMAC operation backed by RustCrypto `hmac`.
+/// `Digest` → OpenSSL 的摘要类型。
+fn digest_md(digest: Digest) -> Result<openssl::hash::MessageDigest, Error> {
+    use openssl::hash::MessageDigest;
+    Ok(match digest {
+        Digest::Md5 => MessageDigest::md5(),
+        Digest::Sha1 => MessageDigest::sha1(),
+        Digest::Sha224 => MessageDigest::sha224(),
+        Digest::Sha256 => MessageDigest::sha256(),
+        Digest::Sha384 => MessageDigest::sha384(),
+        Digest::Sha512 => MessageDigest::sha512(),
+        d => return Err(km_err!(UnsupportedDigest, "unknown digest {:?}", d)),
+    })
+}
+
+/// HMAC operation backed by OpenSSL.
 pub struct OmmegaHmacOperation {
-    inner: HmacImpl,
-}
-
-enum HmacImpl {
-    Md5(Hmac<Md5>),
-    Sha1(Hmac<Sha1>),
-    Sha224(Hmac<Sha224>),
-    Sha256(Hmac<Sha256>),
-    Sha384(Hmac<Sha384>),
-    Sha512(Hmac<Sha512>),
-}
-
-impl HmacImpl {
-    fn update(&mut self, data: &[u8]) {
-        match self {
-            Self::Md5(h) => h.update(data),
-            Self::Sha1(h) => h.update(data),
-            Self::Sha224(h) => h.update(data),
-            Self::Sha256(h) => h.update(data),
-            Self::Sha384(h) => h.update(data),
-            Self::Sha512(h) => h.update(data),
-        }
-    }
-
-    fn finalize(self) -> Vec<u8> {
-        match self {
-            Self::Md5(h) => h.finalize().into_bytes().as_slice().to_vec(),
-            Self::Sha1(h) => h.finalize().into_bytes().as_slice().to_vec(),
-            Self::Sha224(h) => h.finalize().into_bytes().as_slice().to_vec(),
-            Self::Sha256(h) => h.finalize().into_bytes().as_slice().to_vec(),
-            Self::Sha384(h) => h.finalize().into_bytes().as_slice().to_vec(),
-            Self::Sha512(h) => h.finalize().into_bytes().as_slice().to_vec(),
-        }
-    }
+    key: PKey<Private>,
+    digest: openssl::hash::MessageDigest,
+    pending: Vec<u8>,
 }
 
 impl crypto::AccumulatingOperation for OmmegaHmacOperation {
     fn update(&mut self, data: &[u8]) -> Result<(), Error> {
-        self.inner.update(data);
+        self.pending
+            .try_reserve(data.len())
+            .map_err(|_| km_err!(MemoryAllocationFailed, "HMAC input too large"))?;
+        self.pending.extend_from_slice(data);
         Ok(())
     }
 
     fn finish(self: Box<Self>) -> Result<Vec<u8>, Error> {
-        try_to_vec(self.inner.finalize().as_slice())
+        let mut signer = openssl::sign::Signer::new(self.digest, &self.key)
+            .map_err(|e| km_err!(UnknownError, "HMAC: {e:?}"))?;
+        let mac = signer
+            .sign_oneshot_to_vec(&self.pending)
+            .map_err(|e| km_err!(UnknownError, "HMAC: {e:?}"))?;
+        try_to_vec(&mac)
     }
 }
-
-// The `TryInto` import is required by the `hmac` crate's bounds on some versions;
-// keep it referenced to avoid a spurious unused-import warning.
-#[allow(unused_imports)]
-use core::convert::TryInto as _;

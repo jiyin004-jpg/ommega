@@ -12,15 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pure-Rust implementation of 3-DES (replaces BoringSSL; RustCrypto `des`).
-use cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
-use des::TdesEde3;
-use kmr_common::{crypto, crypto::OpaqueOr, explicit, km_err, Error};
+//! 3-DES (EDE3) backed by OpenSSL.
+use kmr_common::{crypto, crypto::OpaqueOr, explicit, km_err, vec_try, Error};
+use openssl::symm::{Cipher, Crypter, Mode};
 use std::boxed::Box;
 use std::vec::Vec;
 
-/// [`crypto::Des`] implementation backed by RustCrypto `des` (3-DES/EDE).
+/// [`crypto::Des`] implementation backed by OpenSSL (3-DES/EDE).
 pub struct OmmegaDes;
+
+const BLOCK: usize = crypto::des::BLOCK_SIZE;
+
+/// DES operation backed by OpenSSL.
+pub struct OmmegaDesOperation {
+    key: [u8; crypto::des::KEY_SIZE_BYTES],
+    mode: crypto::des::Mode,
+    dir: crypto::SymmetricOperation,
+    /// Buffered input awaiting a full block.
+    pending: Vec<u8>,
+}
 
 impl crypto::Des for OmmegaDes {
     fn begin(
@@ -30,33 +40,13 @@ impl crypto::Des for OmmegaDes {
         dir: crypto::SymmetricOperation,
     ) -> Result<Box<dyn crypto::EmittingOperation>, Error> {
         let key = explicit!(key)?;
-        let cipher = TdesEde3::new_from_slice(&key.0)
-            .map_err(|_| km_err!(UnknownError, "invalid 3-DES key"))?;
         Ok(Box::new(OmmegaDesOperation {
-            cipher,
+            key: key.0,
             mode,
             dir,
             pending: Vec::new(),
         }))
     }
-}
-
-/// DES operation backed by RustCrypto `des`.
-pub struct OmmegaDesOperation {
-    cipher: TdesEde3,
-    mode: crypto::des::Mode,
-    dir: crypto::SymmetricOperation,
-    /// Buffered input awaiting a full block.
-    pending: Vec<u8>,
-}
-
-const BLOCK: usize = crypto::des::BLOCK_SIZE;
-
-fn pkcs7_pad(data: &[u8], block: usize) -> Vec<u8> {
-    let pad = block - data.len() % block;
-    let mut out = data.to_vec();
-    out.extend(std::iter::repeat_n(pad as u8, pad));
-    out
 }
 
 fn pkcs7_unpad(data: &[u8]) -> Result<Vec<u8>, Error> {
@@ -74,56 +64,58 @@ fn pkcs7_unpad(data: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(data[..start].to_vec())
 }
 
+/// 跑一次 3-DES。`padding` 打开时由 OpenSSL 做 PKCS#7 填充/去填充。
+fn run_des(
+    encrypt: bool,
+    key: &[u8],
+    iv: Option<&[u8]>,
+    data: &[u8],
+    padding: bool,
+) -> Result<Vec<u8>, Error> {
+    let cipher = if iv.is_some() {
+        Cipher::des_ede3_cbc()
+    } else {
+        Cipher::des_ede3_ecb()
+    };
+    let mode = if encrypt {
+        Mode::Encrypt
+    } else {
+        Mode::Decrypt
+    };
+    let mut crypter =
+        Crypter::new(cipher, mode, key, iv).map_err(|e| km_err!(UnknownError, "3DES: {e:?}"))?;
+    crypter.pad(padding);
+    let mut out = vec_try![0; data.len() + BLOCK]?;
+    let mut len = crypter
+        .update(data, &mut out)
+        .map_err(|e| km_err!(UnknownError, "3DES: {e:?}"))?;
+    len += crypter
+        .finalize(&mut out[len..])
+        .map_err(|e| km_err!(UnknownError, "3DES: {e:?}"))?;
+    out.truncate(len);
+    Ok(out)
+}
+
 impl OmmegaDesOperation {
-    fn process_block(&mut self, block: &mut [u8; BLOCK]) {
-        let key = GenericArray::from_mut_slice(block);
-        match self.dir {
-            crypto::SymmetricOperation::Encrypt => {
-                self.cipher.encrypt_block(key);
-            }
-            crypto::SymmetricOperation::Decrypt => {
-                self.cipher.decrypt_block(key);
-            }
+    fn padding(&self) -> bool {
+        matches!(
+            self.mode,
+            crypto::des::Mode::EcbPkcs7Padding | crypto::des::Mode::CbcPkcs7Padding { .. }
+        )
+    }
+
+    fn iv(&self) -> Option<&[u8]> {
+        match &self.mode {
+            crypto::des::Mode::CbcNoPadding { nonce }
+            | crypto::des::Mode::CbcPkcs7Padding { nonce } => Some(&nonce[..]),
+            _ => None,
         }
     }
 
-    fn run_cipher(&mut self, input: &[u8], output: &mut Vec<u8>) {
-        match self.mode {
-            crypto::des::Mode::EcbNoPadding | crypto::des::Mode::EcbPkcs7Padding => {
-                for chunk in input.as_chunks::<8>().0 {
-                    let mut blk = [0u8; BLOCK];
-                    blk.copy_from_slice(chunk);
-                    self.process_block(&mut blk);
-                    output.extend_from_slice(&blk);
-                }
-            }
-            crypto::des::Mode::CbcNoPadding { nonce }
-            | crypto::des::Mode::CbcPkcs7Padding { nonce } => {
-                let mut prev: [u8; BLOCK] = nonce;
-                for chunk in input.as_chunks::<8>().0 {
-                    let mut blk = [0u8; BLOCK];
-                    blk.copy_from_slice(chunk);
-                    match self.dir {
-                        crypto::SymmetricOperation::Encrypt => {
-                            for i in 0..BLOCK {
-                                blk[i] ^= prev[i];
-                            }
-                            self.process_block(&mut blk);
-                            prev = blk;
-                        }
-                        crypto::SymmetricOperation::Decrypt => {
-                            let orig = blk;
-                            self.process_block(&mut blk);
-                            for i in 0..BLOCK {
-                                blk[i] ^= prev[i];
-                            }
-                            prev = orig;
-                        }
-                    }
-                    output.extend_from_slice(&blk);
-                }
-            }
-        }
+    /// 处理已经凑满的整块（加密或解密，不带填充）。
+    fn run_full_blocks(&self, input: &[u8]) -> Result<Vec<u8>, Error> {
+        let encrypt = self.dir == crypto::SymmetricOperation::Encrypt;
+        run_des(encrypt, &self.key, self.iv(), input, false)
     }
 }
 
@@ -133,53 +125,41 @@ impl crypto::EmittingOperation for OmmegaDesOperation {
         self.pending.extend_from_slice(data);
         let mut usable = self.pending.len() / BLOCK * BLOCK;
         // PKCS#7 解密：最后一块留到 finish 再验，update 阶段不吐。
-        if self.dir == crypto::SymmetricOperation::Decrypt
-            && matches!(
-                self.mode,
-                crypto::des::Mode::EcbPkcs7Padding | crypto::des::Mode::CbcPkcs7Padding { .. }
-            )
-            && usable >= BLOCK
-        {
+        if self.dir == crypto::SymmetricOperation::Decrypt && self.padding() && usable >= BLOCK {
             usable -= BLOCK;
         }
-        let mut out = Vec::new();
+        if usable == 0 {
+            return Ok(Vec::new());
+        }
         let pending_slice = self.pending[..usable].to_vec();
-        self.run_cipher(&pending_slice, &mut out);
+        let out = self.run_full_blocks(&pending_slice)?;
         self.pending.drain(..usable);
         Ok(out)
     }
 
     fn finish(mut self: Box<Self>) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
-        match self.mode {
-            crypto::des::Mode::EcbNoPadding | crypto::des::Mode::CbcNoPadding { .. } => {
-                if !self.pending.is_empty() {
-                    return Err(km_err!(
-                        InvalidInputLength,
-                        "input length {} not a multiple of block size",
-                        self.pending.len()
-                    ));
-                }
+        if !self.padding() {
+            if !self.pending.is_empty() {
+                return Err(km_err!(
+                    InvalidInputLength,
+                    "input length {} not a multiple of block size",
+                    self.pending.len()
+                ));
             }
-            crypto::des::Mode::EcbPkcs7Padding | crypto::des::Mode::CbcPkcs7Padding { .. } => {
-                match self.dir {
-                    crypto::SymmetricOperation::Encrypt => {
-                        let padded = pkcs7_pad(&self.pending, BLOCK);
-                        self.run_cipher(&padded, &mut out);
-                    }
-                    crypto::SymmetricOperation::Decrypt => {
-                        // The full ciphertext (including padding block) may have
-                        // arrived in one update; handle the leftover here.
-                        if !self.pending.is_empty() {
-                            let p = self.pending.clone();
-                            self.run_cipher(&p, &mut out);
-                        }
-                        out = pkcs7_unpad(&out)?;
-                    }
-                }
-            }
+            return Ok(Vec::new());
         }
-        Ok(out)
+
+        if self.dir == crypto::SymmetricOperation::Encrypt {
+            // 剩下的数据 + PKCS#7 填充，由 OpenSSL 一次做完。
+            return run_des(true, &self.key, self.iv(), &self.pending, true);
+        }
+
+        // 解密：最后一块（含填充）在这里处理，自己验填充以给出和原来一致的错误码。
+        if self.pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let raw = run_des(false, &self.key, self.iv(), &self.pending, false)?;
+        pkcs7_unpad(&raw)
     }
 }
 
@@ -228,5 +208,43 @@ mod pkcs7_decrypt_tests {
     #[test]
     fn ecb_pkcs7_decrypts_in_one_update() {
         round_trip(crypto::des::Mode::EcbPkcs7Padding);
+    }
+
+    #[test]
+    fn cbc_no_padding_round_trips() {
+        let plain = b"16-byte-block!!!";
+        let mode = crypto::des::Mode::CbcNoPadding {
+            nonce: [1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        let ct = {
+            let mut op = OmmegaDes
+                .begin(key().into(), mode, crypto::SymmetricOperation::Encrypt)
+                .unwrap();
+            let mut ct = op.update(plain).unwrap();
+            ct.extend(op.finish().unwrap());
+            ct
+        };
+        let mut dec = OmmegaDes
+            .begin(key().into(), mode, crypto::SymmetricOperation::Decrypt)
+            .unwrap();
+        let mut pt = dec.update(&ct).unwrap();
+        pt.extend(dec.finish().unwrap());
+        assert_eq!(&pt, plain);
+    }
+
+    /// 非整块的 CBC-NOPADDING 必须被拒（而不是悄悄截断）。
+    #[test]
+    fn no_padding_rejects_partial_blocks() {
+        let mut op = OmmegaDes
+            .begin(
+                key().into(),
+                crypto::des::Mode::CbcNoPadding {
+                    nonce: [1, 2, 3, 4, 5, 6, 7, 8],
+                },
+                crypto::SymmetricOperation::Encrypt,
+            )
+            .unwrap();
+        op.update(b"short").unwrap();
+        assert!(op.finish().is_err());
     }
 }

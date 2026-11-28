@@ -12,54 +12,53 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pure-Rust implementation of AES (replaces BoringSSL; RustCrypto `aes`).
+//! AES backed by OpenSSL.
 //!
-//! ECB/CBC/CTR are implemented with `aes` block cipher + manual block chaining;
-//! GCM uses the `aes-gcm` crate with a buffering scheme (inputs are accumulated
-//! and processed at `finish`), which is correct for the (small) data sizes KeyMint
-//! deals with.
+//! ECB/CBC/CTR 走 `Crypter`；GCM 走 `encrypt_aead` / `decrypt_aead`。
+//! 输入都缓冲到 `finish` 再处理（KeyMint 的数据量很小），`update` 只负责收集。
 
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit as _, KeyIvInit as _, StreamCipher as _};
-use aes::{Aes128, Aes192, Aes256};
-use ctr::Ctr128BE;
 use kmr_common::{crypto, crypto::OpaqueOr, explicit, km_err, vec_try, Error};
+use openssl::symm::{Cipher, Crypter, Mode};
 use std::boxed::Box;
 use std::vec::Vec;
 
 const BLOCK: usize = crypto::aes::BLOCK_SIZE;
 
-/// [`crypto::Aes`] implementation backed by RustCrypto `aes`.
+/// [`crypto::Aes`] implementation backed by OpenSSL.
 pub struct OmmegaAes;
 
-trait BlockCipher: Send {
-    fn encrypt_block(&self, block: &mut [u8; BLOCK]);
-    fn decrypt_block(&self, block: &mut [u8; BLOCK]);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockMode {
+    Ecb,
+    Cbc,
+    Ctr,
 }
 
-macro_rules! impl_block_cipher {
-    ($t:ty) => {
-        impl BlockCipher for $t {
-            fn encrypt_block(&self, block: &mut [u8; BLOCK]) {
-                let b = cipher::generic_array::GenericArray::from_mut_slice(block);
-                BlockEncrypt::encrypt_block(self, b);
-            }
-            fn decrypt_block(&self, block: &mut [u8; BLOCK]) {
-                let b = cipher::generic_array::GenericArray::from_mut_slice(block);
-                BlockDecrypt::decrypt_block(self, b);
-            }
-        }
-    };
-}
-impl_block_cipher!(Aes128);
-impl_block_cipher!(Aes192);
-impl_block_cipher!(Aes256);
-
-fn block_cipher(key: &crypto::aes::Key) -> Box<dyn BlockCipher> {
-    match key {
-        crypto::aes::Key::Aes128(k) => Box::new(Aes128::new_from_slice(k).expect("key len")),
-        crypto::aes::Key::Aes192(k) => Box::new(Aes192::new_from_slice(k).expect("key len")),
-        crypto::aes::Key::Aes256(k) => Box::new(Aes256::new_from_slice(k).expect("key len")),
+/// OpenSSL 把密钥长度编进 cipher 名字里，所以要先按长度选一个。
+fn block_cipher(mode: BlockMode, key_len: usize) -> Result<Cipher, Error> {
+    if !matches!(key_len, 16 | 24 | 32) {
+        return Err(km_err!(UnsupportedKeySize, "AES key {key_len} bytes"));
     }
+    Ok(match (mode, key_len) {
+        (BlockMode::Ecb, 16) => Cipher::aes_128_ecb(),
+        (BlockMode::Ecb, 24) => Cipher::aes_192_ecb(),
+        (BlockMode::Ecb, _) => Cipher::aes_256_ecb(),
+        (BlockMode::Cbc, 16) => Cipher::aes_128_cbc(),
+        (BlockMode::Cbc, 24) => Cipher::aes_192_cbc(),
+        (BlockMode::Cbc, _) => Cipher::aes_256_cbc(),
+        (BlockMode::Ctr, 16) => Cipher::aes_128_ctr(),
+        (BlockMode::Ctr, 24) => Cipher::aes_192_ctr(),
+        (BlockMode::Ctr, _) => Cipher::aes_256_ctr(),
+    })
+}
+
+fn gcm_cipher(key_len: usize) -> Result<Cipher, Error> {
+    Ok(match key_len {
+        16 => Cipher::aes_128_gcm(),
+        24 => Cipher::aes_192_gcm(),
+        32 => Cipher::aes_256_gcm(),
+        len => return Err(km_err!(UnsupportedKeySize, "AES-GCM key {len} bytes")),
+    })
 }
 
 fn key_bytes(key: &crypto::aes::Key) -> &[u8] {
@@ -68,13 +67,6 @@ fn key_bytes(key: &crypto::aes::Key) -> &[u8] {
         crypto::aes::Key::Aes192(k) => &k[..],
         crypto::aes::Key::Aes256(k) => &k[..],
     }
-}
-
-fn pkcs7_pad(data: &[u8]) -> Vec<u8> {
-    let pad = BLOCK - data.len() % BLOCK;
-    let mut out = data.to_vec();
-    out.extend(std::iter::repeat_n(pad as u8, pad));
-    out
 }
 
 fn pkcs7_unpad(data: &[u8]) -> Result<Vec<u8>, Error> {
@@ -92,155 +84,41 @@ fn pkcs7_unpad(data: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(data[..start].to_vec())
 }
 
+/// 跑一次对称运算。`padding` 打开时由 OpenSSL 做 PKCS#7 填充/去填充。
+fn run_cipher(
+    cipher: Cipher,
+    encrypt: bool,
+    key: &[u8],
+    iv: Option<&[u8]>,
+    data: &[u8],
+    padding: bool,
+) -> Result<Vec<u8>, Error> {
+    let mode = if encrypt {
+        Mode::Encrypt
+    } else {
+        Mode::Decrypt
+    };
+    let mut crypter =
+        Crypter::new(cipher, mode, key, iv).map_err(|e| km_err!(UnknownError, "AES: {e:?}"))?;
+    crypter.pad(padding);
+    // CTR 是流模式不按块补，其余模式输出最多多一个块。
+    let mut out = vec_try![0; data.len() + BLOCK]?;
+    let mut len = crypter
+        .update(data, &mut out)
+        .map_err(|e| km_err!(UnknownError, "AES: {e:?}"))?;
+    len += crypter
+        .finalize(&mut out[len..])
+        .map_err(|e| km_err!(UnknownError, "AES: {e:?}"))?;
+    out.truncate(len);
+    Ok(out)
+}
+
 /// AES plain operation (ECB/CBC/CTR), buffering until finish.
 pub struct OmmegaAesOperation {
     mode: crypto::aes::CipherMode,
     dir: crypto::SymmetricOperation,
-    cipher: Box<dyn BlockCipher>,
-    /// Original key bytes (for CTR re-keying).
     key: Vec<u8>,
     data: Vec<u8>,
-}
-
-impl OmmegaAesOperation {
-    fn run_blocks(&self, input: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        match self.mode {
-            crypto::aes::CipherMode::EcbNoPadding | crypto::aes::CipherMode::EcbPkcs7Padding => {
-                for chunk in input.as_chunks::<16>().0 {
-                    let mut blk = [0u8; BLOCK];
-                    blk.copy_from_slice(chunk);
-                    match self.dir {
-                        crypto::SymmetricOperation::Encrypt => self.cipher.encrypt_block(&mut blk),
-                        crypto::SymmetricOperation::Decrypt => self.cipher.decrypt_block(&mut blk),
-                    }
-                    out.extend_from_slice(&blk);
-                }
-            }
-            crypto::aes::CipherMode::CbcNoPadding { nonce }
-            | crypto::aes::CipherMode::CbcPkcs7Padding { nonce } => {
-                let mut prev: [u8; BLOCK] = nonce;
-                for chunk in input.as_chunks::<16>().0 {
-                    let mut blk = [0u8; BLOCK];
-                    blk.copy_from_slice(chunk);
-                    match self.dir {
-                        crypto::SymmetricOperation::Encrypt => {
-                            for i in 0..BLOCK {
-                                blk[i] ^= prev[i];
-                            }
-                            self.cipher.encrypt_block(&mut blk);
-                            prev = blk;
-                        }
-                        crypto::SymmetricOperation::Decrypt => {
-                            let orig = blk;
-                            self.cipher.decrypt_block(&mut blk);
-                            for i in 0..BLOCK {
-                                blk[i] ^= prev[i];
-                            }
-                            prev = orig;
-                        }
-                    }
-                    out.extend_from_slice(&blk);
-                }
-            }
-            crypto::aes::CipherMode::Ctr { .. } => {
-                unreachable!("CTR handled as a stream")
-            }
-        }
-        out
-    }
-}
-
-impl crypto::EmittingOperation for OmmegaAesOperation {
-    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, Error> {
-        self.data.extend_from_slice(data);
-        Ok(Vec::new())
-    }
-
-    fn finish(self: Box<Self>) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
-        match self.mode {
-            crypto::aes::CipherMode::EcbNoPadding
-            | crypto::aes::CipherMode::CbcNoPadding { .. } => {
-                if !self.data.is_empty() && !self.data.len().is_multiple_of(16) {
-                    return Err(km_err!(
-                        InvalidInputLength,
-                        "input length {} not a multiple of block size",
-                        self.data.len()
-                    ));
-                }
-                out.extend_from_slice(&self.run_blocks(&self.data));
-            }
-            crypto::aes::CipherMode::EcbPkcs7Padding
-            | crypto::aes::CipherMode::CbcPkcs7Padding { .. } => match self.dir {
-                crypto::SymmetricOperation::Encrypt => {
-                    let padded = pkcs7_pad(&self.data);
-                    out.extend_from_slice(&self.run_blocks(&padded));
-                }
-                crypto::SymmetricOperation::Decrypt => {
-                    let dec = self.run_blocks(&self.data);
-                    out.extend_from_slice(&pkcs7_unpad(&dec)?);
-                }
-            },
-            crypto::aes::CipherMode::Ctr { nonce } => {
-                // AOSP 把 CTM nonce 的**整 16 字节**当计数器初值（末 4 字节是计数器本身，
-                // 调用方给的值要原样参与运算）；只取前 12 字节会跟原生复算对不上。
-                out = ctr_transform_keyed_bytes(&self.key, &nonce, &self.data)?;
-            }
-        }
-        Ok(out)
-    }
-}
-
-/// CTR-transform data with the given raw key bytes and 12-byte nonce. Uses AES-128,
-/// AES-192 or AES-256 based on key length.
-fn ctr_transform_keyed_bytes(key: &[u8], nonce: &[u8; 16], data: &[u8]) -> Result<Vec<u8>, Error> {
-    let iv = *nonce;
-    let mut ks = vec_try![0; data.len()]?;
-    let apply = |out: &mut [u8]| -> Result<(), Error> {
-        match key.len() {
-            16 => {
-                let mut c = Ctr128BE::<Aes128>::new_from_slices(key, &iv)
-                    .map_err(|_| km_err!(UnknownError, "invalid AES-128-CTR key"))?;
-                c.apply_keystream(out);
-            }
-            24 => {
-                let mut c = Ctr128BE::<Aes192>::new_from_slices(key, &iv)
-                    .map_err(|_| km_err!(UnknownError, "invalid AES-192-CTR key"))?;
-                c.apply_keystream(out);
-            }
-            32 => {
-                let mut c = Ctr128BE::<Aes256>::new_from_slices(key, &iv)
-                    .map_err(|_| km_err!(UnknownError, "invalid AES-256-CTR key"))?;
-                c.apply_keystream(out);
-            }
-            _ => return Err(km_err!(UnknownError, "invalid CTR key length")),
-        }
-        Ok(())
-    };
-    apply(&mut ks)?;
-    for (o, d) in ks.iter_mut().zip(data.iter()) {
-        *o ^= d;
-    }
-    Ok(ks)
-}
-
-/// AES-GCM encrypt operation (buffers AAD + data, processes at finish).
-pub struct OmmegaAesGcmEncryptOperation {
-    tag_len: usize,
-    aad: Vec<u8>,
-    data: Vec<u8>,
-    key: Vec<u8>,
-    nonce: [u8; 12],
-}
-
-/// AES-GCM decrypt operation (buffers AAD + data, processes at finish).
-pub struct OmmegaAesGcmDecryptOperation {
-    tag_len: usize,
-    aad: Vec<u8>,
-    data: Vec<u8>,
-    key: Vec<u8>,
-    nonce: [u8; 12],
 }
 
 impl crypto::Aes for OmmegaAes {
@@ -251,12 +129,10 @@ impl crypto::Aes for OmmegaAes {
         dir: crypto::SymmetricOperation,
     ) -> Result<Box<dyn crypto::EmittingOperation>, Error> {
         let key = explicit!(key)?;
-        let cipher = block_cipher(&key);
         let key_bytes = key_bytes(&key).to_vec();
         Ok(Box::new(OmmegaAesOperation {
             mode,
             dir,
-            cipher,
             key: key_bytes,
             data: Vec::new(),
         }))
@@ -278,58 +154,87 @@ impl crypto::Aes for OmmegaAes {
         };
         let tag_len = mode.tag_len();
         let key_bytes = key_bytes(&key).to_vec();
-        match dir {
-            crypto::SymmetricOperation::Encrypt => Ok(Box::new(OmmegaAesGcmEncryptOperation {
-                tag_len,
-                aad: Vec::new(),
-                data: Vec::new(),
-                key: key_bytes,
-                nonce,
-            })),
-            crypto::SymmetricOperation::Decrypt => Ok(Box::new(OmmegaAesGcmDecryptOperation {
-                tag_len,
-                aad: Vec::new(),
-                data: Vec::new(),
-                key: key_bytes,
-                nonce,
-            })),
+        Ok(Box::new(OmmegaAesGcmOperation {
+            tag_len,
+            decrypt: dir == crypto::SymmetricOperation::Decrypt,
+            aad: Vec::new(),
+            data: Vec::new(),
+            key: key_bytes,
+            nonce,
+        }))
+    }
+}
+
+impl crypto::EmittingOperation for OmmegaAesOperation {
+    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, Error> {
+        self.data.extend_from_slice(data);
+        Ok(Vec::new())
+    }
+
+    fn finish(self: Box<Self>) -> Result<Vec<u8>, Error> {
+        let encrypt = self.dir == crypto::SymmetricOperation::Encrypt;
+        let (block_mode, iv, padding) = match &self.mode {
+            crypto::aes::CipherMode::EcbNoPadding => (BlockMode::Ecb, None, false),
+            crypto::aes::CipherMode::EcbPkcs7Padding => (BlockMode::Ecb, None, true),
+            crypto::aes::CipherMode::CbcNoPadding { nonce } => {
+                (BlockMode::Cbc, Some(&nonce[..]), false)
+            }
+            crypto::aes::CipherMode::CbcPkcs7Padding { nonce } => {
+                (BlockMode::Cbc, Some(&nonce[..]), true)
+            }
+            // AOSP 把 CTR nonce 的**整 16 字节**当计数器初值（末 4 字节是计数器本身，
+            // 调用方给的值要原样参与运算）；只取前 12 字节会跟原生复算对不上。
+            crypto::aes::CipherMode::Ctr { nonce } => (BlockMode::Ctr, Some(&nonce[..]), false),
+        };
+
+        // 无填充时要整块（CTR 是流，不限长度）。
+        if !padding && block_mode != BlockMode::Ctr && !self.data.len().is_multiple_of(BLOCK) {
+            return Err(km_err!(
+                InvalidInputLength,
+                "input length {} not a multiple of block size",
+                self.data.len()
+            ));
         }
+
+        let cipher = block_cipher(block_mode, self.key.len())?;
+        if padding && !encrypt {
+            // 解密 + PKCS#7：OpenSSL 去填充失败时只回一个笼统的错误，这里自己先把
+            // 填充校验一遍，好给出和原来一致的 InvalidInputLength。
+            let raw = run_cipher(cipher, false, &self.key, iv, &self.data, false)?;
+            return pkcs7_unpad(&raw);
+        }
+        run_cipher(cipher, encrypt, &self.key, iv, &self.data, padding)
     }
 }
 
-impl crypto::AadOperation for OmmegaAesGcmEncryptOperation {
+/// AES-GCM operation (buffers AAD + data, processes at finish).
+pub struct OmmegaAesGcmOperation {
+    tag_len: usize,
+    decrypt: bool,
+    aad: Vec<u8>,
+    data: Vec<u8>,
+    key: Vec<u8>,
+    nonce: [u8; 12],
+}
+
+impl crypto::AadOperation for OmmegaAesGcmOperation {
     fn update_aad(&mut self, aad: &[u8]) -> Result<(), Error> {
         self.aad.extend_from_slice(aad);
         Ok(())
     }
 }
 
-impl crypto::EmittingOperation for OmmegaAesGcmEncryptOperation {
+impl crypto::EmittingOperation for OmmegaAesGcmOperation {
     fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, Error> {
         self.data.extend_from_slice(data);
         Ok(Vec::new())
     }
 
     fn finish(self: Box<Self>) -> Result<Vec<u8>, Error> {
-        gcm_encrypt(&self.key, &self.nonce, &self.aad, &self.data, self.tag_len)
-    }
-}
-
-impl crypto::AadOperation for OmmegaAesGcmDecryptOperation {
-    fn update_aad(&mut self, aad: &[u8]) -> Result<(), Error> {
-        self.aad.extend_from_slice(aad);
-        Ok(())
-    }
-}
-
-impl crypto::EmittingOperation for OmmegaAesGcmDecryptOperation {
-    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, Error> {
-        self.data.extend_from_slice(data);
-        Ok(Vec::new())
-    }
-
-    fn finish(self: Box<Self>) -> Result<Vec<u8>, Error> {
-        // The input is ciphertext || tag (tag_len bytes at the end).
+        if !self.decrypt {
+            return gcm_encrypt_raw(&self.key, &self.nonce, &self.aad, &self.data, self.tag_len);
+        }
+        // 输入是 ciphertext || tag（tag 在最后 tag_len 字节）。
         if self.data.len() < self.tag_len {
             return Err(km_err!(InvalidTag, "ciphertext too short for tag"));
         }
@@ -338,7 +243,7 @@ impl crypto::EmittingOperation for OmmegaAesGcmDecryptOperation {
         let tag = &self.data[split..];
         // 解不开时把参数形状记一笔：tag 长度对不上、AAD 没跟上、密文被截断这几类
         // 在日志里长得一模一样，不给长度就只能靠猜。
-        match gcm_decrypt(&self.key, &self.nonce, &self.aad, ciphertext, tag) {
+        match gcm_decrypt_raw(&self.key, &self.nonce, &self.aad, ciphertext, tag) {
             Ok(plain) => Ok(plain),
             Err(error) => {
                 log::info!(
@@ -354,73 +259,6 @@ impl crypto::EmittingOperation for OmmegaAesGcmDecryptOperation {
     }
 }
 
-fn gcm_encrypt(
-    key: &[u8],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    plaintext: &[u8],
-    tag_len: usize,
-) -> Result<Vec<u8>, Error> {
-    gcm_encrypt_raw(key, nonce, aad, plaintext, tag_len)
-}
-
-fn gcm_decrypt(
-    key: &[u8],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    ciphertext: &[u8],
-    tag: &[u8],
-) -> Result<Vec<u8>, Error> {
-    gcm_decrypt_raw(key, nonce, aad, ciphertext, tag)
-}
-
-/// 按 (密钥长度, tag 长度) 分派到 `aes-gcm` 的对应实例。
-/// 支持 tag 12..16 与 128/192/256 位密钥。
-macro_rules! gcm_dispatch {
-    ($key:expr, $tag_len:expr, $op:ident, $nonce:expr, $aad:expr, $input:expr) => {{
-        use aes_gcm::aead::consts::{U12, U13, U14, U15, U16};
-        use aes_gcm::aead::{Aead, KeyInit, Payload};
-        use aes_gcm::aes::{Aes128, Aes192, Aes256};
-        use aes_gcm::{AesGcm, Nonce};
-        macro_rules! run {
-            ($c:ty, $t:ty) => {{
-                // AesGcm<Cipher, NonceSize, TagSize>：nonce 固定 12，tag 长度走第三格。
-                let cipher = AesGcm::<$c, U12, $t>::new_from_slice($key)
-                    .map_err(|_| km_err!(UnknownError, "invalid GCM key"))?;
-                let nonce = Nonce::from_slice($nonce);
-                let payload = Payload {
-                    msg: $input,
-                    aad: $aad,
-                };
-                cipher
-                    .$op(nonce, payload)
-                    .map_err(|_| km_err!(VerificationFailed, "GCM operation failed"))
-            }};
-        }
-        match ($key.len(), $tag_len) {
-            (16, 12) => run!(Aes128, U12),
-            (16, 13) => run!(Aes128, U13),
-            (16, 14) => run!(Aes128, U14),
-            (16, 15) => run!(Aes128, U15),
-            (16, 16) => run!(Aes128, U16),
-            (24, 12) => run!(Aes192, U12),
-            (24, 13) => run!(Aes192, U13),
-            (24, 14) => run!(Aes192, U14),
-            (24, 15) => run!(Aes192, U15),
-            (24, 16) => run!(Aes192, U16),
-            (32, 12) => run!(Aes256, U12),
-            (32, 13) => run!(Aes256, U13),
-            (32, 14) => run!(Aes256, U14),
-            (32, 15) => run!(Aes256, U15),
-            (32, 16) => run!(Aes256, U16),
-            (len, tag) => Err(km_err!(
-                UnsupportedKeySize,
-                "AES-GCM key {len} bytes with {tag}-byte tag"
-            )),
-        }
-    }};
-}
-
 /// Public AES-GCM encrypt helper (used by `km`). Emits `ciphertext || tag`.
 pub(crate) fn gcm_encrypt_raw(
     key: &[u8],
@@ -429,7 +267,15 @@ pub(crate) fn gcm_encrypt_raw(
     plaintext: &[u8],
     tag_len: usize,
 ) -> Result<Vec<u8>, Error> {
-    gcm_dispatch!(key, tag_len, encrypt, nonce, aad, plaintext)
+    let cipher = gcm_cipher(key.len())?;
+    if !(12..=16).contains(&tag_len) {
+        return Err(km_err!(UnsupportedKeySize, "GCM tag {tag_len} bytes"));
+    }
+    let mut tag = vec_try![0; tag_len]?;
+    let mut out = openssl::symm::encrypt_aead(cipher, key, Some(nonce), aad, plaintext, &mut tag)
+        .map_err(|e| km_err!(VerificationFailed, "GCM encrypt failed: {e:?}"))?;
+    out.extend_from_slice(&tag);
+    Ok(out)
 }
 
 /// Public AES-GCM decrypt helper (used by `km`). `ciphertext` and `tag` are separate.
@@ -440,16 +286,19 @@ pub(crate) fn gcm_decrypt_raw(
     ciphertext: &[u8],
     tag: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    let mut input = vec_try![0; ciphertext.len() + tag.len()]?;
-    input[..ciphertext.len()].copy_from_slice(ciphertext);
-    input[ciphertext.len()..].copy_from_slice(tag);
-    gcm_dispatch!(key, tag.len(), decrypt, nonce, aad, &input)
+    let cipher = gcm_cipher(key.len())?;
+    if !(12..=16).contains(&tag.len()) {
+        return Err(km_err!(UnsupportedKeySize, "GCM tag {} bytes", tag.len()));
+    }
+    openssl::symm::decrypt_aead(cipher, key, Some(nonce), aad, ciphertext, tag)
+        .map_err(|_| km_err!(VerificationFailed, "GCM operation failed"))
 }
 
 /// KmProbe 的 GCM / CTR 项：192 位密钥、12~16 字节 tag、CTR 用完整 16 字节 IV。
 #[cfg(test)]
 mod kmprobe_regression_tests {
     use super::*;
+    use crypto::{AadOperation as _, EmittingOperation as _};
 
     fn nonce() -> [u8; 12] {
         let mut n = [0u8; 12];
@@ -469,10 +318,9 @@ mod kmprobe_regression_tests {
         assert_eq!(pt, b"kmprobe-gcm-0123456789");
     }
 
-    /// `GCMParameterSpec(96, iv)`：tag 长度 12 字节也要能加解密，
-    /// 输出 = 明文长度 + 12。
+    /// `GCMParameterSpec(96, iv)`：tag 长度 12~16 字节都要能加解密。
     #[test]
-    fn gcm_accepts_twelve_byte_tags() {
+    fn gcm_accepts_twelve_to_sixteen_byte_tags() {
         for tag_len in 12..=16usize {
             let key = [0x22u8; 32];
             let msg = b"kmprobe-gcm96";
@@ -484,35 +332,133 @@ mod kmprobe_regression_tests {
         }
     }
 
+    /// GCM 的 AAD 要参与认证：AAD 不同必须解不开。
+    #[test]
+    fn gcm_binds_the_aad() {
+        let key = [0x44u8; 32];
+        let ct = gcm_encrypt_raw(&key, &nonce(), b"aad-one", b"msg", 16).unwrap();
+        let split = ct.len() - 16;
+        assert!(gcm_decrypt_raw(&key, &nonce(), b"aad-two", &ct[..split], &ct[split..]).is_err());
+    }
+
+    fn aes_round_trip(mode: crypto::aes::CipherMode) {
+        let key = crypto::aes::Key::Aes256(*b"0123456789abcdef0123456789abcdef");
+        let plain = b"kmprobe-aes";
+        let mut enc = crypto::Aes::begin(
+            &OmmegaAes,
+            key.clone().into(),
+            mode.clone(),
+            crypto::SymmetricOperation::Encrypt,
+        )
+        .unwrap();
+        enc.update(plain).unwrap();
+        let ct = enc.finish().unwrap();
+        let mut dec = crypto::Aes::begin(
+            &OmmegaAes,
+            key.into(),
+            mode,
+            crypto::SymmetricOperation::Decrypt,
+        )
+        .unwrap();
+        dec.update(&ct).unwrap();
+        let pt = dec.finish().unwrap();
+        assert_eq!(pt, plain, "AES 往返必须还原原文");
+    }
+
+    #[test]
+    fn ecb_pkcs7_round_trips() {
+        aes_round_trip(crypto::aes::CipherMode::EcbPkcs7Padding);
+    }
+
+    #[test]
+    fn cbc_pkcs7_round_trips() {
+        aes_round_trip(crypto::aes::CipherMode::CbcPkcs7Padding { nonce: [7u8; 16] });
+    }
+
+    #[test]
+    fn ecb_no_padding_rejects_partial_blocks() {
+        let key = crypto::aes::Key::Aes128(*b"0123456789abcdef");
+        let mut op = crypto::Aes::begin(
+            &OmmegaAes,
+            key.into(),
+            crypto::aes::CipherMode::EcbNoPadding,
+            crypto::SymmetricOperation::Encrypt,
+        )
+        .unwrap();
+        op.update(b"not-a-multiple").unwrap();
+        assert!(op.finish().is_err(), "非整块输入必须被拒");
+    }
+
     /// AES-CTR 的 16 字节 IV 要**整段**当计数器初值（末 4 字节非零也要参与），
     /// 不能把后 4 字节清零。
     #[test]
     fn ctr_uses_the_whole_sixteen_byte_iv() {
-        use ctr::cipher::{KeyIvInit as _, StreamCipher as _};
-        let key = [0x33u8; 32];
         let mut iv = [0u8; 16];
-        iv[12] = 0xde;
-        iv[13] = 0xad;
-        iv[14] = 0xbe;
-        iv[15] = 0xef;
+        iv[12..].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let key = crypto::aes::Key::Aes256(*b"0123456789abcdef0123456789abcdef");
         let mut plain = [0u8; 32];
         for (i, b) in plain.iter_mut().enumerate() {
             *b = 0x40u8.wrapping_add(i as u8);
         }
 
-        let got = ctr_transform_keyed_bytes(&key, &iv, &plain).unwrap();
+        let mut enc = crypto::Aes::begin(
+            &OmmegaAes,
+            key.into(),
+            crypto::aes::CipherMode::Ctr { nonce: iv },
+            crypto::SymmetricOperation::Encrypt,
+        )
+        .unwrap();
+        enc.update(&plain).unwrap();
+        let got = enc.finish().unwrap();
 
-        let mut reference = plain;
-        let mut cipher = Ctr128BE::<Aes256>::new_from_slices(&key, &iv).unwrap();
-        cipher.apply_keystream(&mut reference);
-        assert_eq!(got, reference, "必须跟「整 16 字节 IV」的复算一致");
+        // 与 OpenSSL 直接算 CTR 的结果比对（同一把钥匙、同一个完整 IV）。
+        let direct = openssl::symm::encrypt(
+            Cipher::aes_256_ctr(),
+            b"0123456789abcdef0123456789abcdef",
+            Some(&iv),
+            &plain,
+        )
+        .unwrap();
+        assert_eq!(got, direct, "必须跟「整 16 字节 IV」的复算一致");
 
         // 反向对照：把后 4 字节清零的复算必须**不**相等。
-        let mut zeroed_iv = iv;
-        zeroed_iv[12..].fill(0);
-        let mut wrong = plain;
-        let mut cipher = Ctr128BE::<Aes256>::new_from_slices(&key, &zeroed_iv).unwrap();
-        cipher.apply_keystream(&mut wrong);
+        let mut zeroed = iv;
+        zeroed[12..].fill(0);
+        let wrong = openssl::symm::encrypt(
+            Cipher::aes_256_ctr(),
+            b"0123456789abcdef0123456789abcdef",
+            Some(&zeroed),
+            &plain,
+        )
+        .unwrap();
         assert_ne!(got, wrong, "不能再踩「IV 后 4 字节清零」那个坑");
+    }
+
+    /// GCM 的 AAD 接口（`update_aad`）也要用得上。
+    #[test]
+    fn gcm_operation_binds_aad_through_the_trait() {
+        let key = crypto::aes::Key::Aes256(*b"0123456789abcdef0123456789abcdef");
+        let mode = crypto::aes::GcmMode::GcmTag16 { nonce: nonce() };
+        let mut enc = crypto::Aes::begin_aead(
+            &OmmegaAes,
+            key.clone().into(),
+            mode.clone(),
+            crypto::SymmetricOperation::Encrypt,
+        )
+        .unwrap();
+        enc.update_aad(b"bound").unwrap();
+        enc.update(b"payload").unwrap();
+        let ct = enc.finish().unwrap();
+
+        let mut dec = crypto::Aes::begin_aead(
+            &OmmegaAes,
+            key.into(),
+            mode,
+            crypto::SymmetricOperation::Decrypt,
+        )
+        .unwrap();
+        dec.update_aad(b"bound").unwrap();
+        dec.update(&ct).unwrap();
+        assert_eq!(dec.finish().unwrap(), b"payload");
     }
 }
