@@ -60,7 +60,7 @@ impl crypto::Rsa for OmmegaRsa {
                 pub_exponent
             ));
         }
-        let key = generate_rsa(key_size.0 as u32, pub_exponent.0)?;
+        let key = generate_rsa(key_size.0, pub_exponent.0)?;
         // KeyMint 的 RSA 私钥按 PKCS#1 DER 存（与 AOSP 一致）。
         let der = key
             .rsa()
@@ -295,7 +295,6 @@ fn zero_pad_left(data: &[u8], len: usize) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 mod digest_tests {
     use super::*;
-    use crypto::AccumulatingOperation as _;
 
     fn rsa_key() -> (PKey<Private>, crypto::rsa::Key) {
         let pkey = generate_rsa(2048, 65537).expect("keygen");

@@ -17,7 +17,7 @@
 //! AOSP 的 KeyMint 走 BoringSSL，这里换成 OpenSSL 3.5+ 的 ML-DSA
 //! （`EVP_PKEY_ML_DSA_65/87`）。KeyMint 里存的私钥是 32 字节种子，OpenSSL 的
 //! `private_key_from_seed` 正好吃这个形状。
-use kmr_common::crypto::{self, mldsa::Key, AccumulatingOperation, MlDsa, OpaqueOr};
+use kmr_common::crypto::{mldsa::Key, AccumulatingOperation, MlDsa, OpaqueOr};
 use kmr_common::{explicit, km_err, try_to_vec, Error};
 use kmr_wire::keymint::MlDsaVariant;
 use openssl::pkey::{KeyType, PKey, Private};

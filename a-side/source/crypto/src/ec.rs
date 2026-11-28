@@ -102,14 +102,14 @@ impl crypto::Ec for OmmegaEc {
         let ec_key = pkey
             .ec_key()
             .map_err(|e| km_err!(UnknownError, "EC key: {e:?}"))?;
-        Ok(ec_key
+        ec_key
             .public_key()
             .to_bytes(
                 &group,
                 openssl::ec::PointConversionForm::UNCOMPRESSED,
                 &mut ctx,
             )
-            .map_err(|e| km_err!(UnknownError, "EC public key: {e:?}"))?)
+            .map_err(|e| km_err!(UnknownError, "EC public key: {e:?}"))
     }
 
     fn ed25519_public_key(&self, key: &ec::Ed25519Key) -> Result<Vec<u8>, Error> {
@@ -244,7 +244,7 @@ fn pkey_from_priv(priv_bytes: &[u8], curve: ec::NistCurve) -> Result<PKey<Privat
     let mut public =
         openssl::ec::EcPoint::new(&group).map_err(|e| km_err!(UnknownError, "EC point: {e:?}"))?;
     public
-        .mul_generator(&group, &bn, &ctx)
+        .mul_generator2(&group, &bn, &mut ctx)
         .map_err(|e| km_err!(InvalidArgument, "EC private key: {e:?}"))?;
     let key = openssl::ec::EcKey::from_private_components(&group, &bn, &public)
         .map_err(|e| km_err!(InvalidArgument, "EC private key: {e:?}"))?;

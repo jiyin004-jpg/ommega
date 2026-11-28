@@ -137,7 +137,7 @@ impl crypto::EmittingOperation for OmmegaDesOperation {
         Ok(out)
     }
 
-    fn finish(mut self: Box<Self>) -> Result<Vec<u8>, Error> {
+    fn finish(self: Box<Self>) -> Result<Vec<u8>, Error> {
         if !self.padding() {
             if !self.pending.is_empty() {
                 return Err(km_err!(

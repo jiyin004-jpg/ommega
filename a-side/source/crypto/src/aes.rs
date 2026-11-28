@@ -298,7 +298,6 @@ pub(crate) fn gcm_decrypt_raw(
 #[cfg(test)]
 mod kmprobe_regression_tests {
     use super::*;
-    use crypto::{AadOperation as _, EmittingOperation as _};
 
     fn nonce() -> [u8; 12] {
         let mut n = [0u8; 12];
@@ -347,7 +346,7 @@ mod kmprobe_regression_tests {
         let mut enc = crypto::Aes::begin(
             &OmmegaAes,
             key.clone().into(),
-            mode.clone(),
+            mode,
             crypto::SymmetricOperation::Encrypt,
         )
         .unwrap();
@@ -442,7 +441,7 @@ mod kmprobe_regression_tests {
         let mut enc = crypto::Aes::begin_aead(
             &OmmegaAes,
             key.clone().into(),
-            mode.clone(),
+            mode,
             crypto::SymmetricOperation::Encrypt,
         )
         .unwrap();

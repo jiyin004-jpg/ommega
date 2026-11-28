@@ -24,36 +24,24 @@ anyhow = "1.0.104"
 thiserror = "2.0.19"
 nix = { version = "0.31.3", features = ["mman"] }
 ring = "0.17"
-aes = "0.8"
-cipher = "0.4"
-ctr = "0.9"
-aes-gcm = "0.10"
-des = "0.8"
-hmac = "0.12"
-sha2 = "0.10"
-sha1 = { version = "0.10", features = ["oid"] }
-md-5 = "0.10"
-hkdf = "0.12"
-cmac = "0.7"
-pbkdf2 = "0.12"
-subtle = "2"
+# 密码学操作统一走 OpenSSL。`vendored` 让每个 Android ABI 自带一份静态
+# libcrypto（实测只依赖系统 libc/libdl，不引入额外 .so）；3.5 起支持 ML-DSA，
+# AOSP 的 KeyMint 也要这套算法。
+openssl = { version = "0.10", features = ["vendored"] }
 getrandom = "0.3"
 rand_core = { version = "0.6", features = ["getrandom"] }
-# 密码学操作统一走 OpenSSL。`vendored` 让每个 Android ABI 自带一份静态
-# libcrypto（实测只依赖系统 libc/libdl，不引入额外 .so）；3.6 起支持 ML-DSA，
-# AOSP 的 KeyMint 也要这套算法，所以不再需要 RustCrypto 那套实现。
-openssl = { version = "0.10", features = ["vendored"] }
-rsa = { version = "0.9", features = ["sha2"] }
-p224 = { version = "0.13", features = ["ecdsa", "ecdh", "digest"] }
-p256 = { version = "0.13", features = ["ecdsa", "ecdh", "digest"] }
-p384 = { version = "0.13", features = ["ecdsa", "ecdh", "digest"] }
-p521 = { version = "0.13", features = ["ecdsa", "ecdh", "digest"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
-x25519-dalek = { version = "2", features = ["static_secrets", "reusable_secrets"] }
-ml-dsa = "0.1"
+# 下面这些只剩测试在用（独立交叉验证 OpenSSL 签出的东西）。
 ecdsa = { version = "0.16", features = ["der"] }
+p256 = { version = "0.13", features = ["ecdsa"] }
+p384 = { version = "0.13", features = ["ecdsa"] }
+p521 = { version = "0.13", features = ["ecdsa", "ecdh"] }
 elliptic-curve = { version = "0.13", features = ["sec1", "ecdh"] }
-signature = "2"
+# 还没换的部分：HKDF/PBKDF2 与 p521 遗留 KDF（见 km.rs）。
+hkdf = "0.12"
+pbkdf2 = "0.12"
+sha1 = { version = "0.10", features = ["oid"] }
+sha2 = "0.10"
+subtle = "2"
 der = { version = "0.8.1", features = ["alloc", "derive"] }
 sec1 = { version = "0.8.1", features = ["alloc", "der"] }
 spki = { version = "0.8.0" }
