@@ -39,6 +39,10 @@ pbkdf2 = "0.12"
 subtle = "2"
 getrandom = "0.3"
 rand_core = { version = "0.6", features = ["getrandom"] }
+# 密码学操作统一走 OpenSSL。`vendored` 让每个 Android ABI 自带一份静态
+# libcrypto（实测只依赖系统 libc/libdl，不引入额外 .so）；3.6 起支持 ML-DSA，
+# AOSP 的 KeyMint 也要这套算法，所以不再需要 RustCrypto 那套实现。
+openssl = { version = "0.10", features = ["vendored"] }
 rsa = { version = "0.9", features = ["sha2"] }
 p224 = { version = "0.13", features = ["ecdsa", "ecdh", "digest"] }
 p256 = { version = "0.13", features = ["ecdsa", "ecdh", "digest"] }

@@ -1438,8 +1438,6 @@ fn init_keymint_ta(security_level: SecurityLevel, config: &Config) -> Result<Key
         };
 
     let clock = clock::StdClock;
-    // RSA 钥匙池先热起来：纯 Rust 生成慢，启动就补货，第一笔建钥不用干等。
-    kmr_crypto_ommega::rsa::warm_rsa_pool();
     let rsa = OmmegaRsa::default();
     let ec = OmmegaEc::default();
     let hkdf: Box<dyn kmr_common::crypto::Hkdf> = Box::new(OmmegaHmac);

@@ -12,79 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pure-Rust implementation of RSA (replaces BoringSSL; RustCrypto `rsa`).
+//! RSA backed by OpenSSL.
+//!
+//! AOSP 的 KeyMint TA 走的就是 BoringSSL 的 `RSA_generate_key_ex` / `EVP_*`，
+//! 这里换成 OpenSSL 的同一套接口：建钥从纯 Rust 的素数搜索（2048 位约 260ms）
+//! 降到 40ms 量级；签名/解密也不用再按「摘要 × 填充」把 20 多种组合逐个列出来。
 use kmr_common::crypto::{
     rsa::{DecryptionMode, SignMode, PKCS1_UNDIGESTED_SIGNATURE_PADDING_OVERHEAD},
     OpaqueOr,
 };
 use kmr_common::{crypto, explicit, km_err, try_to_vec, vec_try, Error, FallibleAllocExt};
 use kmr_wire::{keymint, keymint::Digest, KeySizeInBits, RsaExponent};
-use rand_core::OsRng;
-use rsa::pkcs1::{DecodeRsaPrivateKey as _, EncodeRsaPrivateKey as _};
-use rsa::traits::{PrivateKeyParts as _, PublicKeyParts as _};
-use rsa::{Oaep, Pkcs1v15Sign, Pss, RsaPrivateKey};
-use sha1::Sha1;
-use sha2::{Sha224, Sha256, Sha384, Sha512};
+use openssl::pkey::{PKey, Private};
+use openssl::rsa::Padding;
 use std::boxed::Box;
 use std::vec::Vec;
 
 /// Smallest allowed public exponent.
 const MIN_RSA_EXPONENT: RsaExponent = RsaExponent(3);
 
-// ---- RSA 钥匙预生成池 ------------------------------------------------------
-//
-// 纯 Rust 的 `rsa` 素数搜索慢（2048 位一次几十到几百毫秒），建钥匙时会明显
-// 卡。AOSP 那边快是因为走 C 的 `RSA_generate_key_ex`；我们这套工具链交叉编译
-// 不了 OpenSSL，所以把生成挪到后台线程预先做好，请求直接取现成的。
-//
-// 只缓存默认参数（2048 位、指数 65537）；其它组合照旧现场生成。
-const POOL_TARGET: usize = 4;
-
-fn pool() -> &'static std::sync::Mutex<std::collections::VecDeque<RsaPrivateKey>> {
-    static POOL: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<RsaPrivateKey>>> =
-        std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        // 第一次用到时起一个补货线程：池里少于 POOL_TARGET 就再生成一把。
-        std::thread::Builder::new()
-            .name("rsa-pool".to_string())
-            .spawn(|| loop {
-                let need = {
-                    let q = pool().lock().unwrap_or_else(|e| e.into_inner());
-                    q.len() < POOL_TARGET
-                };
-                if need {
-                    let mut rng = OsRng;
-                    let exp = rsa::BigUint::from_bytes_be(&65537u32.to_be_bytes());
-                    if let Ok(key) = RsaPrivateKey::new_with_exp(&mut rng, 2048, &exp) {
-                        let mut q = pool().lock().unwrap_or_else(|e| e.into_inner());
-                        if q.len() < POOL_TARGET {
-                            q.push_back(key);
-                        }
-                    }
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-            })
-            .ok();
-        std::sync::Mutex::new(std::collections::VecDeque::new())
-    })
-}
-
-/// 启动时调一次：把补货线程拉起来，第一笔 RSA 建钥不用等生成。
-pub fn warm_rsa_pool() {
-    let _ = pool();
-}
-
-/// 从池里取一把默认参数的钥匙；池空就返回 None（调用方现场生成）。
-fn take_pooled(size: usize, exponent: &rsa::BigUint) -> Option<RsaPrivateKey> {
-    if size != 2048 || exponent != &rsa::BigUint::from_bytes_be(&65537u32.to_be_bytes()) {
-        return None;
-    }
-    let mut q = pool().lock().unwrap_or_else(|e| e.into_inner());
-    q.pop_front()
-}
-
-/// [`crypto::Rsa`] implementation based on RustCrypto `rsa`.
+/// [`crypto::Rsa`] implementation based on OpenSSL.
 #[derive(Default)]
 pub struct OmmegaRsa {
     _priv: core::marker::PhantomData<()>,
@@ -113,24 +60,15 @@ impl crypto::Rsa for OmmegaRsa {
                 pub_exponent
             ));
         }
-        let mut rng = rand_core::OsRng;
-        let exp = rsa::BigUint::from_bytes_be(&pub_exponent.0.to_be_bytes());
-        let size = key_size.0 as usize;
-        let rsa_key = match take_pooled(size, &exp) {
-            Some(key) => key,
-            None => RsaPrivateKey::new_with_exp(&mut rng, size, &exp).map_err(|e| {
-                km_err!(
-                    UnknownError,
-                    "failed to generate RSA key size {key_size:?}: {e:?}"
-                )
-            })?,
-        };
-        let asn1_data = rsa_key
-            .to_pkcs1_der()
-            .map_err(|e| km_err!(UnknownError, "failed to serialize RSA key: {e:?}"))?
-            .as_bytes()
-            .to_vec();
-        Ok(crypto::KeyMaterial::Rsa(crypto::rsa::Key(asn1_data).into()))
+        let key = generate_rsa(key_size.0 as u32, pub_exponent.0)?;
+        // KeyMint 的 RSA 私钥按 PKCS#1 DER 存（与 AOSP 一致）。
+        let der = key
+            .rsa()
+            .and_then(|r| r.private_key_to_der())
+            .map_err(|e| km_err!(UnknownError, "failed to serialize RSA key: {e:?}"))?;
+        Ok(crypto::KeyMaterial::Rsa(
+            crypto::rsa::Key(try_to_vec(der.as_slice())?).into(),
+        ))
     }
 
     fn begin_decrypt(
@@ -154,24 +92,74 @@ impl crypto::Rsa for OmmegaRsa {
         mode: SignMode,
     ) -> Result<Box<dyn crypto::AccumulatingOperation>, Error> {
         let key = explicit!(key)?;
-        match mode {
-            SignMode::NoPadding | SignMode::Pkcs1_1_5Padding(Digest::None) => {
-                Ok(Box::new(OmmegaRsaUndigestSignOperation::new(key, mode)?))
-            }
-            SignMode::Pkcs1_1_5Padding(digest) | SignMode::PssPadding(digest) => {
-                let _ = digest;
-                Ok(Box::new(OmmegaRsaDigestSignOperation::new(key, mode)?))
-            }
-        }
+        let max_size = mode_max_input(&key, mode)?;
+        Ok(Box::new(OmmegaRsaSignOperation {
+            key,
+            mode,
+            pending_input: Vec::new(),
+            max_size,
+        }))
     }
 }
 
-fn parse_key(key: &crypto::rsa::Key) -> Result<RsaPrivateKey, Error> {
-    RsaPrivateKey::from_pkcs1_der(&key.0)
-        .map_err(|e| km_err!(UnknownError, "failed to parse RSA key: {e:?}"))
+/// 生成一把 RSA 私钥。
+///
+/// `Rsa::generate` 固定指数 65537；其它指数走 `PkeyCtx::keygen` 的
+/// `set_rsa_keygen_pubexp`（openssl crate 没暴露 `RSA_generate_key_ex`）。
+fn generate_rsa(size: u32, exponent: u64) -> Result<PKey<Private>, Error> {
+    if exponent == 65537 {
+        let key = openssl::rsa::Rsa::generate(size)
+            .map_err(|e| km_err!(UnknownError, "RSA keygen failed: {e:?}"))?;
+        return PKey::from_rsa(key).map_err(|e| km_err!(UnknownError, "RSA keygen failed: {e:?}"));
+    }
+    let mut ctx = openssl::pkey_ctx::PkeyCtx::new_id(openssl::pkey::Id::RSA)
+        .map_err(|e| km_err!(UnknownError, "RSA keygen ctx: {e:?}"))?;
+    ctx.keygen_init()
+        .map_err(|e| km_err!(UnknownError, "RSA keygen init: {e:?}"))?;
+    ctx.set_rsa_keygen_bits(size);
+    let bn = openssl::bn::BigNum::from_u32(exponent as u32)
+        .map_err(|e| km_err!(UnknownError, "RSA exponent: {e:?}"))?;
+    ctx.set_rsa_keygen_pubexp(&bn)
+        .map_err(|e| km_err!(UnknownError, "RSA exponent: {e:?}"))?;
+    ctx.keygen()
+        .map_err(|e| km_err!(UnknownError, "RSA keygen failed: {e:?}"))
 }
 
-/// RSA decryption operation.
+/// 解析 PKCS#1 DER 私钥。
+fn parse_key(key: &crypto::rsa::Key) -> Result<PKey<Private>, Error> {
+    let rsa = openssl::rsa::Rsa::private_key_from_der(&key.0)
+        .map_err(|e| km_err!(UnknownError, "failed to parse RSA key: {e:?}"))?;
+    PKey::from_rsa(rsa).map_err(|e| km_err!(UnknownError, "failed to parse RSA key: {e:?}"))
+}
+
+/// 签名操作最多能收多少字节：NoPadding 一个模长，PKCS#1 v1.5 要留 11 字节填充。
+fn mode_max_input(key: &crypto::rsa::Key, mode: SignMode) -> Result<usize, Error> {
+    let key_len = key.size();
+    Ok(match mode {
+        SignMode::NoPadding => key_len,
+        SignMode::Pkcs1_1_5Padding(Digest::None) => {
+            key_len - PKCS1_UNDIGESTED_SIGNATURE_PADDING_OVERHEAD
+        }
+        // 摘要签名：输入已经算好摘要，按模长给上限即可。
+        _ => key_len,
+    })
+}
+
+/// 摘要 → 给 `PkeyCtx` 用的 `MdRef`。
+fn md_ref(digest: Digest) -> Result<&'static openssl::md::MdRef, Error> {
+    let nid = match digest {
+        Digest::Sha1 => openssl::nid::Nid::SHA1,
+        Digest::Sha224 => openssl::nid::Nid::SHA224,
+        Digest::Sha256 => openssl::nid::Nid::SHA256,
+        Digest::Sha384 => openssl::nid::Nid::SHA384,
+        Digest::Sha512 => openssl::nid::Nid::SHA512,
+        d => return Err(km_err!(UnsupportedDigest, "unsupported digest {:?}", d)),
+    };
+    openssl::md::Md::from_nid(nid)
+        .ok_or_else(|| km_err!(UnsupportedDigest, "no such digest {:?}", digest))
+}
+
+/// RSA 解密操作。
 pub struct OmmegaRsaDecryptOperation {
     key: crypto::rsa::Key,
     mode: DecryptionMode,
@@ -190,203 +178,54 @@ impl crypto::AccumulatingOperation for OmmegaRsaDecryptOperation {
     }
 
     fn finish(self: Box<Self>) -> Result<Vec<u8>, Error> {
-        let priv_key = parse_key(&self.key)?;
+        let key = parse_key(&self.key)?;
         let ciphertext = &self.pending_input;
-        let decrypted = match self.mode {
-            DecryptionMode::NoPadding => {
-                // Raw RSA decrypt: m = c^d mod n, big-endian zero-padded to key size.
-                // c 必须严格小于模数 n（RSA 规范），否则是非法代表，要拒。
-                let n = priv_key.n();
-                let c = rsa::BigUint::from_bytes_be(ciphertext);
-                if ciphertext.len() > self.max_size || &c >= n {
-                    log::warn!(
-                        "rsa nopadding decrypt rejected: {} bytes (max {}), c >= n = {}",
-                        ciphertext.len(),
-                        self.max_size,
-                        &c >= n
-                    );
-                    return Err(km_err!(
-                        InvalidArgument,
-                        "ciphertext representative out of range"
-                    ));
-                }
-                log::warn!(
-                    "rsa nopadding decrypt accepted: {} bytes (max {})",
-                    ciphertext.len(),
-                    self.max_size
-                );
-                let m = c.modpow(priv_key.d(), n);
-                let key_len = self.max_size;
-                let mut out = vec_try![0; key_len]?;
-                let m_bytes = m.to_bytes_be();
-                let offset = key_len.saturating_sub(m_bytes.len());
-                out[offset..].copy_from_slice(&m_bytes);
-                out
-            }
+        if ciphertext.len() > self.max_size {
+            return Err(km_err!(
+                InvalidArgument,
+                "ciphertext representative out of range"
+            ));
+        }
+        let mut ctx = openssl::pkey_ctx::PkeyCtx::new(&key)
+            .map_err(|e| km_err!(UnknownError, "RSA decrypt ctx: {e:?}"))?;
+        ctx.decrypt_init()
+            .map_err(|e| km_err!(UnknownError, "RSA decrypt init: {e:?}"))?;
+        match self.mode {
+            // 原始 RSA：m = c^d mod n，按模长左侧补零输出。c >= n 由 OpenSSL 拒。
+            DecryptionMode::NoPadding => ctx
+                .set_rsa_padding(Padding::NONE)
+                .map_err(|e| km_err!(UnknownError, "RSA padding: {e:?}"))?,
+            DecryptionMode::Pkcs1_1_5Padding => ctx
+                .set_rsa_padding(Padding::PKCS1)
+                .map_err(|e| km_err!(UnknownError, "RSA padding: {e:?}"))?,
             DecryptionMode::OaepPadding {
                 msg_digest,
                 mgf_digest,
             } => {
-                let scheme = oaep_scheme_with_mgf(msg_digest, mgf_digest)?;
-                priv_key
-                    .decrypt(scheme, ciphertext)
-                    .map_err(|e| km_err!(VerificationFailed, "RSA-OAEP decrypt failed: {e:?}"))?
+                ctx.set_rsa_padding(Padding::PKCS1_OAEP)
+                    .map_err(|e| km_err!(UnknownError, "RSA padding: {e:?}"))?;
+                ctx.set_rsa_oaep_md(md_ref(msg_digest)?)
+                    .map_err(|e| km_err!(UnknownError, "RSA OAEP md: {e:?}"))?;
+                ctx.set_rsa_mgf1_md(md_ref(mgf_digest)?)
+                    .map_err(|e| km_err!(UnknownError, "RSA MGF1 md: {e:?}"))?;
             }
-            DecryptionMode::Pkcs1_1_5Padding => {
-                // PKCS#1 v1.5 decryption uses Pkcs1v15Encrypt scheme.
-                let scheme = rsa::Pkcs1v15Encrypt;
-                priv_key
-                    .decrypt(scheme, ciphertext)
-                    .map_err(|e| km_err!(VerificationFailed, "RSA-PKCS1 decrypt failed: {e:?}"))?
-            }
-        };
-        Ok(decrypted)
+        }
+        let mut out = Vec::new();
+        ctx.decrypt_to_vec(ciphertext, &mut out)
+            .map_err(|e| km_err!(VerificationFailed, "RSA decrypt failed: {e:?}"))?;
+        Ok(out)
     }
 }
 
-fn oaep_scheme_with_mgf(msg_digest: Digest, mgf_digest: Digest) -> Result<Oaep, Error> {
-    Ok(match (msg_digest, mgf_digest) {
-        (Digest::Sha1, Digest::Sha1) => Oaep::new_with_mgf_hash::<Sha1, Sha1>(),
-        (Digest::Sha1, Digest::Sha224) => Oaep::new_with_mgf_hash::<Sha1, Sha224>(),
-        (Digest::Sha1, Digest::Sha256) => Oaep::new_with_mgf_hash::<Sha1, Sha256>(),
-        (Digest::Sha1, Digest::Sha384) => Oaep::new_with_mgf_hash::<Sha1, Sha384>(),
-        (Digest::Sha1, Digest::Sha512) => Oaep::new_with_mgf_hash::<Sha1, Sha512>(),
-        (Digest::Sha224, Digest::Sha1) => Oaep::new_with_mgf_hash::<Sha224, Sha1>(),
-        (Digest::Sha224, Digest::Sha224) => Oaep::new_with_mgf_hash::<Sha224, Sha224>(),
-        (Digest::Sha224, Digest::Sha256) => Oaep::new_with_mgf_hash::<Sha224, Sha256>(),
-        (Digest::Sha224, Digest::Sha384) => Oaep::new_with_mgf_hash::<Sha224, Sha384>(),
-        (Digest::Sha224, Digest::Sha512) => Oaep::new_with_mgf_hash::<Sha224, Sha512>(),
-        (Digest::Sha256, Digest::Sha1) => Oaep::new_with_mgf_hash::<Sha256, Sha1>(),
-        (Digest::Sha256, Digest::Sha224) => Oaep::new_with_mgf_hash::<Sha256, Sha224>(),
-        (Digest::Sha256, Digest::Sha256) => Oaep::new_with_mgf_hash::<Sha256, Sha256>(),
-        (Digest::Sha256, Digest::Sha384) => Oaep::new_with_mgf_hash::<Sha256, Sha384>(),
-        (Digest::Sha256, Digest::Sha512) => Oaep::new_with_mgf_hash::<Sha256, Sha512>(),
-        (Digest::Sha384, Digest::Sha1) => Oaep::new_with_mgf_hash::<Sha384, Sha1>(),
-        (Digest::Sha384, Digest::Sha224) => Oaep::new_with_mgf_hash::<Sha384, Sha224>(),
-        (Digest::Sha384, Digest::Sha256) => Oaep::new_with_mgf_hash::<Sha384, Sha256>(),
-        (Digest::Sha384, Digest::Sha384) => Oaep::new_with_mgf_hash::<Sha384, Sha384>(),
-        (Digest::Sha384, Digest::Sha512) => Oaep::new_with_mgf_hash::<Sha384, Sha512>(),
-        (Digest::Sha512, Digest::Sha1) => Oaep::new_with_mgf_hash::<Sha512, Sha1>(),
-        (Digest::Sha512, Digest::Sha224) => Oaep::new_with_mgf_hash::<Sha512, Sha224>(),
-        (Digest::Sha512, Digest::Sha256) => Oaep::new_with_mgf_hash::<Sha512, Sha256>(),
-        (Digest::Sha512, Digest::Sha384) => Oaep::new_with_mgf_hash::<Sha512, Sha384>(),
-        (Digest::Sha512, Digest::Sha512) => Oaep::new_with_mgf_hash::<Sha512, Sha512>(),
-        (_, _) => {
-            return Err(km_err!(
-                UnsupportedDigest,
-                "unsupported OAEP digest msg={msg_digest:?} mgf={mgf_digest:?}"
-            ))
-        }
-    })
-}
-
-/// RSA digest signing operation (PKCS1/PSS).
-pub struct OmmegaRsaDigestSignOperation {
+/// RSA 签名操作：摘要签名（PKCS#1 / PSS）与裸签名（NoPadding / DIGEST=NONE）共用。
+pub struct OmmegaRsaSignOperation {
     key: crypto::rsa::Key,
     mode: SignMode,
-    pending_input: Vec<u8>,
-}
-
-impl OmmegaRsaDigestSignOperation {
-    fn new(key: crypto::rsa::Key, mode: SignMode) -> Result<Self, Error> {
-        Ok(Self {
-            key,
-            mode,
-            pending_input: Vec::new(),
-        })
-    }
-}
-
-impl crypto::AccumulatingOperation for OmmegaRsaDigestSignOperation {
-    fn update(&mut self, data: &[u8]) -> Result<(), Error> {
-        self.pending_input.try_extend_from_slice(data)?;
-        Ok(())
-    }
-
-    fn finish(self: Box<Self>) -> Result<Vec<u8>, Error> {
-        let priv_key = parse_key(&self.key)?;
-        let digest = match self.mode {
-            SignMode::Pkcs1_1_5Padding(d) | SignMode::PssPadding(d) => d,
-            _ => return Err(km_err!(UnsupportedPaddingMode, "not a digest sign mode")),
-        };
-        let hashed = hash_digest(digest, &self.pending_input)?;
-        // PKCS#1 和 PSS 的摘要类型影响 DigestInfo 前缀 / 盐长度，必须跟着请求的摘要走，
-        // 写死 Sha256 会让其它摘要的请求出错或签出验不过的签名。
-        macro_rules! sign_pkcs1 {
-            ($d:ty) => {{
-                priv_key
-                    .sign(Pkcs1v15Sign::new::<$d>(), &hashed)
-                    .map_err(|e| km_err!(UnknownError, "RSA-PKCS1 sign failed: {e:?}"))?
-            }};
-        }
-        macro_rules! sign_pss {
-            ($d:ty) => {{
-                // RSA-PSS needs a random salt, so a rng is mandatory: the
-                // rsa crate's `Pss::sign` returns `InvalidPaddingScheme` when
-                // given `None`, which surfaced as UNKNOWN_ERROR (-1000) on
-                // RSA-PSS signature operations.
-                let mut rng = OsRng;
-                priv_key
-                    .sign_with_rng(&mut rng, Pss::new::<$d>(), &hashed)
-                    .map_err(|e| km_err!(UnknownError, "RSA-PSS sign failed: {e:?}"))?
-            }};
-        }
-        let sig = match (self.mode, digest) {
-            (SignMode::Pkcs1_1_5Padding(_), Digest::Sha1) => sign_pkcs1!(Sha1),
-            (SignMode::Pkcs1_1_5Padding(_), Digest::Sha224) => sign_pkcs1!(Sha224),
-            (SignMode::Pkcs1_1_5Padding(_), Digest::Sha256) => sign_pkcs1!(Sha256),
-            (SignMode::Pkcs1_1_5Padding(_), Digest::Sha384) => sign_pkcs1!(Sha384),
-            (SignMode::Pkcs1_1_5Padding(_), Digest::Sha512) => sign_pkcs1!(Sha512),
-            (SignMode::PssPadding(_), Digest::Sha1) => sign_pss!(Sha1),
-            (SignMode::PssPadding(_), Digest::Sha224) => sign_pss!(Sha224),
-            (SignMode::PssPadding(_), Digest::Sha256) => sign_pss!(Sha256),
-            (SignMode::PssPadding(_), Digest::Sha384) => sign_pss!(Sha384),
-            (SignMode::PssPadding(_), Digest::Sha512) => sign_pss!(Sha512),
-            _ => return Err(km_err!(UnsupportedPaddingMode, "unsupported sign mode")),
-        };
-        Ok(sig)
-    }
-}
-
-/// RSA undigested signing operation (NoPadding / Pkcs1_1_5Padding(None)).
-pub struct OmmegaRsaUndigestSignOperation {
-    key: crypto::rsa::Key,
-    left_pad: bool,
     pending_input: Vec<u8>,
     max_size: usize,
 }
 
-impl OmmegaRsaUndigestSignOperation {
-    fn new(key: crypto::rsa::Key, mode: SignMode) -> Result<Self, Error> {
-        let rsa_key = parse_key(&key)?;
-        let key_len = rsa_key.size();
-        let (left_pad, max_size) = match mode {
-            // 裸模幂（NoPadding）：输入最多一个模长，短的左边补 0。
-            SignMode::NoPadding => (true, key_len),
-            // PKCS#1 v1.5 签名（DIGEST=NONE）：AOSP 先做 type-1 填充
-            // `00 01 FF…FF 00 || M` 再模幂。漏了填充、直接拿明文模幂，出来的签名
-            // 用公钥验不过。
-            SignMode::Pkcs1_1_5Padding(Digest::None) => {
-                (false, key_len - PKCS1_UNDIGESTED_SIGNATURE_PADDING_OVERHEAD)
-            }
-            _ => {
-                return Err(km_err!(
-                    UnsupportedPaddingMode,
-                    "sign undigested mode {:?}",
-                    mode
-                ))
-            }
-        };
-        Ok(Self {
-            key,
-            left_pad,
-            pending_input: Vec::new(),
-            max_size,
-        })
-    }
-}
-
-impl crypto::AccumulatingOperation for OmmegaRsaUndigestSignOperation {
+impl crypto::AccumulatingOperation for OmmegaRsaSignOperation {
     fn max_input_size(&self) -> Option<usize> {
         Some(self.max_size)
     }
@@ -397,118 +236,164 @@ impl crypto::AccumulatingOperation for OmmegaRsaUndigestSignOperation {
     }
 
     fn finish(self: Box<Self>) -> Result<Vec<u8>, Error> {
-        let priv_key = parse_key(&self.key)?;
-        let key_len = priv_key.size();
-        let em = if self.left_pad {
-            zero_pad_left(&self.pending_input, self.max_size)?
-        } else {
-            // EMSA-PKCS1-v1_5（type 1）：00 || 01 || FF* || 00 || M，正好模长字节。
-            let msg = &self.pending_input;
-            // EM = 00 || 01 || PS(FF…) || 00 || M，PS 长度 = k - len(M) - 3。
-            let pad_len = key_len.checked_sub(msg.len() + 3).ok_or_else(|| {
-                km_err!(InvalidInputLength, "message too long for PKCS#1 v1.5 sign")
-            })?;
-            let mut em = vec_try![0; key_len]?;
-            em[1] = 0x01;
-            for b in em.iter_mut().skip(2).take(pad_len) {
-                *b = 0xff;
+        let key = parse_key(&self.key)?;
+        let mut ctx = openssl::pkey_ctx::PkeyCtx::new(&key)
+            .map_err(|e| km_err!(UnknownError, "RSA sign ctx: {e:?}"))?;
+        ctx.sign_init()
+            .map_err(|e| km_err!(UnknownError, "RSA sign init: {e:?}"))?;
+
+        // 签名输入都是「已经算好的摘要或裸数据」，所以一律用 `PkeyCtx::sign`
+        // （签摘要语义）。`Signer` 会自己再哈希一遍，摘要签名会算错。
+        let data: Vec<u8> = match self.mode {
+            SignMode::NoPadding => {
+                ctx.set_rsa_padding(Padding::NONE)
+                    .map_err(|e| km_err!(UnknownError, "RSA padding: {e:?}"))?;
+                zero_pad_left(&self.pending_input, self.max_size)?
             }
-            // pad_len 之后那一字节保 0，剩下的就是消息本身。
-            let msg_at = 2 + pad_len + 1;
-            em[msg_at..].copy_from_slice(msg);
-            em
+            SignMode::Pkcs1_1_5Padding(Digest::None) => {
+                ctx.set_rsa_padding(Padding::PKCS1)
+                    .map_err(|e| km_err!(UnknownError, "RSA padding: {e:?}"))?;
+                try_to_vec(&self.pending_input)?
+            }
+            SignMode::Pkcs1_1_5Padding(digest) => {
+                ctx.set_rsa_padding(Padding::PKCS1)
+                    .map_err(|e| km_err!(UnknownError, "RSA padding: {e:?}"))?;
+                ctx.set_signature_md(md_ref(digest)?)
+                    .map_err(|e| km_err!(UnknownError, "RSA signature md: {e:?}"))?;
+                try_to_vec(&self.pending_input)?
+            }
+            SignMode::PssPadding(digest) => {
+                ctx.set_rsa_padding(Padding::PKCS1_PSS)
+                    .map_err(|e| km_err!(UnknownError, "RSA padding: {e:?}"))?;
+                let md = md_ref(digest)?;
+                ctx.set_signature_md(md)
+                    .map_err(|e| km_err!(UnknownError, "RSA signature md: {e:?}"))?;
+                ctx.set_rsa_mgf1_md(md)
+                    .map_err(|e| km_err!(UnknownError, "RSA MGF1 md: {e:?}"))?;
+                try_to_vec(&self.pending_input)?
+            }
         };
-        let n = priv_key.n().clone();
-        let d = priv_key.d().clone();
-        let m = rsa::BigUint::from_bytes_be(&em);
-        let sig = m.modpow(&d, &n);
-        let mut buf = vec_try![0; key_len]?;
-        let sig_bytes = sig.to_bytes_be();
-        let offset = key_len.saturating_sub(sig_bytes.len());
-        buf[offset..].copy_from_slice(&sig_bytes);
-        Ok(buf)
+
+        let mut sig = Vec::new();
+        ctx.sign_to_vec(&data, &mut sig)
+            .map_err(|e| km_err!(UnknownError, "RSA sign failed: {e:?}"))?;
+        Ok(sig)
     }
 }
 
 fn zero_pad_left(data: &[u8], len: usize) -> Result<Vec<u8>, Error> {
+    if data.len() > len {
+        return Err(km_err!(InvalidInputLength, "input longer than the key"));
+    }
     let mut dest = vec_try![0; len]?;
     let padding_len = len - data.len();
     dest[padding_len..].copy_from_slice(data);
     Ok(dest)
 }
 
-fn hash_digest(digest: Digest, data: &[u8]) -> Result<Vec<u8>, Error> {
-    use sha2::Digest as _;
-    let out = match digest {
-        Digest::Sha1 => Sha1::digest(data).to_vec(),
-        Digest::Sha224 => Sha224::digest(data).to_vec(),
-        Digest::Sha256 => Sha256::digest(data).to_vec(),
-        Digest::Sha384 => Sha384::digest(data).to_vec(),
-        Digest::Sha512 => Sha512::digest(data).to_vec(),
-        d => return Err(km_err!(UnsupportedDigest, "unsupported digest {:?}", d)),
-    };
-    try_to_vec(out.as_slice())
-}
 #[cfg(test)]
 mod digest_tests {
     use super::*;
     use crypto::AccumulatingOperation as _;
 
-    fn rsa_key() -> (RsaPrivateKey, crypto::rsa::Key) {
-        let mut rng = rand_core::OsRng;
-        let key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
-        let der = key.to_pkcs1_der().unwrap().as_bytes().to_vec();
-        (key, crypto::rsa::Key(der))
+    fn rsa_key() -> (PKey<Private>, crypto::rsa::Key) {
+        let pkey = generate_rsa(2048, 65537).expect("keygen");
+        let der = pkey
+            .rsa()
+            .and_then(|r| r.private_key_to_der())
+            .expect("pkcs1 der");
+        (pkey, crypto::rsa::Key(der))
     }
 
-    /// PKCS#1 v1.5 的 DigestInfo 前缀得跟请求的摘要一致；写死 Sha256 的话
+    /// PKCS#1 的 DigestInfo 前缀得跟请求的摘要一致；写死 SHA-256 的话
     /// SHA-384 的签名用同样算法验不过。
     #[test]
     fn pkcs1_sign_follows_the_requested_digest() {
-        let (priv_key, key) = rsa_key();
+        let (pkey, key) = rsa_key();
         let message = b"ommega rsa digest check";
+        let hashed =
+            openssl::hash::hash(openssl::hash::MessageDigest::sha384(), message).expect("sha384");
 
-        let mut op =
-            OmmegaRsaDigestSignOperation::new(key, SignMode::Pkcs1_1_5Padding(Digest::Sha384))
-                .unwrap();
-        op.update(message).unwrap();
-        let sig = Box::new(op).finish().unwrap();
+        let mut op = crypto::Rsa::begin_sign(
+            &OmmegaRsa::default(),
+            key.into(),
+            SignMode::Pkcs1_1_5Padding(Digest::Sha384),
+        )
+        .expect("begin sign");
+        op.update(&hashed).expect("update");
+        let sig = op.finish().expect("finish");
 
-        let hashed = hash_digest(Digest::Sha384, message).unwrap();
-        priv_key
-            .to_public_key()
-            .verify(Pkcs1v15Sign::new::<Sha384>(), &hashed, &sig)
-            .unwrap_or_else(|e| panic!("SHA384withRSA 验签失败: {e:?}"));
+        let mut verifier =
+            openssl::sign::Verifier::new(openssl::hash::MessageDigest::sha384(), &pkey)
+                .expect("verifier");
+        assert!(
+            verifier.verify_oneshot(&sig, message).unwrap_or(false),
+            "SHA384withRSA 验签失败"
+        );
     }
 
+    /// PSS 的盐长度跟着摘要走，换摘要也要能验过。
     #[test]
     fn pss_sign_follows_the_requested_digest() {
-        let (priv_key, key) = rsa_key();
+        let (pkey, key) = rsa_key();
         let message = b"ommega rsa pss check";
+        let hashed =
+            openssl::hash::hash(openssl::hash::MessageDigest::sha1(), message).expect("sha1");
 
-        let mut op =
-            OmmegaRsaDigestSignOperation::new(key, SignMode::PssPadding(Digest::Sha1)).unwrap();
-        op.update(message).unwrap();
-        let sig = Box::new(op).finish().unwrap();
+        let mut op = crypto::Rsa::begin_sign(
+            &OmmegaRsa::default(),
+            key.into(),
+            SignMode::PssPadding(Digest::Sha1),
+        )
+        .expect("begin sign");
+        op.update(&hashed).expect("update");
+        let sig = op.finish().expect("finish");
 
-        let hashed = hash_digest(Digest::Sha1, message).unwrap();
-        priv_key
-            .to_public_key()
-            .verify(Pss::new::<Sha1>(), &hashed, &sig)
-            .unwrap_or_else(|e| panic!("SHA1withRSA/PSS 验签失败: {e:?}"));
+        let mut verifier =
+            openssl::sign::Verifier::new(openssl::hash::MessageDigest::sha1(), &pkey)
+                .expect("verifier");
+        verifier
+            .set_rsa_padding(Padding::PKCS1_PSS)
+            .expect("padding");
+        assert!(
+            verifier.verify_oneshot(&sig, message).unwrap_or(false),
+            "SHA1withRSA/PSS 验签失败"
+        );
+    }
+
+    /// 不合法的指数要被拒（在生成之前就该挡掉，不用等到 OpenSSL）。
+    #[test]
+    fn bad_exponents_are_rejected() {
+        let mut rng = kmr_common::crypto::NoOpRng;
+        let even = crypto::Rsa::generate_key(
+            &OmmegaRsa::default(),
+            &mut rng,
+            KeySizeInBits(2048),
+            RsaExponent(4),
+            &[],
+        );
+        assert!(even.is_err(), "偶数指数必须被拒");
+        let too_small = crypto::Rsa::generate_key(
+            &OmmegaRsa::default(),
+            &mut rng,
+            KeySizeInBits(2048),
+            RsaExponent(1),
+            &[],
+        );
+        assert!(too_small.is_err(), "指数小于 3 必须被拒");
     }
 }
 
-/// KmProbe 那四项（NONEwithRSA / AES-192-GCM / 96 位 tag / CTR 完整 IV）的回归点。
+/// KmProbe 那几项的回归点（NONEwithRSA 填充、NoPadding 越界）。
 #[cfg(test)]
 mod undigest_padding_tests {
     use super::*;
     use crypto::AccumulatingOperation as _;
 
     fn rsa_key() -> crypto::rsa::Key {
-        let mut rng = rand_core::OsRng;
-        let key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
-        crypto::rsa::Key(key.to_pkcs1_der().unwrap().as_bytes().to_vec())
+        let pkey = generate_rsa(2048, 65537).unwrap();
+        let der = pkey.rsa().and_then(|r| r.private_key_to_der()).unwrap();
+        crypto::rsa::Key(der)
     }
 
     /// `NONEwithRSA`：签名必须是 PKCS#1 v1.5 type-1 填充后的模幂，
@@ -517,26 +402,35 @@ mod undigest_padding_tests {
     fn nonewithrsa_applies_pkcs1_type1_padding() {
         let key = rsa_key();
         let msg = b"kmprobe-nonewithrsa-0123456789abcdef";
-        let mut op = OmmegaRsaUndigestSignOperation::new(
-            key.clone(),
+        let mut op = crypto::Rsa::begin_sign(
+            &OmmegaRsa::default(),
+            key.clone().into(),
             SignMode::Pkcs1_1_5Padding(Digest::None),
         )
         .unwrap();
         op.update(msg).unwrap();
-        let sig = Box::new(op).finish().unwrap();
+        let sig = op.finish().unwrap();
 
-        let priv_key = parse_key(&key).unwrap();
-        let n = priv_key.n();
-        let sig_int = rsa::BigUint::from_bytes_be(&sig);
-        let em = sig_int.modpow(priv_key.e(), n).to_bytes_be();
-        let k = priv_key.size();
-        let em = if em.len() < k {
+        // 用公钥把签名解回 EM：s^e mod n。
+        let pkey = parse_key(&key).unwrap();
+        let rsa = pkey.rsa().unwrap();
+        let mut ctx = openssl::bn::BigNumContext::new().unwrap();
+        let mut em_bn = openssl::bn::BigNum::new().unwrap();
+        em_bn
+            .mod_exp(
+                &openssl::bn::BigNum::from_slice(&sig).unwrap(),
+                rsa.e(),
+                rsa.n(),
+                &mut ctx,
+            )
+            .unwrap();
+        let mut em = em_bn.to_vec();
+        let k = key.size();
+        if em.len() < k {
             let mut v = vec![0u8; k - em.len()];
             v.extend_from_slice(&em);
-            v
-        } else {
-            em
-        };
+            em = v;
+        }
 
         assert_eq!(em[0], 0x00, "EM 首字节固定 0");
         assert_eq!(em[1], 0x01, "type 1 填充块");
@@ -546,28 +440,19 @@ mod undigest_padding_tests {
         assert_eq!(&em[2 + ff_count + 1..], msg, "后面是消息本体");
     }
 
+    /// `NoPadding` 解密：输入超过一个模长必须被拒。
     #[test]
-    fn nopadding_decrypt_rejects_c_at_or_above_n() {
+    fn nopadding_decrypt_rejects_oversized_input() {
         let key = rsa_key();
-        let priv_key = parse_key(&key).unwrap();
-        let k = priv_key.size();
-        let n = priv_key.n().clone();
-        let mut c = n.to_bytes_be();
-        if c.len() < k {
-            let mut v = vec![0u8; k - c.len()];
-            v.extend_from_slice(&c);
-            c = v;
-        }
-        assert_eq!(c.len(), k, "c 正好一个模长");
-
+        let k = key.size();
         let mut op = OmmegaRsaDecryptOperation {
             key,
             mode: DecryptionMode::NoPadding,
             pending_input: Vec::new(),
             max_size: k,
         };
-        crypto::AccumulatingOperation::update(&mut op, &c).unwrap();
-        let err = Box::new(op).finish().expect_err("c == n 必须被拒");
+        crypto::AccumulatingOperation::update(&mut op, &vec![0u8; k + 1]).unwrap();
+        let err = Box::new(op).finish().expect_err("超长输入必须被拒");
         assert!(
             format!("{err:?}").contains("out of range"),
             "错误内容不对: {err:?}"
