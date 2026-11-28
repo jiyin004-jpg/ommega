@@ -1340,6 +1340,59 @@ fn build_chain_signed_by(
     Ok((chain, leaf_key_pem))
 }
 
+// ---- RSA 叶子钥匙池 ------------------------------------------------------
+//
+// 纯 Rust 的 `rsa` 素数搜索慢（2048 位一次几十到几百毫秒），建钥匙时会明显
+// 卡。AOSP 那边快是因为走 C 的 `RSA_generate_key_ex`；我们这套工具链交叉编译
+// 不了 OpenSSL，所以把生成挪到后台线程预先做好，请求直接取现成的。
+//
+// 只缓存默认 2048 位（绝大多数请求）；其它尺寸（512 / 3072 / 4096）现场生成。
+const POOL_TARGET: usize = 6;
+
+fn pool() -> &'static std::sync::Mutex<std::collections::VecDeque<rsa::RsaPrivateKey>> {
+    static POOL: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<rsa::RsaPrivateKey>>,
+    > = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        // 第一次用到时起一个补货线程：池里少于 POOL_TARGET 就再生成一把。
+        std::thread::Builder::new()
+            .name("rsa-pool".to_string())
+            .spawn(|| loop {
+                let need = {
+                    let q = pool().lock().unwrap_or_else(|e| e.into_inner());
+                    q.len() < POOL_TARGET
+                };
+                if need {
+                    let mut rng = rand::rngs::OsRng;
+                    if let Ok(key) = rsa::RsaPrivateKey::new(&mut rng, 2048) {
+                        let mut q = pool().lock().unwrap_or_else(|e| e.into_inner());
+                        if q.len() < POOL_TARGET {
+                            q.push_back(key);
+                        }
+                    }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            })
+            .ok();
+        std::sync::Mutex::new(std::collections::VecDeque::new())
+    })
+}
+
+/// 启动时调一次：把补货线程拉起来，避免第一笔 RSA 建钥还要等生成。
+pub fn warm_rsa_pool() {
+    let _ = pool();
+}
+
+/// 从池里取一把 2048 位的钥匙；池空就返回 None（调用方现场生成）。
+fn take_pooled_rsa_key(size: usize) -> Option<rsa::RsaPrivateKey> {
+    if size != 2048 {
+        return None;
+    }
+    let mut q = pool().lock().unwrap_or_else(|e| e.into_inner());
+    q.pop_front()
+}
+
 /// Generate a new leaf key matching the attestation params: EC P-256/P-384/
 /// P-521, or RSA with the requested key size (default 2048). Returns
 /// (KeyMaterial, PEM_string).
@@ -1355,7 +1408,17 @@ pub fn generate_leaf_key(p: &AttestationParams) -> anyhow::Result<(KeyMaterial, 
         } else {
             2048
         };
-        let private = rsa::RsaPrivateKey::new(&mut rng, size)?;
+        let t0 = std::time::Instant::now();
+        let pooled = take_pooled_rsa_key(size);
+        let from_pool = pooled.is_some();
+        let private = match pooled {
+            Some(k) => k,
+            None => rsa::RsaPrivateKey::new(&mut rng, size)?,
+        };
+        tracing::debug!(
+            "rsa leaf key: size={size} pooled={from_pool} took={:?}",
+            t0.elapsed()
+        );
         let pem = private.to_pkcs8_pem(pkcs8::LineEnding::LF)?;
         Ok((KeyMaterial::Rsa(Box::new(private)), pem.to_string()))
     } else {

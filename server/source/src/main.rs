@@ -346,6 +346,9 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::from_default_env().add_directive(tracing::Level::INFO.into()))
         .init();
 
+    // RSA 叶子钥匙池先热起来：纯 Rust 生成慢，启动就补货，第一笔建钥不用干等。
+    relay_rs::cert::warm_rsa_pool();
+
     let cfg = Arc::new(Config::load());
     // 长期状态库（会话表 + 槽位登记表）先开出来：开不了就直接退出，别带着空会话表跑
     // —— 那等于 A 端所有远程钥匙当场判死（见 statedb::open_checked 里的理由）。
