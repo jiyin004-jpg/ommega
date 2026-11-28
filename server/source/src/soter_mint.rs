@@ -21,10 +21,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
-use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey};
-use rsa::pss::SigningKey as PssSigningKey;
-use rsa::signature::{RandomizedSigner, SignatureEncoding};
-use rsa::RsaPrivateKey;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -48,16 +44,14 @@ const ASK_SALT_LEN: i32 = 32;
 /// 一对 RSA 密钥 + 它的公钥 PEM（SOTER 里 ATTK 公钥就长这样）。
 struct MintKey {
     attk_pem: String,
-    private: Arc<RsaPrivateKey>,
+    private: Arc<crate::cert::KeyMaterial>,
 }
 
 impl MintKey {
     fn from_pem(pem: &str) -> Result<Self> {
-        let private = parse_rsa_private(pem)?;
-        let public = rsa::RsaPublicKey::from(&private);
-        let attk_pem = public
-            .to_public_key_pem(pkcs8::LineEnding::LF)
-            .context("failed to encode the RSA public key as PEM")?;
+        let private = crate::cert::parse_private_key(pem.trim().as_bytes())
+            .context("neither a PKCS#8 nor a PKCS#1 RSA private key")?;
+        let attk_pem = public_pem(&private)?;
         Ok(Self {
             attk_pem,
             private: Arc::new(private),
@@ -66,10 +60,7 @@ impl MintKey {
 
     fn generate() -> Result<Self> {
         let private = crate::cert::generate_rsa_key(2048)?;
-        let public = rsa::RsaPublicKey::from(&private);
-        let attk_pem = public
-            .to_public_key_pem(pkcs8::LineEnding::LF)
-            .context("failed to encode the RSA public key as PEM")?;
+        let attk_pem = public_pem(&private)?;
         Ok(Self {
             attk_pem,
             private: Arc::new(private),
@@ -78,32 +69,34 @@ impl MintKey {
 
     /// 落盘用：私钥的 PKCS#8 PEM。
     fn to_pem(&self) -> Result<String> {
-        use pkcs8::EncodePrivateKey as _;
-        Ok(self
+        let pem = self
             .private
-            .to_pkcs8_pem(pkcs8::LineEnding::LF)
-            .context("failed to encode the private key as PEM")?
-            .to_string())
+            .0
+            .private_key_to_pem_pkcs8()
+            .context("failed to encode the private key as PEM")?;
+        String::from_utf8(pem).context("PEM is not UTF-8")
     }
 
     /// RSA-PSS-SHA256 签名，盐长 `ASK_SALT_LEN`（与文档里的 `rsa_pss_saltlen` 一致）。
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
-        let signing = PssSigningKey::<Sha256>::new_with_salt_len(
-            (*self.private).clone(),
-            ASK_SALT_LEN as usize,
-        );
-        let mut rng = rand::rngs::OsRng;
-        Ok(signing.sign_with_rng(&mut rng, message).to_bytes().to_vec())
+        // 用 `Signer`（自己哈希整段数据）而不是 `PkeyCtx::sign`：后者的输入按
+        // OpenSSL 语义是「已算好的摘要」，长度必须等于摘要长度（PSS 下会报
+        // `invalid digest length`）。
+        let md = openssl::hash::MessageDigest::sha256();
+        let mut signer = openssl::sign::Signer::new(md, &self.private.0)?;
+        signer.set_rsa_padding(openssl::rsa::Padding::PKCS1_PSS)?;
+        signer.set_rsa_pss_saltlen(openssl::sign::RsaPssSaltlen::custom(ASK_SALT_LEN))?;
+        Ok(signer.sign_oneshot_to_vec(message)?)
     }
 }
 
-fn parse_rsa_private(pem: &str) -> Result<RsaPrivateKey> {
-    let trimmed = pem.trim();
-    if let Ok(key) = RsaPrivateKey::from_pkcs8_pem(trimmed) {
-        return Ok(key);
-    }
-    use rsa::pkcs1::DecodeRsaPrivateKey as _;
-    RsaPrivateKey::from_pkcs1_pem(trimmed).context("neither a PKCS#8 nor a PKCS#1 RSA private key")
+/// RSA 公钥的 PEM（SOTER 里 ATTK 公钥就长这样）。
+fn public_pem(key: &crate::cert::KeyMaterial) -> Result<String> {
+    let pem = key
+        .0
+        .public_key_to_pem()
+        .context("failed to encode the RSA public key as PEM")?;
+    String::from_utf8(pem).context("PEM is not UTF-8")
 }
 
 /// 进程内的 SOTER 物料库。
@@ -1719,8 +1712,6 @@ mod tests {
     /// 一直答 -5 的话 App 每轮都判「没有 ASK」：建一把、导一把、上报、清掉重来。
     #[test]
     fn the_attk_layer_answers_has_ask_honestly_across_a_restart() {
-        use pkcs8::{EncodePrivateKey as _, LineEnding};
-
         let device = "device-a-attk-ask-state";
         let uid = 10_777i64;
         let key = crate::cert::generate_rsa_key(2048).expect("rsa keygen");
@@ -1728,10 +1719,8 @@ mod tests {
             id: 900_777,
             name: "test-attk-ask".to_string(),
             cpu_id: "09000000777788889999000011112222".to_string(),
-            pem: key
-                .to_pkcs8_pem(LineEnding::LF)
-                .expect("pkcs8 pem")
-                .to_string(),
+            pem: String::from_utf8(key.0.private_key_to_pem_pkcs8().expect("pkcs8 pem"))
+                .expect("utf8"),
         };
         let call = |body: Value| {
             run_layer("attk", device, &body, None, Some(&material))
@@ -1792,20 +1781,15 @@ mod tests {
     /// 私钥签、换一把 ATTK 就等于换了一整套料（旧的 AuthKey 不会再被认成新的）。
     #[test]
     fn the_attk_layer_signs_with_the_uploaded_identity() {
-        use pkcs8::{
-            DecodePublicKey as _, EncodePrivateKey as _, EncodePublicKey as _, LineEnding,
-        };
+        use pkcs8::DecodePublicKey as _;
 
         let device = "device-a-attk";
         let own_cpu = "09000000111122223333444455556666";
         let key = crate::cert::generate_rsa_key(2048).expect("rsa keygen");
-        let pem = key
-            .to_pkcs8_pem(LineEnding::LF)
-            .expect("pkcs8 pem")
-            .to_string();
-        let own_public = rsa::RsaPublicKey::from(&key)
-            .to_public_key_pem(LineEnding::LF)
-            .expect("public pem");
+        let pem =
+            String::from_utf8(key.0.private_key_to_pem_pkcs8().expect("pkcs8 pem")).expect("utf8");
+        let own_public =
+            String::from_utf8(key.0.public_key_to_pem().expect("public pem")).expect("utf8");
         let material = AttkMaterial {
             id: 900_001,
             name: "test-attk".to_string(),
@@ -1900,11 +1884,14 @@ mod tests {
             id: 900_002,
             name: "test-attk-2".to_string(),
             cpu_id: "09000000aaaabbbbccccddddeeeeffff".to_string(),
-            pem: crate::cert::generate_rsa_key(2048)
-                .expect("rsa keygen")
-                .to_pkcs8_pem(LineEnding::LF)
-                .expect("pkcs8 pem")
-                .to_string(),
+            pem: String::from_utf8(
+                crate::cert::generate_rsa_key(2048)
+                    .expect("rsa keygen")
+                    .0
+                    .private_key_to_pem_pkcs8()
+                    .expect("pkcs8 pem"),
+            )
+            .expect("utf8"),
         };
         let ask_other = run_layer(
             "attk",
@@ -2246,13 +2233,7 @@ mod tests {
 
     /// 一把能当 keybox 身份的 RSA 私钥 PEM。
     fn test_rsa_pem() -> String {
-        use rsa::pkcs8::EncodePrivateKey as _;
-        MintKey::generate()
-            .expect("keygen")
-            .private
-            .to_pkcs8_pem(pkcs8::LineEnding::LF)
-            .expect("pem")
-            .to_string()
+        MintKey::generate().expect("keygen").to_pem().expect("pem")
     }
 
     #[test]

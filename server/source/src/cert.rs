@@ -5,22 +5,9 @@
 //!   - `build_attested_chain()`            -> PEM chain where the leaf carries
 //!     the attestation extension (OID 1.3.6.1.4.1.11129.2.1.17).
 //!
-//! Pure-Rust DER encoding (yasna) + pure-Rust crypto (p256 / ecdsa / rsa),
-//! no system OpenSSL required.
+//! 纯 Rust 的 DER 编码（yasna）；密码学操作（NIST 曲线与 RSA 的建钥、签名、
+//! 公钥导出、PEM 编解码）统一走 OpenSSL。
 
-use ecdsa::signature::Signer;
-use p224::ecdsa::{DerSignature as P224DerSignature, Signature as P224Signature};
-use p224::SecretKey as P224SecretKey;
-use p256::ecdsa::{DerSignature as P256DerSignature, Signature as P256Signature};
-use p256::SecretKey as P256SecretKey;
-use p384::ecdsa::{DerSignature as P384DerSignature, Signature as P384Signature};
-use p384::SecretKey as P384SecretKey;
-use p521::ecdsa::{DerSignature as P521DerSignature, Signature as P521Signature};
-use p521::SecretKey as P521SecretKey;
-use pkcs8::DecodePrivateKey;
-use rsa::pkcs1v15::SigningKey as RsaSigningKey;
-use rsa::signature::SignatureEncoding;
-use sha2::Sha256;
 pub use x509_parser::parse_x509_certificate;
 
 use crate::db::DeviceIdentity;
@@ -608,15 +595,31 @@ fn alg_id(oid: &[u64], with_null: bool) -> Vec<u8> {
     out.into_vec()
 }
 
+/// 证书签名用的摘要。摘要跟着曲线走：P-384/P-521 分别用 SHA-384/SHA-512，
+/// P-224/P-256 与 RSA 用 SHA-256。
+fn cert_digest(key: &KeyMaterial) -> openssl::hash::MessageDigest {
+    use openssl::hash::MessageDigest;
+    if key.0.id() == openssl::pkey::Id::EC {
+        match key.0.ec_key().ok().and_then(|k| k.group().curve_name()) {
+            Some(openssl::nid::Nid::SECP384R1) => return MessageDigest::sha384(),
+            Some(openssl::nid::Nid::SECP521R1) => return MessageDigest::sha512(),
+            _ => {}
+        }
+    }
+    MessageDigest::sha256()
+}
+
+/// 这把钥匙的签名 AlgorithmIdentifier。
+///
+/// ECDSA 的参数必须 ABSENT（与 Google 的证书一致），RSA 按 RFC 4055 是 NULL。
 fn sig_alg_for_key(key: &KeyMaterial) -> Vec<u8> {
-    match key {
-        // ECDSA-with-SHA256: parameters must be ABSENT (matches Google certs).
-        KeyMaterial::Ec(EcKey::P224(_)) => alg_id(OID_ECDSA_SHA256, false),
-        KeyMaterial::Ec(EcKey::P256(_)) => alg_id(OID_ECDSA_SHA256, false),
-        KeyMaterial::Ec(EcKey::P384(_)) => alg_id(OID_ECDSA_SHA384, false),
-        KeyMaterial::Ec(EcKey::P521(_)) => alg_id(OID_ECDSA_SHA512, false),
-        // sha256WithRSAEncryption: parameters must be NULL per RFC 4055.
-        KeyMaterial::Rsa(_) => alg_id(OID_RSA_SHA256, true),
+    if key.0.id() != openssl::pkey::Id::EC {
+        return alg_id(OID_RSA_SHA256, true);
+    }
+    match cert_digest(key).type_() {
+        openssl::nid::Nid::SHA384 => alg_id(OID_ECDSA_SHA384, false),
+        openssl::nid::Nid::SHA512 => alg_id(OID_ECDSA_SHA512, false),
+        _ => alg_id(OID_ECDSA_SHA256, false),
     }
 }
 
@@ -632,19 +635,16 @@ fn ext_entry(oid: &[u64], critical: bool, octet: &[u8]) -> Vec<u8> {
     out.into_vec()
 }
 
-/// EC key material for any supported NIST curve.
-pub enum EcKey {
-    P224(P224SecretKey),
-    P256(P256SecretKey),
-    P384(P384SecretKey),
-    P521(P521SecretKey),
-}
+/// 一把私钥，统一走 OpenSSL。NIST 曲线（P-224/256/384/521）和 RSA 都是同一个
+/// `PKey`，不再按算法分 enum：签名、验签、加解密、公钥导出、PEM 编解码全在
+/// OpenSSL 里，比原来 4 个 RustCrypto 曲线类型 + RSA 各走一套实现简单得多。
+pub struct KeyMaterial(pub openssl::pkey::PKey<openssl::pkey::Private>);
 
-/// RSA 私钥比 EC 那几种大一个数量级（`RsaPrivateKey` 约 300 字节，P-256 才
-/// 32 字节），装箱后 EC 分支只付一个指针，RSA 分支多一次分配。
-pub enum KeyMaterial {
-    Ec(EcKey),
-    Rsa(Box<rsa::RsaPrivateKey>),
+impl std::fmt::Debug for KeyMaterial {
+    /// 只标类型，绝不把私钥打进日志。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KeyMaterial({:?})", self.0.id())
+    }
 }
 
 /// PEM 正文一行的最大宽度（RFC 7468 规定 64 列）。
@@ -689,41 +689,51 @@ fn refolded_pem_blocks(pem: &str) -> Vec<String> {
     out
 }
 
-/// 在一个 PEM 串上把全部支持的解码器试一遍。
+/// 解一把 PEM 私钥。
+///
+/// `private_key_from_pem` 吃 PKCS#8 和 PKCS#1（RSA）。SEC1（`BEGIN EC PRIVATE
+/// KEY`）能解**仅当**它的 ECPrivateKey 里带了 `[0] parameters` 曲线 OID ——
+/// 而不少工具（含 RustCrypto 的序列化）会省掉那一段，OpenSSL 就认不出来。所以
+/// 再补一条兜底：用 p256/p384/p521 解析出曲线和私钥，重编码成 PKCS#8 再交给
+/// OpenSSL。
 fn decode_private_key(s: &str) -> Option<KeyMaterial> {
-    if let Ok(sk) = P224SecretKey::from_sec1_pem(s) {
-        return Some(KeyMaterial::Ec(EcKey::P224(sk)));
+    if let Ok(key) = openssl::pkey::PKey::private_key_from_pem(s.as_bytes()) {
+        return Some(KeyMaterial(key));
     }
-    if let Ok(sk) = P224SecretKey::from_pkcs8_pem(s) {
-        return Some(KeyMaterial::Ec(EcKey::P224(sk)));
-    }
-    if let Ok(sk) = P256SecretKey::from_sec1_pem(s) {
-        return Some(KeyMaterial::Ec(EcKey::P256(sk)));
-    }
-    if let Ok(sk) = P256SecretKey::from_pkcs8_pem(s) {
-        return Some(KeyMaterial::Ec(EcKey::P256(sk)));
-    }
-    if let Ok(sk) = P384SecretKey::from_sec1_pem(s) {
-        return Some(KeyMaterial::Ec(EcKey::P384(sk)));
-    }
-    if let Ok(sk) = P384SecretKey::from_pkcs8_pem(s) {
-        return Some(KeyMaterial::Ec(EcKey::P384(sk)));
-    }
-    if let Ok(sk) = P521SecretKey::from_sec1_pem(s) {
-        return Some(KeyMaterial::Ec(EcKey::P521(sk)));
-    }
-    if let Ok(sk) = P521SecretKey::from_pkcs8_pem(s) {
-        return Some(KeyMaterial::Ec(EcKey::P521(sk)));
-    }
-    if let Ok(rk) = rsa::RsaPrivateKey::from_pkcs8_pem(s) {
-        return Some(KeyMaterial::Rsa(Box::new(rk)));
-    }
-    // PKCS#1 RSA (common in keybox.xml `<PrivateKey format="pem">`).
-    use rsa::pkcs1::DecodeRsaPrivateKey;
-    if let Ok(rk) = rsa::RsaPrivateKey::from_pkcs1_pem(s) {
-        return Some(KeyMaterial::Rsa(Box::new(rk)));
-    }
-    None
+    decode_sec1_without_parameters(s)
+}
+
+/// 参数段缺失的 SEC1 EC 私钥：交给 RustCrypto 按曲线试一遍，拿到曲线后转 PKCS#8。
+fn decode_sec1_without_parameters(s: &str) -> Option<KeyMaterial> {
+    use pkcs8::EncodePrivateKey as _;
+    let der: Vec<u8> = {
+        // PEM 正文 → DER
+        let body: String = s
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("-----"))
+            .collect();
+        base64_decode(&body)?
+    };
+    let p8: Vec<u8> = if let Ok(sk) = p224::SecretKey::from_sec1_der(&der) {
+        sk.to_pkcs8_der().ok()?.as_bytes().to_vec()
+    } else if let Ok(sk) = p256::SecretKey::from_sec1_der(&der) {
+        sk.to_pkcs8_der().ok()?.as_bytes().to_vec()
+    } else if let Ok(sk) = p384::SecretKey::from_sec1_der(&der) {
+        sk.to_pkcs8_der().ok()?.as_bytes().to_vec()
+    } else if let Ok(sk) = p521::SecretKey::from_sec1_der(&der) {
+        sk.to_pkcs8_der().ok()?.as_bytes().to_vec()
+    } else {
+        return None;
+    };
+    openssl::pkey::PKey::private_key_from_der(&p8)
+        .ok()
+        .map(KeyMaterial)
+}
+
+/// 标准 base64（无换行）解码，返回 None 表示不是合法 base64。
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.decode(s).ok()
 }
 
 pub fn parse_private_key(pem_data: &[u8]) -> anyhow::Result<KeyMaterial> {
@@ -741,22 +751,7 @@ pub fn parse_private_key(pem_data: &[u8]) -> anyhow::Result<KeyMaterial> {
 }
 
 fn public_key_der(key: &KeyMaterial) -> anyhow::Result<Vec<u8>> {
-    use pkcs8::EncodePublicKey;
-    match key {
-        KeyMaterial::Ec(EcKey::P224(sk)) => {
-            Ok(sk.public_key().to_public_key_der()?.as_bytes().to_vec())
-        }
-        KeyMaterial::Ec(EcKey::P256(sk)) => {
-            Ok(sk.public_key().to_public_key_der()?.as_bytes().to_vec())
-        }
-        KeyMaterial::Ec(EcKey::P384(sk)) => {
-            Ok(sk.public_key().to_public_key_der()?.as_bytes().to_vec())
-        }
-        KeyMaterial::Ec(EcKey::P521(sk)) => {
-            Ok(sk.public_key().to_public_key_der()?.as_bytes().to_vec())
-        }
-        KeyMaterial::Rsa(rk) => Ok(rk.to_public_key().to_public_key_der()?.as_bytes().to_vec()),
-    }
+    Ok(key.0.public_key_to_der()?)
 }
 
 /// Validate that a PEM private key parses and matches the certificate chain's
@@ -1023,44 +1018,9 @@ fn level_from_title(title: &str) -> Option<i64> {
 }
 
 fn sign_tbs(key: &KeyMaterial, tbs: &[u8]) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
-    match key {
-        KeyMaterial::Ec(EcKey::P224(sk)) => {
-            // P-224 的证书用 ECDSA-with-SHA256：签名算法跟曲线解耦，证书里公钥的
-            // 曲线 OID 由 SPKI 自己带（secp224r1 = 1.3.132.0.33）。
-            let signing_key = p224::ecdsa::SigningKey::from(sk);
-            let sig: P224Signature = signing_key.sign(tbs);
-            let der_sig = P224DerSignature::from(sig);
-            Ok((alg_id(OID_ECDSA_SHA256, false), der_sig.as_bytes().to_vec()))
-        }
-        KeyMaterial::Ec(EcKey::P256(sk)) => {
-            let signing_key = p256::ecdsa::SigningKey::from(sk);
-            let sig: P256Signature = signing_key.sign(tbs);
-            let der_sig = P256DerSignature::from(sig);
-            // ECDSA-with-SHA256: parameters ABSENT (matches Google certs).
-            Ok((alg_id(OID_ECDSA_SHA256, false), der_sig.as_bytes().to_vec()))
-        }
-        KeyMaterial::Ec(EcKey::P384(sk)) => {
-            // p384::ecdsa::SigningKey only implements From for the inner
-            // ecdsa_core::SigningKey, so go through that layer.
-            let signing_key = p384::ecdsa::SigningKey::from(ecdsa::SigningKey::from(sk));
-            let sig: P384Signature = signing_key.sign(tbs);
-            let der_sig = P384DerSignature::from(sig);
-            Ok((alg_id(OID_ECDSA_SHA384, false), der_sig.as_bytes().to_vec()))
-        }
-        KeyMaterial::Ec(EcKey::P521(sk)) => {
-            let signing_key = p521::ecdsa::SigningKey::from(ecdsa::SigningKey::from(sk));
-            let sig: P521Signature = signing_key.sign(tbs);
-            let der_sig = P521DerSignature::from(sig);
-            Ok((alg_id(OID_ECDSA_SHA512, false), der_sig.as_bytes().to_vec()))
-        }
-        KeyMaterial::Rsa(rk) => {
-            let rk = rk.as_ref();
-            let signing_key = RsaSigningKey::<Sha256>::new(rk.clone());
-            let sig = signing_key.sign(tbs);
-            // sha256WithRSAEncryption: parameters NULL per RFC 4055.
-            Ok((alg_id(OID_RSA_SHA256, true), sig.to_vec()))
-        }
-    }
+    let mut signer = openssl::sign::Signer::new(cert_digest(key), &key.0)?;
+    let sig = signer.sign_oneshot_to_vec(tbs)?;
+    Ok((sig_alg_for_key(key), sig))
 }
 
 fn random_serial() -> Vec<u8> {
@@ -1345,20 +1305,33 @@ fn build_chain_signed_by(
 // 走 OpenSSL 的 `RSA_generate_key_ex`：2048 位一次约 40ms，纯 Rust 的素数搜索
 // 要 260ms 左右。AOSP 的 KeyMint TA 也是这条 C 实现（`boringssl/src/rsa.rs`
 // 直接调 `Rsa::generate_with_e`），所以同步生成即可，不需要预热池。
-pub fn generate_rsa_key(size: usize) -> anyhow::Result<rsa::RsaPrivateKey> {
+pub fn generate_rsa_key(size: usize) -> anyhow::Result<KeyMaterial> {
     let key = openssl::rsa::Rsa::generate(size as u32)?;
-    let pkey = openssl::pkey::PKey::from_rsa(key)?;
-    let der = pkey.private_key_to_pkcs8()?;
-    rsa::RsaPrivateKey::from_pkcs8_der(&der)
-        .map_err(|e| anyhow::anyhow!("failed to reload the OpenSSL-generated RSA key: {e}"))
+    Ok(KeyMaterial(openssl::pkey::PKey::from_rsa(key)?))
+}
+
+/// 生成一把 EC 私钥（指定 NIST 曲线）。
+pub fn generate_ec_key(curve: openssl::nid::Nid) -> anyhow::Result<KeyMaterial> {
+    let group = openssl::ec::EcGroup::from_curve_name(curve)?;
+    let key = openssl::ec::EcKey::generate(&group)?;
+    Ok(KeyMaterial(openssl::pkey::PKey::from_ec_key(key)?))
+}
+
+/// 私钥导出成 PEM。EC 用 SEC1（`-----BEGIN EC PRIVATE KEY-----`，与原来一致，
+/// A 端 `keybox.rs` 按 DER 直接解），RSA 用 PKCS#8（`BEGIN PRIVATE KEY`）。
+fn private_to_pem(key: &KeyMaterial) -> anyhow::Result<String> {
+    let pem = if key.0.id() == openssl::pkey::Id::EC {
+        key.0.ec_key()?.private_key_to_pem()?
+    } else {
+        key.0.private_key_to_pem_pkcs8()?
+    };
+    String::from_utf8(pem).map_err(Into::into)
 }
 
 /// Generate a new leaf key matching the attestation params: EC P-256/P-384/
 /// P-521, or RSA with the requested key size (default 2048). Returns
 /// (KeyMaterial, PEM_string).
 pub fn generate_leaf_key(p: &AttestationParams) -> anyhow::Result<(KeyMaterial, String)> {
-    use pkcs8::EncodePrivateKey;
-
     if p.algorithm == KM_ALG_RSA {
         // 范围 512..=8192，超出的回落到 2048。512 必须接受：一加/OPPO 工程模式的
         // `KeyAttestationTest` 拿 512 位 RSA 自检，声明值必须和叶证书密钥长度一致。
@@ -1373,40 +1346,23 @@ pub fn generate_leaf_key(p: &AttestationParams) -> anyhow::Result<(KeyMaterial, 
             "rsa leaf key: size={size} provider=openssl took={:?}",
             t0.elapsed()
         );
-        let pem = private.to_pkcs8_pem(pkcs8::LineEnding::LF)?;
-        Ok((KeyMaterial::Rsa(Box::new(private)), pem.to_string()))
+        let pem = private_to_pem(&private)?;
+        Ok((private, pem))
     } else {
-        match p.ec_curve {
+        let curve = match p.ec_curve {
             // secp224r1：一加/OPPO 工程模式的 Key 状态页拿 P-224 attestation
             // 钥匙验链，缺了就判失败。
-            Some(KM_EC_CURVE_P_224) => {
-                use p224::elliptic_curve::rand_core::OsRng;
-                let secret = P224SecretKey::random(&mut OsRng);
-                let pem = secret.to_sec1_pem(pkcs8::LineEnding::LF)?;
-                Ok((KeyMaterial::Ec(EcKey::P224(secret)), pem.to_string()))
-            }
-            Some(KM_EC_CURVE_P_384) => {
-                use p384::elliptic_curve::rand_core::OsRng;
-                let secret = P384SecretKey::random(&mut OsRng);
-                let pem = secret.to_sec1_pem(pkcs8::LineEnding::LF)?;
-                Ok((KeyMaterial::Ec(EcKey::P384(secret)), pem.to_string()))
-            }
-            Some(KM_EC_CURVE_P_521) => {
-                use p521::elliptic_curve::rand_core::OsRng;
-                let secret = P521SecretKey::random(&mut OsRng);
-                let pem = secret.to_sec1_pem(pkcs8::LineEnding::LF)?;
-                Ok((KeyMaterial::Ec(EcKey::P521(secret)), pem.to_string()))
-            }
+            Some(KM_EC_CURVE_P_224) => openssl::nid::Nid::SECP224R1,
+            Some(KM_EC_CURVE_P_384) => openssl::nid::Nid::SECP384R1,
+            Some(KM_EC_CURVE_P_521) => openssl::nid::Nid::SECP521R1,
             // P-256 (curve 1) is the default: `Some(1)` and `None` both land
             // here; anything else falls through to the bail below.
-            Some(KM_EC_CURVE_P_256) | None => {
-                use p256::elliptic_curve::rand_core::OsRng;
-                let secret = P256SecretKey::random(&mut OsRng);
-                let pem = secret.to_sec1_pem(pkcs8::LineEnding::LF)?;
-                Ok((KeyMaterial::Ec(EcKey::P256(secret)), pem.to_string()))
-            }
+            Some(KM_EC_CURVE_P_256) | None => openssl::nid::Nid::X9_62_PRIME256V1,
             Some(other) => anyhow::bail!("server_keybox: unsupported EC curve {other}"),
-        }
+        };
+        let key = generate_ec_key(curve)?;
+        let pem = private_to_pem(&key)?;
+        Ok((key, pem))
     }
 }
 
@@ -1445,40 +1401,32 @@ fn level_title(level: i64) -> Option<&'static [u8]> {
 }
 
 fn generate_self_signed_ec(level: i64) -> anyhow::Result<SelfSignedIdentity> {
-    use p256::elliptic_curve::rand_core::OsRng;
-
     // Generate intermediate CA key (this will be the stored identity's key)
-    let intermediate_secret = p256::SecretKey::random(&mut OsRng);
-    let intermediate_pem = intermediate_secret.to_sec1_pem(pkcs8::LineEnding::LF)?;
-    let intermediate_key = KeyMaterial::Ec(EcKey::P256(intermediate_secret));
+    let intermediate_key = generate_ec_key(openssl::nid::Nid::X9_62_PRIME256V1)?;
+    let intermediate_pem = private_to_pem(&intermediate_key)?;
 
     // Generate root CA key
-    let root_secret = p256::SecretKey::random(&mut OsRng);
-    let root_key = KeyMaterial::Ec(EcKey::P256(root_secret));
+    let root_key = generate_ec_key(openssl::nid::Nid::X9_62_PRIME256V1)?;
 
     let chain_pem = build_self_signed_chain(&intermediate_key, &root_key, level)?;
     Ok(SelfSignedIdentity {
-        private_key_pem: intermediate_pem.to_string(),
+        private_key_pem: intermediate_pem,
         certificate_chain_pem: chain_pem,
         algorithm: "ec".to_string(),
     })
 }
 
 fn generate_self_signed_rsa(level: i64) -> anyhow::Result<SelfSignedIdentity> {
-    use pkcs8::EncodePrivateKey;
-
     // Generate intermediate CA key (this will be the stored identity's key)
-    let intermediate_private = generate_rsa_key(2048)?;
-    let intermediate_pem = intermediate_private.to_pkcs8_pem(pkcs8::LineEnding::LF)?;
-    let intermediate_key = KeyMaterial::Rsa(Box::new(intermediate_private));
+    let intermediate_key = generate_rsa_key(2048)?;
+    let intermediate_pem = private_to_pem(&intermediate_key)?;
 
     // Generate root CA key
-    let root_private = generate_rsa_key(2048)?;
-    let root_key = KeyMaterial::Rsa(Box::new(root_private));
+    let root_key = generate_rsa_key(2048)?;
 
     let chain_pem = build_self_signed_chain(&intermediate_key, &root_key, level)?;
     Ok(SelfSignedIdentity {
-        private_key_pem: intermediate_pem.to_string(),
+        private_key_pem: intermediate_pem,
         certificate_chain_pem: chain_pem,
         algorithm: "rsa".to_string(),
     })
@@ -2577,41 +2525,43 @@ mod tests {
     use super::*;
     use base64::Engine as _;
 
+    /// 固定标量的 P-256 钥匙（SEC1 PEM）。
+    fn fixed_p256_sec1_pem(scalar: u8) -> String {
+        let sk = p256::SecretKey::from_slice(&[scalar; 32]).expect("fixed scalar");
+        let doc = sk.to_sec1_pem(pkcs8::LineEnding::LF).expect("encode sec1");
+        String::from_utf8(doc.as_bytes().to_vec()).expect("utf8")
+    }
+
+    /// 解出来的 P-256 私钥必须和输入是同一把。
+    fn assert_same_p256(got: &KeyMaterial, sk: &p256::SecretKey) {
+        // 两边都取 SEC1 DER 的私钥标量比，避免依赖具体编码形式。
+        let got_bytes = got.0.ec_key().unwrap().private_key().to_vec();
+        assert_eq!(got_bytes, sk.to_bytes().to_vec(), "解出来的私钥不对");
+    }
+
     /// keybox.xml 里那种「一整行超长 base64」的 SEC1 私钥必须能解出来：严格 PEM
     /// 解码（pem-rfc7468）对行宽有硬要求，行宽超标只会得到
     /// `unable to parse identity private key`。
     #[test]
     fn single_line_sec1_private_key_parses() {
-        use pkcs8::LineEnding;
-        let sk = P256SecretKey::from_slice(&[9u8; 32]).expect("fixed scalar");
-        let doc = sk.to_sec1_pem(LineEnding::LF).expect("encode sec1");
-        let pem = String::from_utf8(doc.as_bytes().to_vec()).expect("utf8");
+        let pem = fixed_p256_sec1_pem(9);
+        let sk = p256::SecretKey::from_slice(&[9u8; 32]).unwrap();
         // 把正文压成一行，做成 keybox.xml 里常见的形状。
         let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
         assert!(body.len() > 64, "正文应该比一行宽：{} 字符", body.len());
         let one_line =
             format!("-----BEGIN EC PRIVATE KEY-----\n{body}\n-----END EC PRIVATE KEY-----\n");
-        match parse_private_key(one_line.as_bytes()) {
-            Ok(KeyMaterial::Ec(EcKey::P256(got))) => {
-                assert_eq!(got.to_bytes(), sk.to_bytes(), "解出来的私钥不对");
-            }
-            _ => panic!("单行 SEC1 私钥没解出来"),
-        }
+        let got = parse_private_key(one_line.as_bytes()).expect("单行 SEC1 私钥没解出来");
+        assert_same_p256(&got, &sk);
     }
 
     /// 标准 64 列的 PEM 走快路径，不能被折行逻辑改坏。
     #[test]
     fn wrapped_sec1_private_key_still_parses() {
-        use pkcs8::LineEnding;
-        let sk = P256SecretKey::from_slice(&[5u8; 32]).expect("fixed scalar");
-        let doc = sk.to_sec1_pem(LineEnding::LF).expect("encode sec1");
-        let pem = String::from_utf8(doc.as_bytes().to_vec()).expect("utf8");
-        match parse_private_key(pem.as_bytes()) {
-            Ok(KeyMaterial::Ec(EcKey::P256(got))) => {
-                assert_eq!(got.to_bytes(), sk.to_bytes());
-            }
-            _ => panic!("标准 SEC1 私钥没解出来"),
-        }
+        let pem = fixed_p256_sec1_pem(5);
+        let sk = p256::SecretKey::from_slice(&[5u8; 32]).unwrap();
+        let got = parse_private_key(pem.as_bytes()).expect("标准 PEM 没解出来");
+        assert_same_p256(&got, &sk);
     }
 
     /// 真机链的中间证书是 `(title=TEE, serialNumber=…)`，老公开 keybox 是反的。
@@ -3184,8 +3134,7 @@ Xt/5rgIhAKcd9MUqGQDOEBWOSMJT91iefsC+ku4SOVF9MDlUHn32
     /// A self-signed leaf carrying `extension` under `oid`, base64 DER — the
     /// shape a B-side hands back in an `attest` result.
     fn leaf_with_extension(oid: &[u64], extension: &[u8]) -> String {
-        use p256::elliptic_curve::rand_core::OsRng;
-        let key = KeyMaterial::Ec(EcKey::P256(P256SecretKey::random(&mut OsRng)));
+        let key = generate_ec_key(openssl::nid::Nid::X9_62_PRIME256V1).unwrap();
         let spki = public_key_der(&key).unwrap();
         let name = default_name();
 

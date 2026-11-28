@@ -8,12 +8,7 @@
 
 use base64::Engine;
 use chrono::Utc;
-use p256::ecdsa::{DerSignature as P256DerSignature, Signature as P256Signature};
-use p384::ecdsa::{DerSignature as P384DerSignature, Signature as P384Signature};
-use p521::ecdsa::{DerSignature as P521DerSignature, Signature as P521Signature};
-use rsa::RsaPrivateKey;
 use serde_json::{json, Value};
-use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,7 +49,7 @@ struct Session {
     chain_pem: String,
     leaf_key_pem: String,
     /// 解析好的叶子私钥，惰性缓存（只解析一次，`Arc` 共享）。
-    cached_key: Arc<OnceLock<Arc<LeafKey>>>,
+    cached_key: Arc<OnceLock<Arc<cert::KeyMaterial>>>,
     /// 落盘用的 Fernet 密文，`put_session` 算一次后复用。
     leaf_key_cipher: String,
     created_epoch_ms: u64,
@@ -111,7 +106,7 @@ impl From<SessionFile> for Session {
 
 impl Session {
     /// 取解析好的叶子私钥，第一次用时解析并缓存。
-    fn leaf_key(&self) -> anyhow::Result<Arc<LeafKey>> {
+    fn leaf_key(&self) -> anyhow::Result<Arc<cert::KeyMaterial>> {
         if let Some(k) = self.cached_key.get() {
             return Ok(k.clone());
         }
@@ -970,12 +965,10 @@ impl Fulfill {
         // Normal requests derive their alias from key parameters. Defend also
         // against legacy/duplicate aliases: never return or replace an existing
         // EC key for an RSA request (or vice versa).
-        let cached_algorithm = match parse_leaf_key(&session.leaf_key_pem).map_err(|e| {
-            anyhow::anyhow!("cached session for alias {alias}: invalid leaf key: {e}")
-        })? {
-            LeafKey::Ec(_) => cert::KM_ALG_EC,
-            LeafKey::Rsa(_) => cert::KM_ALG_RSA,
-        };
+        let cached_algorithm =
+            key_algorithm(&parse_leaf_key(&session.leaf_key_pem).map_err(|e| {
+                anyhow::anyhow!("cached session for alias {alias}: invalid leaf key: {e}")
+            })?);
         anyhow::ensure!(
             cached_algorithm == params.algorithm,
             "cached session algorithm mismatch for alias {alias}: cached {}, requested {}; existing session preserved",
@@ -1529,50 +1522,28 @@ impl Fulfill {
 // Pure-Rust key helpers (EC P-256 / RSA)
 // ---------------------------------------------------------------------------
 
-/// 和 `cert::KeyMaterial` 一样，RSA 私钥装箱，免得整个 enum 被它撑大。
-enum LeafKey {
-    Ec(cert::EcKey),
-    Rsa(Box<RsaPrivateKey>),
-}
-
-impl std::fmt::Debug for LeafKey {
-    /// 只标类型，不打印私钥（`EcKey` 自己没实现 Debug，也别为了日志把它引进来）。
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            LeafKey::Ec(_) => f.write_str("LeafKey::Ec(..)"),
-            LeafKey::Rsa(_) => f.write_str("LeafKey::Rsa(..)"),
-        }
+/// `cert::KeyMaterial` 的算法（KeyMint 的 `KM_ALG_EC` / `KM_ALG_RSA`）。
+fn key_algorithm(key: &cert::KeyMaterial) -> i64 {
+    if key.0.id() == openssl::pkey::Id::RSA {
+        cert::KM_ALG_RSA
+    } else {
+        cert::KM_ALG_EC
     }
 }
 
-fn ecdh_shared_secret(key: &LeafKey, peer_spki: &[u8]) -> anyhow::Result<Vec<u8>> {
-    match key {
-        LeafKey::Ec(cert::EcKey::P256(sk)) => {
-            use p256::pkcs8::DecodePublicKey;
-            let peer = p256::PublicKey::from_public_key_der(peer_spki)
-                .map_err(|e| anyhow::anyhow!("bad P-256 peer key: {e}"))?;
-            let shared = p256::ecdh::diffie_hellman(sk.to_nonzero_scalar(), peer.as_affine());
-            Ok(shared.raw_secret_bytes().to_vec())
-        }
-        LeafKey::Ec(cert::EcKey::P384(sk)) => {
-            use p384::pkcs8::DecodePublicKey;
-            let peer = p384::PublicKey::from_public_key_der(peer_spki)
-                .map_err(|e| anyhow::anyhow!("bad P-384 peer key: {e}"))?;
-            let shared = p384::ecdh::diffie_hellman(sk.to_nonzero_scalar(), peer.as_affine());
-            Ok(shared.raw_secret_bytes().to_vec())
-        }
-        LeafKey::Ec(_) => anyhow::bail!("ECDH is only wired for P-256/P-384 identities"),
-        LeafKey::Rsa(_) => anyhow::bail!("ECDH needs an EC key, this identity is RSA"),
+fn ecdh_shared_secret(key: &cert::KeyMaterial, peer_spki: &[u8]) -> anyhow::Result<Vec<u8>> {
+    if key.0.id() != openssl::pkey::Id::EC {
+        anyhow::bail!("ECDH needs an EC key, this identity is RSA");
     }
+    let peer = openssl::pkey::PKey::public_key_from_der(peer_spki)
+        .map_err(|e| anyhow::anyhow!("bad peer EC key: {e}"))?;
+    let mut derive = openssl::derive::Deriver::new(&key.0)?;
+    derive.set_peer(&peer)?;
+    Ok(derive.derive_to_vec()?)
 }
 
-fn parse_leaf_key(pem_data: &str) -> anyhow::Result<LeafKey> {
-    // Reuse cert::parse_private_key so P-256/P-384/P-521 and RSA (PKCS#1/PKCS#8)
-    // are all handled identically to the stored server identities.
-    match cert::parse_private_key(pem_data.as_bytes())? {
-        cert::KeyMaterial::Ec(ec) => Ok(LeafKey::Ec(ec)),
-        cert::KeyMaterial::Rsa(rk) => Ok(LeafKey::Rsa(rk)),
-    }
+fn parse_leaf_key(pem_data: &str) -> anyhow::Result<cert::KeyMaterial> {
+    cert::parse_private_key(pem_data.as_bytes())
 }
 
 /// A 端转发过来的 `algorithm` 串里带的摘要。
@@ -1608,186 +1579,112 @@ impl LeafDigest {
     }
 }
 
-fn hash_with(digest: LeafDigest, data: &[u8]) -> anyhow::Result<Vec<u8>> {
-    use sha2::Digest as _;
-    Ok(match digest {
-        LeafDigest::None => data.to_vec(),
-        LeafDigest::Sha1 => Sha1::digest(data).to_vec(),
-        LeafDigest::Sha224 => sha2::Sha224::digest(data).to_vec(),
-        LeafDigest::Sha256 => Sha256::digest(data).to_vec(),
-        LeafDigest::Sha384 => sha2::Sha384::digest(data).to_vec(),
-        LeafDigest::Sha512 => sha2::Sha512::digest(data).to_vec(),
-    })
-}
+/// 摘要 → `Nid`。OpenSSL 里 `hash::MessageDigest`（给 `hash()` 用）和
+/// `md::MdRef`（给 `PkeyCtx` 用）是两个类型，用 Nid 当唯一来源，两边各自取。
+impl LeafDigest {
+    fn nid(self) -> Option<openssl::nid::Nid> {
+        use openssl::nid::Nid;
+        match self {
+            LeafDigest::None => None,
+            LeafDigest::Sha1 => Some(Nid::SHA1),
+            LeafDigest::Sha224 => Some(Nid::SHA224),
+            LeafDigest::Sha256 => Some(Nid::SHA256),
+            LeafDigest::Sha384 => Some(Nid::SHA384),
+            LeafDigest::Sha512 => Some(Nid::SHA512),
+        }
+    }
 
-/// 按请求的算法签名。EC 一律走 `sign_prehash`（`NONE` 直接签摘要，其余先按请求
-/// 摘要哈希一遍再签），RSA 的 PKCS#1/PSS 也跟着摘要走。
-fn sign_data(key: &LeafKey, data: &[u8], algorithm: &str) -> anyhow::Result<Vec<u8>> {
-    use ecdsa::signature::hazmat::PrehashSigner as _;
-    let digest = LeafDigest::from_algorithm(algorithm);
-    let up = algorithm.to_ascii_uppercase();
-    match key {
-        LeafKey::Ec(cert::EcKey::P224(sk)) => {
-            let z = hash_with(digest, data)?;
-            let signing_key = p224::ecdsa::SigningKey::from(sk);
-            let sig: p224::ecdsa::Signature = signing_key.sign_prehash(&z)?;
-            Ok(p224::ecdsa::DerSignature::from(sig).as_bytes().to_vec())
-        }
-        LeafKey::Ec(cert::EcKey::P256(sk)) => {
-            let z = hash_with(digest, data)?;
-            let signing_key = p256::ecdsa::SigningKey::from(sk);
-            let sig: P256Signature = signing_key.sign_prehash(&z)?;
-            Ok(P256DerSignature::from(sig).as_bytes().to_vec())
-        }
-        LeafKey::Ec(cert::EcKey::P384(sk)) => {
-            let z = hash_with(digest, data)?;
-            let signing_key = p384::ecdsa::SigningKey::from(ecdsa::SigningKey::from(sk));
-            let sig: P384Signature = signing_key.sign_prehash(&z)?;
-            Ok(P384DerSignature::from(sig).as_bytes().to_vec())
-        }
-        LeafKey::Ec(cert::EcKey::P521(sk)) => {
-            let z = hash_with(digest, data)?;
-            let signing_key = p521::ecdsa::SigningKey::from(ecdsa::SigningKey::from(sk));
-            let sig: P521Signature = signing_key.sign_prehash(&z)?;
-            Ok(P521DerSignature::from(sig).as_bytes().to_vec())
-        }
-        LeafKey::Rsa(rk) => {
-            let rk = rk.as_ref().clone();
-            let z = hash_with(digest, data)?;
-            if up.contains("PSS") {
-                sign_rsa_pss(&rk, digest, &z)
-            } else if up.contains("NOPADDING") {
-                anyhow::bail!("RSA NoPadding signing is not supported by the server keybox layer");
-            } else {
-                sign_rsa_pkcs1(&rk, digest, &z)
-            }
-        }
+    fn message_digest(self) -> Option<openssl::hash::MessageDigest> {
+        openssl::hash::MessageDigest::from_nid(self.nid()?)
+    }
+
+    fn md_ref(self) -> Option<&'static openssl::md::MdRef> {
+        openssl::md::Md::from_nid(self.nid()?)
     }
 }
 
-fn sign_rsa_pkcs1(
-    rk: &RsaPrivateKey,
-    digest: LeafDigest,
-    hashed: &[u8],
-) -> anyhow::Result<Vec<u8>> {
-    use rsa::Pkcs1v15Sign;
-    let sig = match digest {
-        // Sha1 的 `AssociatedOid` 需要 sha1 crate 的 oid feature（Cargo.toml 已开）。
-        LeafDigest::Sha1 => rk.sign(Pkcs1v15Sign::new::<Sha1>(), hashed),
-        LeafDigest::Sha224 => rk.sign(Pkcs1v15Sign::new::<sha2::Sha224>(), hashed),
-        LeafDigest::Sha256 => rk.sign(Pkcs1v15Sign::new::<Sha256>(), hashed),
-        LeafDigest::Sha384 => rk.sign(Pkcs1v15Sign::new::<sha2::Sha384>(), hashed),
-        LeafDigest::Sha512 => rk.sign(Pkcs1v15Sign::new::<sha2::Sha512>(), hashed),
-        // DIGEST=NONE 的 PKCS#1 签名是「type-1 填充 + 裸模幂」，不能套任何 DigestInfo，
-        // 否则 Java 的 NONEwithRSA 验签失败。
-        LeafDigest::None => rk.sign(Pkcs1v15Sign::new_unprefixed(), hashed),
-    }?;
-    Ok(sig)
+fn hash_with(digest: LeafDigest, data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    match digest.message_digest() {
+        None => Ok(data.to_vec()),
+        Some(md) => Ok(openssl::hash::hash(md, data)?.to_vec()),
+    }
 }
 
-fn sign_rsa_pss(rk: &RsaPrivateKey, digest: LeafDigest, hashed: &[u8]) -> anyhow::Result<Vec<u8>> {
-    use rsa::Pss;
-    let mut rng = rand::rngs::OsRng;
-    let sig = match digest {
-        LeafDigest::Sha1 => rk.sign_with_rng(&mut rng, Pss::new::<Sha1>(), hashed),
-        LeafDigest::Sha224 => rk.sign_with_rng(&mut rng, Pss::new::<sha2::Sha224>(), hashed),
-        LeafDigest::Sha384 => rk.sign_with_rng(&mut rng, Pss::new::<sha2::Sha384>(), hashed),
-        LeafDigest::Sha512 => rk.sign_with_rng(&mut rng, Pss::new::<sha2::Sha512>(), hashed),
-        LeafDigest::None | LeafDigest::Sha256 => {
-            rk.sign_with_rng(&mut rng, Pss::new::<Sha256>(), hashed)
+/// 按请求的算法签名。
+///
+/// 签名输入是**已经算好的摘要**（`NONEwithECDSA` 的输入本身就是摘要，其它算法
+/// 也由调用方按请求摘要算好再传进来）。所以用 `PkeyCtx::sign` + `set_signature_md`
+/// 的「签摘要」语义，而不是会自己再哈希一遍的 `Signer`。
+fn sign_data(key: &cert::KeyMaterial, data: &[u8], algorithm: &str) -> anyhow::Result<Vec<u8>> {
+    let digest = LeafDigest::from_algorithm(algorithm);
+    let up = algorithm.to_ascii_uppercase();
+    let z = hash_with(digest, data)?;
+
+    let mut ctx = openssl::pkey_ctx::PkeyCtx::new(&key.0)?;
+    ctx.sign_init()?;
+
+    if key.0.id() == openssl::pkey::Id::RSA {
+        if up.contains("NOPADDING") {
+            anyhow::bail!("RSA NoPadding signing is not supported by the server keybox layer");
         }
-    }?;
+        if up.contains("PSS") {
+            // PSS 的盐长按摘要长度（OpenSSL 默认就是 digest length），MGF1 跟随摘要。
+            ctx.set_rsa_padding(openssl::rsa::Padding::PKCS1_PSS)?;
+        }
+    }
+    if let Some(md) = digest.md_ref() {
+        // RSA 的 DIGEST=NONE 不设 signature_md：这样 PKCS#1 是「type-1 填充 + 裸
+        // 模幂」，不套 DigestInfo，Java 的 NONEwithRSA 才验得过。
+        ctx.set_signature_md(md)?;
+        if key.0.id() == openssl::pkey::Id::RSA && up.contains("PSS") {
+            ctx.set_rsa_mgf1_md(md)?;
+        }
+    }
+
+    let mut sig = Vec::new();
+    ctx.sign_to_vec(z.as_slice(), &mut sig)?;
     Ok(sig)
 }
 
 /// 按请求的算法解密，必须支持 `PKCS1` / `NoPadding` / `OAEP` 三种：
 /// `RSA/ECB/PKCS1Padding` 若落到设备层只会报 `no key for alias`。
-fn decrypt_data(key: &LeafKey, data: &[u8], algorithm: &str) -> anyhow::Result<Vec<u8>> {
+///
+/// OAEP 的摘要与 MGF1 摘要可以不同（Java 的 `OAEPWithSHA-256AndMGF1Padding` 就是
+/// 摘要 SHA-256、MGF1 用 SHA-1），OpenSSL 支持分别设置，不用像原来那样把 18 种
+/// 组合挨个试。
+fn decrypt_data(key: &cert::KeyMaterial, data: &[u8], algorithm: &str) -> anyhow::Result<Vec<u8>> {
     let up = algorithm.to_ascii_uppercase();
-    let LeafKey::Rsa(rk) = key else {
+    if key.0.id() != openssl::pkey::Id::RSA {
         anyhow::bail!("decrypt requires RSA key");
-    };
-    let rk = rk.as_ref();
-    if up.contains("PKCS1") || up.contains("PKCS#1") {
-        return Ok(rk.decrypt(rsa::Pkcs1v15Encrypt, data)?);
     }
-    if up.contains("NOPADDING") {
-        // 原始 RSA：m = c^d mod n，按模长左侧补零输出。
-        // c 必须严格小于 n，否则是非法代表（A 端已预拦，这里再校验一次）。
-        use rsa::traits::{PrivateKeyParts, PublicKeyParts};
-        let n = rk.n();
-        let d = rk.d();
-        let c = rsa::BigUint::from_bytes_be(data);
-        if &c >= n {
-            anyhow::bail!("ciphertext representative out of range");
-        }
-        let m = c.modpow(d, n);
-        let mut out = vec![0u8; rk.size()];
-        let bytes = m.to_bytes_be();
-        let offset = out.len().saturating_sub(bytes.len());
-        out[offset..].copy_from_slice(&bytes);
-        return Ok(out);
-    }
-    // OAEP：摘要与 MGF1 摘要可以不同（Java 的 OAEPWithSHA-256AndMGF1Padding 就是
-    // 摘要 SHA-256、MGF1 用 SHA-1）。按算法串里的两段分别取。
-    let digest = LeafDigest::from_algorithm(&up);
-    let mgf = if up.contains("MGF1-SHA1") {
-        LeafDigest::Sha1
-    } else {
-        LeafDigest::from_algorithm(up.split("MGF1").nth(1).unwrap_or(&up))
-    };
-    decrypt_oaep(rk, digest, mgf, data)
-}
+    let mut ctx = openssl::pkey_ctx::PkeyCtx::new(&key.0)?;
+    ctx.decrypt_init()?;
 
-// 每个分支只覆写同一个 `last`，真正读取在 match 之后；编译器会报
-// unused_assignments，因此用 `#[allow]` 放行。
-#[allow(unused_assignments)]
-fn decrypt_oaep(
-    rk: &RsaPrivateKey,
-    digest: LeafDigest,
-    mgf: LeafDigest,
-    data: &[u8],
-) -> anyhow::Result<Vec<u8>> {
-    use rsa::Oaep;
-    // 宏体里直接写 `last` 会被宏卫生当成新绑定，所以只能拿参数把 slot 传进去。
-    macro_rules! try_scheme {
-        ($slot:ident, $d:ty, $m:ty) => {
-            match rk.decrypt(Oaep::new_with_mgf_hash::<$d, $m>(), data) {
-                Ok(out) => return Ok(out),
-                Err(e) => $slot = Some(anyhow::anyhow!("{e}")),
-            }
+    if up.contains("PKCS1") || up.contains("PKCS#1") {
+        ctx.set_rsa_padding(openssl::rsa::Padding::PKCS1)?;
+    } else if up.contains("NOPADDING") {
+        // 原始 RSA：m = c^d mod n。OpenSSL 的 NO_PADDING 就是这样，模长左侧补零。
+        ctx.set_rsa_padding(openssl::rsa::Padding::NONE)?;
+    } else {
+        ctx.set_rsa_padding(openssl::rsa::Padding::PKCS1_OAEP)?;
+        let digest = LeafDigest::from_algorithm(&up);
+        let mgf = if up.contains("MGF1-SHA1") {
+            LeafDigest::Sha1
+        } else {
+            LeafDigest::from_algorithm(up.split("MGF1").nth(1).unwrap_or(&up))
         };
+        // OAEP 的摘要没写就按 SHA-256；MGF1 没写跟随摘要。
+        let md = digest
+            .md_ref()
+            .unwrap_or_else(|| openssl::md::Md::from_nid(openssl::nid::Nid::SHA256).unwrap());
+        let mgf_md = mgf.md_ref().unwrap_or(md);
+        ctx.set_rsa_oaep_md(md)?;
+        ctx.set_rsa_mgf1_md(mgf_md)?;
     }
-    let mut last: Option<anyhow::Error> = None;
-    match (digest, mgf) {
-        (LeafDigest::Sha1, LeafDigest::Sha1) => try_scheme!(last, Sha1, Sha1),
-        (LeafDigest::Sha1, LeafDigest::Sha256) => try_scheme!(last, Sha1, Sha256),
-        (LeafDigest::Sha1, _) => try_scheme!(last, Sha1, Sha1),
-        (LeafDigest::Sha224, LeafDigest::Sha1) => try_scheme!(last, sha2::Sha224, Sha1),
-        (LeafDigest::Sha224, LeafDigest::Sha256) => try_scheme!(last, sha2::Sha224, Sha256),
-        (LeafDigest::Sha224, _) => try_scheme!(last, sha2::Sha224, Sha1),
-        (LeafDigest::Sha256, LeafDigest::Sha1) => try_scheme!(last, Sha256, Sha1),
-        (LeafDigest::Sha256, LeafDigest::Sha224) => try_scheme!(last, Sha256, sha2::Sha224),
-        (LeafDigest::Sha256, LeafDigest::Sha384) => try_scheme!(last, Sha256, sha2::Sha384),
-        (LeafDigest::Sha256, LeafDigest::Sha512) => try_scheme!(last, Sha256, sha2::Sha512),
-        (LeafDigest::Sha256, LeafDigest::Sha256) | (LeafDigest::Sha256, LeafDigest::None) => {
-            try_scheme!(last, Sha256, Sha256)
-        }
-        (LeafDigest::Sha384, LeafDigest::Sha1) => try_scheme!(last, sha2::Sha384, Sha1),
-        (LeafDigest::Sha384, LeafDigest::Sha384) => try_scheme!(last, sha2::Sha384, sha2::Sha384),
-        (LeafDigest::Sha384, _) => try_scheme!(last, sha2::Sha384, Sha256),
-        (LeafDigest::Sha512, LeafDigest::Sha1) => try_scheme!(last, sha2::Sha512, Sha1),
-        (LeafDigest::Sha512, LeafDigest::Sha512) => try_scheme!(last, sha2::Sha512, sha2::Sha512),
-        (LeafDigest::Sha512, _) => try_scheme!(last, sha2::Sha512, Sha256),
-        (LeafDigest::None, _) => try_scheme!(last, Sha256, Sha1),
-    }
-    // 兜底再试两种常用组合，覆盖没带算法串的调用方。
-    try_scheme!(last, Sha256, Sha256);
-    try_scheme!(last, Sha256, Sha1);
-    match last {
-        Some(e) => Err(anyhow::anyhow!("rsa oaep decrypt failed: {e}")),
-        None => Err(anyhow::anyhow!("rsa oaep decrypt failed")),
-    }
+
+    let mut out = Vec::new();
+    ctx.decrypt_to_vec(data, &mut out)?;
+    Ok(out)
 }
 
 /// 把前 `n` 字节打成 hex，排障日志用。
@@ -2130,22 +2027,29 @@ mod boot_value_tests {
 mod layer_crypto_tests {
     use super::*;
 
-    fn rsa_leaf() -> (RsaPrivateKey, LeafKey) {
+    /// 返回 (OpenSSL 私钥用于签名, 等价的 RustCrypto 私钥用于独立验签)。
+    /// 两边是不同实现 —— OpenSSL 签出来的东西能被 RustCrypto 验过，才说明互通。
+    fn rsa_leaf() -> (cert::KeyMaterial, rsa::RsaPrivateKey) {
+        use rsa::pkcs8::DecodePrivateKey as _;
         let key = crate::cert::generate_rsa_key(2048).unwrap();
-        let leaf = LeafKey::Rsa(key.clone().into());
-        (key, leaf)
+        let der = key.0.private_key_to_pkcs8().unwrap();
+        let rustcrypto = rsa::RsaPrivateKey::from_pkcs8_der(&der).unwrap();
+        (key, rustcrypto)
     }
 
-    fn p256_leaf() -> (p256::SecretKey, LeafKey) {
-        let sk = p256::SecretKey::random(&mut rand::rngs::OsRng);
-        (sk.clone(), LeafKey::Ec(cert::EcKey::P256(sk.clone())))
+    fn p256_leaf() -> (cert::KeyMaterial, p256::SecretKey) {
+        use p256::pkcs8::DecodePrivateKey as _;
+        let key = crate::cert::generate_ec_key(openssl::nid::Nid::X9_62_PRIME256V1).unwrap();
+        let der = key.0.private_key_to_pkcs8().unwrap();
+        let rustcrypto = p256::SecretKey::from_pkcs8_der(&der).unwrap();
+        (key, rustcrypto)
     }
 
     /// PKCS#1 v1.5 解密：`RSA/ECB/PKCS1Padding` 请求必须在服务端 keybox 层成功，
     /// 不能落到设备层报 key_not_found。
     #[test]
     fn pkcs1_decrypt_round_trips() {
-        let (priv_key, leaf) = rsa_leaf();
+        let (leaf, priv_key) = rsa_leaf();
         let msg = b"ommega-pkcs1-check";
         use rsa::traits::PublicKeyParts;
         let pub_key = priv_key.to_public_key();
@@ -2160,7 +2064,7 @@ mod layer_crypto_tests {
     /// OAEP（摘要 SHA-256 + MGF1 SHA-1，Java 常用组合）必须可解密。
     #[test]
     fn oaep_decrypt_still_works() {
-        let (priv_key, leaf) = rsa_leaf();
+        let (leaf, priv_key) = rsa_leaf();
         let msg = b"ommega-oaep-check";
         let pub_key = priv_key.to_public_key();
         let enc = pub_key
@@ -2174,11 +2078,11 @@ mod layer_crypto_tests {
     #[test]
     fn raw_ecdsa_signs_the_digest_as_is() {
         use ecdsa::signature::hazmat::PrehashVerifier as _;
-        let (sk, leaf) = p256_leaf();
+        let (leaf, sk) = p256_leaf();
         let digest = [0x5au8; 32];
         let sig = sign_data(&leaf, &digest, "NONEwithECDSA").expect("sign");
         let verifier = *p256::ecdsa::SigningKey::from(&sk).verifying_key();
-        let sig = P256Signature::from_der(&sig).expect("der");
+        let sig = p256::ecdsa::Signature::from_der(&sig).expect("der");
         verifier
             .verify_prehash(&digest, &sig)
             .expect("NONEwithECDSA signature must verify against the raw digest");
@@ -2187,7 +2091,7 @@ mod layer_crypto_tests {
     /// SHA384withRSA：PKCS#1 的 DigestInfo 前缀必须跟着摘要走。
     #[test]
     fn sha384_rsa_signature_verifies() {
-        let (priv_key, leaf) = rsa_leaf();
+        let (leaf, priv_key) = rsa_leaf();
         let msg = b"ommega-sha384-check";
         let sig = sign_data(&leaf, msg, "SHA384withRSA").expect("sign");
         let hashed = sha2::Sha384::digest(msg);
