@@ -65,8 +65,7 @@ impl MintKey {
     }
 
     fn generate() -> Result<Self> {
-        let mut rng = rand::rngs::OsRng;
-        let private = RsaPrivateKey::new(&mut rng, 2048).context("RSA keygen failed")?;
+        let private = crate::cert::generate_rsa_key(2048)?;
         let public = rsa::RsaPublicKey::from(&private);
         let attk_pem = public
             .to_public_key_pem(pkcs8::LineEnding::LF)
@@ -1724,7 +1723,7 @@ mod tests {
 
         let device = "device-a-attk-ask-state";
         let uid = 10_777i64;
-        let key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).expect("rsa keygen");
+        let key = crate::cert::generate_rsa_key(2048).expect("rsa keygen");
         let material = AttkMaterial {
             id: 900_777,
             name: "test-attk-ask".to_string(),
@@ -1799,7 +1798,7 @@ mod tests {
 
         let device = "device-a-attk";
         let own_cpu = "09000000111122223333444455556666";
-        let key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).expect("rsa keygen");
+        let key = crate::cert::generate_rsa_key(2048).expect("rsa keygen");
         let pem = key
             .to_pkcs8_pem(LineEnding::LF)
             .expect("pkcs8 pem")
@@ -1901,7 +1900,7 @@ mod tests {
             id: 900_002,
             name: "test-attk-2".to_string(),
             cpu_id: "09000000aaaabbbbccccddddeeeeffff".to_string(),
-            pem: RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)
+            pem: crate::cert::generate_rsa_key(2048)
                 .expect("rsa keygen")
                 .to_pkcs8_pem(LineEnding::LF)
                 .expect("pkcs8 pem")

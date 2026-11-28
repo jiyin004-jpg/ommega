@@ -2131,8 +2131,7 @@ mod layer_crypto_tests {
     use super::*;
 
     fn rsa_leaf() -> (RsaPrivateKey, LeafKey) {
-        let mut rng = rand::rngs::OsRng;
-        let key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let key = crate::cert::generate_rsa_key(2048).unwrap();
         let leaf = LeafKey::Rsa(key.clone().into());
         (key, leaf)
     }

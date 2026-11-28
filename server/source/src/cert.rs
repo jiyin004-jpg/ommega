@@ -1340,57 +1340,17 @@ fn build_chain_signed_by(
     Ok((chain, leaf_key_pem))
 }
 
-// ---- RSA 叶子钥匙池 ------------------------------------------------------
+// ---- RSA 叶子钥匙 ----
 //
-// 纯 Rust 的 `rsa` 素数搜索慢（2048 位一次几十到几百毫秒），建钥匙时会明显
-// 卡。AOSP 那边快是因为走 C 的 `RSA_generate_key_ex`；我们这套工具链交叉编译
-// 不了 OpenSSL，所以把生成挪到后台线程预先做好，请求直接取现成的。
-//
-// 只缓存默认 2048 位（绝大多数请求）；其它尺寸（512 / 3072 / 4096）现场生成。
-const POOL_TARGET: usize = 6;
-
-fn pool() -> &'static std::sync::Mutex<std::collections::VecDeque<rsa::RsaPrivateKey>> {
-    static POOL: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::VecDeque<rsa::RsaPrivateKey>>,
-    > = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        // 第一次用到时起一个补货线程：池里少于 POOL_TARGET 就再生成一把。
-        std::thread::Builder::new()
-            .name("rsa-pool".to_string())
-            .spawn(|| loop {
-                let need = {
-                    let q = pool().lock().unwrap_or_else(|e| e.into_inner());
-                    q.len() < POOL_TARGET
-                };
-                if need {
-                    let mut rng = rand::rngs::OsRng;
-                    if let Ok(key) = rsa::RsaPrivateKey::new(&mut rng, 2048) {
-                        let mut q = pool().lock().unwrap_or_else(|e| e.into_inner());
-                        if q.len() < POOL_TARGET {
-                            q.push_back(key);
-                        }
-                    }
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-            })
-            .ok();
-        std::sync::Mutex::new(std::collections::VecDeque::new())
-    })
-}
-
-/// 启动时调一次：把补货线程拉起来，避免第一笔 RSA 建钥还要等生成。
-pub fn warm_rsa_pool() {
-    let _ = pool();
-}
-
-/// 从池里取一把 2048 位的钥匙；池空就返回 None（调用方现场生成）。
-fn take_pooled_rsa_key(size: usize) -> Option<rsa::RsaPrivateKey> {
-    if size != 2048 {
-        return None;
-    }
-    let mut q = pool().lock().unwrap_or_else(|e| e.into_inner());
-    q.pop_front()
+// 走 OpenSSL 的 `RSA_generate_key_ex`：2048 位一次约 40ms，纯 Rust 的素数搜索
+// 要 260ms 左右。AOSP 的 KeyMint TA 也是这条 C 实现（`boringssl/src/rsa.rs`
+// 直接调 `Rsa::generate_with_e`），所以同步生成即可，不需要预热池。
+pub fn generate_rsa_key(size: usize) -> anyhow::Result<rsa::RsaPrivateKey> {
+    let key = openssl::rsa::Rsa::generate(size as u32)?;
+    let pkey = openssl::pkey::PKey::from_rsa(key)?;
+    let der = pkey.private_key_to_pkcs8()?;
+    rsa::RsaPrivateKey::from_pkcs8_der(&der)
+        .map_err(|e| anyhow::anyhow!("failed to reload the OpenSSL-generated RSA key: {e}"))
 }
 
 /// Generate a new leaf key matching the attestation params: EC P-256/P-384/
@@ -1400,7 +1360,6 @@ pub fn generate_leaf_key(p: &AttestationParams) -> anyhow::Result<(KeyMaterial, 
     use pkcs8::EncodePrivateKey;
 
     if p.algorithm == KM_ALG_RSA {
-        let mut rng = rand::rngs::OsRng;
         // 范围 512..=8192，超出的回落到 2048。512 必须接受：一加/OPPO 工程模式的
         // `KeyAttestationTest` 拿 512 位 RSA 自检，声明值必须和叶证书密钥长度一致。
         let size = if (512..=8192).contains(&p.key_size) {
@@ -1409,14 +1368,9 @@ pub fn generate_leaf_key(p: &AttestationParams) -> anyhow::Result<(KeyMaterial, 
             2048
         };
         let t0 = std::time::Instant::now();
-        let pooled = take_pooled_rsa_key(size);
-        let from_pool = pooled.is_some();
-        let private = match pooled {
-            Some(k) => k,
-            None => rsa::RsaPrivateKey::new(&mut rng, size)?,
-        };
+        let private = generate_rsa_key(size)?;
         tracing::debug!(
-            "rsa leaf key: size={size} pooled={from_pool} took={:?}",
+            "rsa leaf key: size={size} provider=openssl took={:?}",
             t0.elapsed()
         );
         let pem = private.to_pkcs8_pem(pkcs8::LineEnding::LF)?;
@@ -1512,15 +1466,14 @@ fn generate_self_signed_ec(level: i64) -> anyhow::Result<SelfSignedIdentity> {
 
 fn generate_self_signed_rsa(level: i64) -> anyhow::Result<SelfSignedIdentity> {
     use pkcs8::EncodePrivateKey;
-    let mut rng = rand::rngs::OsRng;
 
     // Generate intermediate CA key (this will be the stored identity's key)
-    let intermediate_private = rsa::RsaPrivateKey::new(&mut rng, 2048)?;
+    let intermediate_private = generate_rsa_key(2048)?;
     let intermediate_pem = intermediate_private.to_pkcs8_pem(pkcs8::LineEnding::LF)?;
     let intermediate_key = KeyMaterial::Rsa(Box::new(intermediate_private));
 
     // Generate root CA key
-    let root_private = rsa::RsaPrivateKey::new(&mut rng, 2048)?;
+    let root_private = generate_rsa_key(2048)?;
     let root_key = KeyMaterial::Rsa(Box::new(root_private));
 
     let chain_pem = build_self_signed_chain(&intermediate_key, &root_key, level)?;

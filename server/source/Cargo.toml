@@ -34,6 +34,10 @@ uuid = { version = "1", features = ["v4"] }
 percent-encoding = "2"
 http = "1"
 anyhow = "1"
+# RSA 建钥/签名走 OpenSSL：2048 位建钥纯 Rust 要 ~260ms，OpenSSL 的
+# `RSA_generate_key_ex` 只要 ~43ms（AOSP 的 KeyMint TA 也是这条 C 实现）。
+# `vendored` 让 musl 静态构建自带一份 libcrypto，不依赖目标机的系统库。
+openssl = { version = "0.10", features = ["vendored"] }
 # Pure-Rust crypto (no system OpenSSL needed)
 p224 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
 p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8", "ecdh"] }
