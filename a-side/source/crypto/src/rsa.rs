@@ -116,7 +116,8 @@ fn generate_rsa(size: u32, exponent: u64) -> Result<PKey<Private>, Error> {
         .map_err(|e| km_err!(UnknownError, "RSA keygen ctx: {e:?}"))?;
     ctx.keygen_init()
         .map_err(|e| km_err!(UnknownError, "RSA keygen init: {e:?}"))?;
-    ctx.set_rsa_keygen_bits(size);
+    ctx.set_rsa_keygen_bits(size)
+        .map_err(|e| km_err!(UnknownError, "RSA key size: {e:?}"))?;
     let bn = openssl::bn::BigNum::from_u32(exponent as u32)
         .map_err(|e| km_err!(UnknownError, "RSA exponent: {e:?}"))?;
     ctx.set_rsa_keygen_pubexp(&bn)
