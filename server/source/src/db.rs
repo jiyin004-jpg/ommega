@@ -334,28 +334,56 @@ impl Db {
     ///
     /// 叶子必须由同算法钥匙签发：RSA 叶子不拿 EC 钥匙签。这台设备自己没存这种
     /// 算法的身份时，直接复用库里同算法的另一条（自动采集的优先）；真没有才由
-    /// 调用方现铸 —— 铸了只为不混算法，不是为了新身份。
+    /// 同算法、**同级别**的一条身份。级别必须一起筛：StrongBox 的 RSA 请求不能
+    /// 掉到 TEE 的 RSA 身份上（反之亦然）；同级别里没有这种算法时，再由调用方
+    /// 退到「同级别另一把算法」。
     pub fn get_any_usable_identity_for_algorithm(
         &self,
         algorithm: &str,
+        want_strongbox: bool,
     ) -> anyhow::Result<Option<DeviceIdentity>> {
         let mut conn = self.conn()?;
         let rows: Vec<mysql::Row> = conn.exec(
             "SELECT device_id, algorithm, certificate_chain_pem, private_key_pem_cipher,
                     active, machine_id, created_at
              FROM device_server_identity WHERE active = 1 AND algorithm = :algorithm
-             ORDER BY (machine_id LIKE 'auto%') DESC, created_at DESC, device_id LIMIT 1",
+             ORDER BY (machine_id LIKE 'auto%') DESC, created_at DESC, device_id",
             params! { "algorithm" => algorithm },
         )?;
-        match rows.into_iter().next() {
-            Some(r) => {
-                let mut d = Self::device_identity_from_row(r)?;
-                d.private_key_pem_cipher =
-                    crate::crypto::decrypt_private_pem(&d.private_key_pem_cipher);
-                Ok(Some(d))
+        let mut untagged: Option<DeviceIdentity> = None;
+        for r in rows {
+            let mut d = Self::device_identity_from_row(r)?;
+            match crate::cert::chain_security_level(&d.certificate_chain_pem) {
+                Some(2) => {
+                    if !want_strongbox {
+                        continue;
+                    }
+                }
+                Some(_) => {
+                    if want_strongbox {
+                        continue;
+                    }
+                }
+                None => {
+                    if want_strongbox {
+                        continue;
+                    }
+                    if untagged.is_none() {
+                        untagged = Some(d);
+                    }
+                    continue;
+                }
             }
-            None => Ok(None),
+            d.private_key_pem_cipher =
+                crate::crypto::decrypt_private_pem(&d.private_key_pem_cipher);
+            return Ok(Some(d));
         }
+        if let Some(mut d) = untagged {
+            d.private_key_pem_cipher =
+                crate::crypto::decrypt_private_pem(&d.private_key_pem_cipher);
+            return Ok(Some(d));
+        }
+        Ok(None)
     }
 
     /// 按链上标的级别挑一条能用的身份（`want_strongbox` = 要 StrongBox 那份）。

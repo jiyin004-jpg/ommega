@@ -484,11 +484,12 @@ impl Fulfill {
         device_id: &str,
         algorithm: &str,
         prefer_slot: bool,
+        want_strongbox: bool,
     ) -> Option<DeviceIdentity> {
         if prefer_slot {
             // 被黑名单打下来的请求：先看自动源（public 采集）的槽位 `device-b-2`，
             // 没有才按请求里的设备 id 找。
-            if let Some(id) = self.identity_for_id(AUTO_PUBLIC_SLOT, algorithm) {
+            if let Some(id) = self.identity_for_id(AUTO_PUBLIC_SLOT, algorithm, want_strongbox) {
                 tracing::info!(
                     "server_keybox: device={device_id} 命中黑名单，先取槽位 {AUTO_PUBLIC_SLOT}（machine_id={}）",
                     id.machine_id
@@ -496,7 +497,7 @@ impl Fulfill {
                 return Some(id);
             }
         }
-        if let Some(id) = self.identity_for_id(device_id, algorithm) {
+        if let Some(id) = self.identity_for_id(device_id, algorithm, want_strongbox) {
             return Some(id);
         }
         // 都没有就挑一条能用的身份：自动采集的优先（它们本就供所有设备共用），
@@ -531,37 +532,49 @@ impl Fulfill {
     /// 厂商 keybox 里 EC / RSA 各一把；RKP 的钥匙本身只带一种算法，所以请求另一种
     /// 算法时只能用同一把（正常形态，不新铸）。挑选顺序：本设备同算法 → 库里同算法
     /// → 本设备另一种算法（复用）。
-    fn identity_for_id(&self, device_id: &str, algorithm: &str) -> Option<DeviceIdentity> {
+    fn identity_for_id(
+        &self,
+        device_id: &str,
+        algorithm: &str,
+        want_strongbox: bool,
+    ) -> Option<DeviceIdentity> {
         let db = self.db.as_ref()?;
+        // 级别不对的身份一律不认：StrongBox 请求绝不能拿到 TEE 的链（反之亦然）。
+        let level_ok = |id: &DeviceIdentity| {
+            let strongbox = cert::chain_security_level(&id.certificate_chain_pem) == Some(2);
+            strongbox == want_strongbox
+        };
         if let Some(id) = db
             .get_device_identity_by_id(device_id, algorithm)
             .ok()
             .flatten()
+            .filter(level_ok)
         {
             return Some(id);
         }
-        // 同算法那一行没有：先复用库里同算法的其它身份（自动采集的优先）。
+        // 同算法那一行没有：先复用**同级别**、同算法的其它身份（自动采集的优先）。
         if let Some(id) = db
-            .get_any_usable_identity_for_algorithm(algorithm)
+            .get_any_usable_identity_for_algorithm(algorithm, want_strongbox)
             .ok()
             .flatten()
         {
             tracing::info!(
-                "server_keybox: device={device_id} 没有 {algorithm} 身份，复用 {} 的同算法身份（machine_id={}）",
+                "server_keybox: device={device_id} 没有 {algorithm} 身份，复用 {} 的同算法同级身份（machine_id={}, strongbox={want_strongbox}）",
                 id.device_id,
                 id.machine_id
             );
             return Some(id);
         }
-        // 库里一条同算法的都没有：复用这台设备另一种算法的那把（跨算法允许，
+        // 同级里连这种算法都没有：复用这台设备**同级**的另一把算法（跨算法允许，
         // RKP 密钥本身就只带一种算法，两种叶子用同一把是正常的）。不现铸。
         let fallback = db
             .get_any_device_identity(device_id, algorithm)
             .ok()
-            .flatten();
+            .flatten()
+            .filter(level_ok);
         if let Some(id) = fallback.as_ref() {
             tracing::info!(
-                "server_keybox: device={device_id} 没有 {algorithm} 身份，复用另一种算法的那把（algorithm={}, machine_id={}）",
+                "server_keybox: device={device_id} 同级没有 {algorithm} 身份，复用另一种算法的那把（algorithm={}, machine_id={}, strongbox={want_strongbox}）",
                 id.algorithm,
                 id.machine_id
             );
@@ -1161,7 +1174,7 @@ impl Fulfill {
             tracing::info!(
                 "server_keybox: level=2 按控制台指定用 StrongBox 身份 {id}（请求 device={device_id}）"
             );
-            match self.identity_for_id(id, &algorithm) {
+            match self.identity_for_id(id, &algorithm, true) {
                 Some(identity) => identity,
                 None => {
                     return Some(json!({
@@ -1182,11 +1195,16 @@ impl Fulfill {
                 }
                 None => device_id,
             };
-            let found = self.identity_for(lookup_id, &algorithm, prefer_slot && pinned.is_none());
+            let want_strongbox = level >= 2;
+            let found = self.identity_for(
+                lookup_id,
+                &algorithm,
+                prefer_slot && pinned.is_none(),
+                want_strongbox,
+            );
             // 兜底那一步（`get_any_usable_identity`）也要按级别过滤：拿到 StrongBox 而
             // 请求是 TEE 时，换一份同级别（无标 / TEE）的；换不到就报错。
             // 反方向同样要拦：没标级别的链（软件链 / 自签链）绝不能配写着 StrongBox 的叶子。
-            let want_strongbox = level >= 2;
             let got_level = found
                 .as_ref()
                 .map(|i| cert::chain_security_level(&i.certificate_chain_pem).unwrap_or(0));
