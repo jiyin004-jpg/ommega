@@ -1,8 +1,8 @@
 # A 端模块更新日志
 
-[English](CHANGELOG.en.md)
-
 ## 1.8.1
+
+### 中文
 
 - 底层加解密全面升级，运行更稳定，兼容性更好。
 - SOTER 接管适配更多处理器，只要设备支持 SOTER 并开启接管就能正常工作。
@@ -12,30 +12,12 @@
 - 服务端证书与加解密处理同步升级，稳定性提升。
 - B 端随同版本发布，无功能性改动。
 
-## 1.7.18
+### English
 
-- 修复首次检测/升级后偶发的一次性异常：keystore2 不再因数据库自愈清理而重启或报只读数据库。
-- 修复本地生成 RSA 密钥时自签证书签名失败，RSA-PSS 认证密钥可以正常创建。
-- 修复服务端 RSA-OAEP SHA-256（MGF1 用 SHA-1）解密失败。
-- 建 RSA 密钥时的等待缩短：钥匙提前备好，不再现场生成。
-- 远端出证时按密钥算法选用对应的证明身份，恢复 RSA 与 EC 各签各的。
-- 面板配色与文案收尾，keybox 修复相关文案补齐繁中 / 日 / 韩 / 俄。
-- SOTER 记录里时间异常时显示「时间不可用」，不再显示成 1971 年。
-- 面板支持浅色主题，页头可一键切换。
-- 面板界面整理为「总览 / 应用 / 设置」三页，常用操作更容易找到。
-- 修正密钥服务偶发重启导致密钥操作中断的问题，调试日志也不再被反复清空。
-- 设备 ID 证明所用的设备信息改为按系统当前值实时读取，改过机型或远端身份变化后不会再出现设备 ID 认证失败。
-- 远端声明的设备身份可以正常写入本机。
-- 伪装参数页面里机型各项的显示修正。
-- 密钥的调用频率限制按系统标准执行。
-- 本地 SOTER 服务的开关切换时会完整接管或释放，改完即时生效，无需重启。
-- 修复了高通平台上 SOTER 密钥准备失败的问题。
-- 稳定性与兼容性提升。
-- 升级模块不再清掉面板里已保存的服务器地址、令牌与接管列表。
-- 密钥证明的信息补齐与兼容性修正，部分检测场景下的 TEE 判定不再偏差。
-- 密钥时间授权的执行时机与范围按系统标准对齐。
-- 修好了调试日志：keystore2 里的 KeyMint 以前一个字都不写，出问题只能靠猜。现在日志正常落盘。
-- 密钥时间授权不再重复写入，证书里的时间授权只出现在软件强制列表，与系统实现一致。
-- 修正 SELinux 规则的清理时机与工具顺序：开机早期不再整份重写策略，不会因此丢失基础域的权限；运行阶段优先用模块自带的工具。
-- SELinux 规则兼容 KernelSU 的解析器（不再使用它不认识的写法）。
-
+- Underlying encryption and decryption were upgraded for better stability and compatibility.
+- SOTER takeover now supports more processors: any device that supports SOTER with takeover enabled will be handled.
+- Fixed SOTER key preparation failures and signing sessions not running on some devices.
+- Fixed occasional SOTER record write failures and abnormal state after takeover.
+- Improved stealth after SOTER takeover, reducing detectable traces.
+- Server certificate and encryption handling were upgraded for stability.
+- B side is released alongside; no functional changes.

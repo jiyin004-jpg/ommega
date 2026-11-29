@@ -1,11 +1,11 @@
 # B 端模块更新日志
 
-[English](CHANGELOG-B.en.md)
-
 ## 1.8.1
 
-- 随 A 端同版本发布，无功能性改动。
-
-## 1.7.18
+### 中文
 
 - 随 A 端同版本发布，无功能性改动。
+
+### English
+
+- Released alongside the A side; no functional changes.
