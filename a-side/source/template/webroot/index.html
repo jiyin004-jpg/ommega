@@ -8,6 +8,9 @@
 <script id="theme-init">
   try {
     if (localStorage.getItem("ommega.theme") === "dark") document.documentElement.dataset.theme = "dark";
+    if (localStorage.getItem("ommega.skin") === "flat") document.documentElement.dataset.skin = "flat";
+    /* 早先的草稿存过 legacy 这个值，映射到现在的 flat，别让人莫名其妙停在旧皮上。 */
+    if (localStorage.getItem("ommega.skin") === "legacy") localStorage.setItem("ommega.skin", "flat");
   } catch (e){}
 </script>
 <style>
@@ -21,7 +24,6 @@
     --switch-track:var(--btn-bg);--switch-line:var(--btn-line);--switch-thumb:#dfd5ee;
     --switch-on:var(--selected-glass);--switch-thumb-on:var(--accent-ink);
     --badge-bg:#ffffff12;--card-shadow:0 4px 12px #0002;--sticky-shadow:#0004;
-    --refresh-bg:linear-gradient(145deg,#65529f,#385686);--refresh-ink:#f6efff;
     --card-bg:linear-gradient(212deg,#2b243cdb,#242e46cc);
     --runtime-card-bg:linear-gradient(212deg,#2a2336,#222a3c);
     --hero-bg:linear-gradient(212deg,#35274fe0,#263655ce);--hero-emblem-bg:#3b315b;
@@ -65,7 +67,6 @@
     --btn-bg:linear-gradient(145deg,#f3eafbd4,#e5effbd0);--btn-line:#694f9c47;--selected-bg:#eee8fa;--selected-line:#5642a52b;--app-selected:#aa93cb26;
     --switch-track:var(--btn-bg);--switch-line:var(--btn-line);--switch-thumb:#6a5c7c;
     --badge-bg:#f1f1f4;--card-shadow:0 4px 12px #0000000a;--sticky-shadow:#1717221a;
-    --refresh-bg:linear-gradient(145deg,#d9c6fa,#b4ccf6);--refresh-ink:#402d84;
     --card-bg:linear-gradient(212deg,#fbf6ffe0,#edf4ffcc);
     --runtime-card-bg:linear-gradient(212deg,#f7f1fc,#ecf3fc);
     --hero-bg:linear-gradient(212deg,#eee4fbe0,#e0eafbcc);--hero-emblem-bg:#e0d7f7;
@@ -89,6 +90,59 @@
     --field-bg:linear-gradient(145deg,#eee6f7da,#e4edf9d1);--selected-glass:linear-gradient(145deg,#e7d7f7e0,#d8e5fade);
     --primary-sheen:linear-gradient(145deg,#fff6,#acbaf220);
   }
+
+  /* ---- 简洁皮肤（data-skin=flat）----
+     默认是「玻璃」：半透明毛玻璃卡片、大圆角、渐变辉光。
+     「简洁」去掉这些质感——纯色平底、细边框、小圆角，强调色沿用当前主题。
+     只覆盖视觉变量和少数组件形状，DOM 与交互不变。开关在「关于」里，与浅色/深色可叠用。 */
+  :root[data-skin="flat"]{
+    --radius-card:12px;--radius-pill:10px;--radius-input:10px;
+    --bg:#f5f6f8;--surface:#eef0f3;--fg:#1b1c1f;--dim:#6b6f76;--scroll-thumb:#c2c5cb;
+    --line:#e3e5e9;--ok:#1e9e5a;--bad:#d64545;--warn:#b8860b;
+    --card:#fff;--card-shadow:0 1px 3px #00000012;--sticky-shadow:#0000000f;
+    --btn-bg:#fff;--btn-line:#d8dbe0;
+    --switch-track:#e6e9ee;--switch-line:#d8dbe0;--switch-thumb:#fff;--switch-thumb-on:#fff;
+    --badge-bg:#f0f2f5;--neutral-dot:#9599a1;
+    --card-bg:#fff;--runtime-card-bg:#fff;--hero-bg:#fff;--hero-emblem-bg:#f0f2f5;
+    --material-bg:#fff;--material-ink:#1b1c1f;--material-muted:#6b6f76;--material-control:#f0f2f5;
+    --material-link-bg:#f5f7fa;--panel-glass:#fff;--toolbar-glass:#fff;--about-glass:#fff;
+    --patch-editor-bg:#f7f8fa;--field-bg:#fff;--primary-sheen:none;
+    --card-rim:none;--card-rim-highlight:transparent;--panel-shadow:0 1px 3px #00000014;
+    --patch-open-shadow:0 1px 3px #00000014;--pill-bg:#fff;--pill-line:#e3e5e9;--pill-shadow:none;
+    --nav-bg:#fff;--nav-line:#e3e5e9;--nav-glass:#fff;--nav-filter:none;
+    --nav-shadow:0 1px 3px #00000014;--nav-ink:#3a3d42;--nav-label-shadow:none;
+    --page-glow-top:transparent;--page-glow-bottom:transparent;--apps-edge-tint:transparent;
+    --modal-scrim:#00000040;--about-scrim:#00000040;
+  }
+  :root[data-skin="flat"][data-theme="dark"]{
+    --bg:#141518;--surface:#1a1c1f;--fg:#eceef2;--dim:#9aa0a8;--scroll-thumb:#3a3d43;
+    --line:#2c2f35;--ok:#4ec97b;--bad:#f0736f;--warn:#e0b341;
+    --card:#1e2024;--card-shadow:0 1px 3px #00000040;--sticky-shadow:#00000033;
+    --btn-bg:#1e2024;--btn-line:#2c2f35;
+    --switch-track:#2a2d33;--switch-line:#2c2f35;--switch-thumb:#d5d8de;--switch-thumb-on:#0f1113;
+    --badge-bg:#26292e;--neutral-dot:#767b84;
+    --card-bg:#1e2024;--runtime-card-bg:#1e2024;--hero-bg:#1e2024;--hero-emblem-bg:#26292e;
+    --material-bg:#1e2024;--material-ink:#eceef2;--material-muted:#9aa0a8;--material-control:#26292e;
+    --material-link-bg:#24272c;--panel-glass:#1e2024;--toolbar-glass:#1e2024;--about-glass:#1e2024;
+    --patch-editor-bg:#202329;--field-bg:#1e2024;--primary-sheen:none;
+    --card-rim:none;--card-rim-highlight:transparent;--pill-bg:#1e2024;--pill-line:#2c2f35;--pill-shadow:none;
+    --nav-bg:#1e2024;--nav-line:#2c2f35;--nav-glass:#1e2024;--nav-filter:none;
+    --nav-shadow:0 1px 3px #00000040;--nav-ink:#c6cad1;--nav-label-shadow:none;
+  }
+  /* 简洁皮肤去掉了玻璃质感：选中态、切换胶囊、强调文字一律用主题强调色，
+     不再有渐变和高光。 */
+  :root[data-skin="flat"] .card::before,
+  :root[data-skin="flat"] .runtime-card::before{display:none}
+  :root[data-skin="flat"] .tabs{-webkit-backdrop-filter:none;backdrop-filter:none}
+  /* 选中胶囊：浅色下用浅强调底、深色下用深强调底，文字仍用 --nav-active-ink。 */
+  :root[data-skin="flat"] .tab-pill{border-radius:8px}
+  :root[data-skin="flat"] .tab.on{color:var(--nav-active-ink)}
+  :root[data-skin="flat"] .sw[aria-checked="true"],
+  :root[data-skin="flat"] .card-link:hover{box-shadow:none}
+  :root[data-skin="flat"] .icon-btn,
+  :root[data-skin="flat"] button.btn,
+  :root[data-skin="flat"] .quiet-btn{box-shadow:none;border-radius:10px}
+  :root[data-skin="flat"] #overview-refresh{background:var(--btn-bg);color:var(--accent)}
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   html,body{height:100%}
   body{margin:0;color:var(--fg);display:flex;flex-direction:column;
@@ -154,8 +208,9 @@
   .icon-btn{flex:none;display:grid;place-items:center;width:44px;height:44px;border:1px solid var(--btn-line);
       border-radius:var(--radius-pill);background:var(--btn-bg);color:var(--fg);box-shadow:inset 0 1px 0 var(--card-rim-highlight)}
   .icon-btn:disabled{opacity:.55}
-  #overview-refresh{background:var(--refresh-bg);color:var(--refresh-ink);
-      box-shadow:0 3px 9px var(--primary-shadow),inset 0 1px 0 var(--card-rim-highlight)}
+  /* 刷新和主题切换并排，用同一套中性玻璃底：只让图标带强调色，两者视觉权重一致，
+     深色/浅色下都不会有一深一浅的落差。 */
+  #overview-refresh{background:var(--btn-bg);color:var(--accent)}
   #overview-refresh[aria-busy=true]{opacity:.82}
   #theme-toggle[aria-pressed=true]{background:var(--selected-glass)}
   #theme-toggle .icon{grid-area:1/1;transition:transform .32s cubic-bezier(.2,.75,.25,1),opacity .22s ease}
@@ -699,6 +754,8 @@
       <div class="kv"><span data-i18n="about.version"></span><span id="about-ver">-</span></div>
       <div class="kv"><span data-i18n="about.lang"></span>
         <span class="plain"><button id="lang" type="button" class="lang-pick"></button></span></div>
+      <div class="kv"><span data-i18n="about.skin"></span>
+        <span class="plain"><button id="skin" type="button" class="lang-pick"></button></span></div>
       <div class="kv"><span data-i18n="about.qq"></span><span class="link" data-open="mqqapi://card/show_pslcard?src_type=internal&amp;version=1&amp;uin=2167063739&amp;card_type=group" data-open-fallback="https://qm.qq.com/cgi-bin/qm/qr?group_code=2167063739">2167063739</span></div>
       <div class="kv"><span>GitHub</span><span class="link" data-open="https://github.com/jiyin004-jpg/ommega">jiyin004-jpg/ommega</span></div>
       <p class="hint" data-i18n="about.disclaimer"></p>
@@ -829,7 +886,8 @@ var SHELL_TEXT = {
     "overview.relayOn": "中继已启用", "overview.relayOff": "中继未启用",
     "overview.teeFile": "TEE Keybox", "overview.sbFile": "StrongBox Keybox", "overview.keyboxSet": "已配置", "overview.keyboxUnset": "未配置", "overview.fileMissing": "未发现文件",
     "overview.scope": "应用作用域", "overview.global": "全局", "overview.listOnly": "按名单", "overview.listed": "名单应用", "overview.manageKeys": "管理本地密钥",
-    "settings.connection": "运行配置", "theme.light": "浅色模式"
+    "settings.connection": "运行配置", "theme.light": "浅色模式",
+    "about.skin": "界面质感", "about.skin.glass": "玻璃", "about.skin.flat": "简洁"
   },
   "zh-TW": {
     "nav.main": "主導覽", "nav.overview": "總覽", "nav.apps": "應用程式", "nav.settings": "設定",
@@ -842,7 +900,8 @@ var SHELL_TEXT = {
     "overview.relayOn": "中繼已啟用", "overview.relayOff": "中繼未啟用",
     "overview.teeFile": "TEE Keybox", "overview.sbFile": "StrongBox Keybox", "overview.keyboxSet": "已設定", "overview.keyboxUnset": "未設定", "overview.fileMissing": "未找到檔案",
     "overview.scope": "應用程式範圍", "overview.global": "全域", "overview.listOnly": "依名單", "overview.listed": "名單內的應用程式", "overview.manageKeys": "管理本機金鑰",
-    "settings.connection": "執行設定", "theme.light": "淺色模式"
+    "settings.connection": "執行設定", "theme.light": "淺色模式",
+    "about.skin": "介面質感", "about.skin.glass": "玻璃", "about.skin.flat": "簡潔"
   },
   "en": {
     "nav.main": "Main navigation", "nav.overview": "Overview", "nav.apps": "Apps", "nav.settings": "Settings",
@@ -855,7 +914,8 @@ var SHELL_TEXT = {
     "overview.relayOn": "Relay enabled", "overview.relayOff": "Relay disabled",
     "overview.teeFile": "TEE Keybox", "overview.sbFile": "StrongBox Keybox", "overview.keyboxSet": "Configured", "overview.keyboxUnset": "Not configured", "overview.fileMissing": "File missing",
     "overview.scope": "App scope", "overview.global": "Global", "overview.listOnly": "Listed apps only", "overview.listed": "Listed apps", "overview.manageKeys": "Manage local keys",
-    "settings.connection": "Runtime", "theme.light": "Light mode"
+    "settings.connection": "Runtime", "theme.light": "Light mode",
+    "about.skin": "Interface texture", "about.skin.glass": "Glass", "about.skin.flat": "Flat"
   },
   "ja": {
     "nav.main": "メインナビゲーション", "nav.overview": "概要", "nav.apps": "アプリ", "nav.settings": "設定",
@@ -868,7 +928,8 @@ var SHELL_TEXT = {
     "overview.relayOn": "中継有効", "overview.relayOff": "中継無効",
     "overview.teeFile": "TEE Keybox", "overview.sbFile": "StrongBox Keybox", "overview.keyboxSet": "設定済み", "overview.keyboxUnset": "未設定", "overview.fileMissing": "ファイルなし",
     "overview.scope": "対象範囲", "overview.global": "すべて", "overview.listOnly": "リストのみ", "overview.listed": "リスト内のアプリ", "overview.manageKeys": "ローカルキーを管理",
-    "settings.connection": "動作設定", "theme.light": "ライトモード"
+    "settings.connection": "動作設定", "theme.light": "ライトモード",
+    "about.skin": "質感", "about.skin.glass": "ガラス", "about.skin.flat": "フラット"
   },
   "ko": {
     "nav.main": "기본 탐색", "nav.overview": "개요", "nav.apps": "앱", "nav.settings": "설정",
@@ -881,7 +942,8 @@ var SHELL_TEXT = {
     "overview.relayOn": "릴레이 켜짐", "overview.relayOff": "릴레이 꺼짐",
     "overview.teeFile": "TEE Keybox", "overview.sbFile": "StrongBox Keybox", "overview.keyboxSet": "설정됨", "overview.keyboxUnset": "미설정", "overview.fileMissing": "파일 없음",
     "overview.scope": "앱 범위", "overview.global": "전역", "overview.listOnly": "목록만", "overview.listed": "목록의 앱", "overview.manageKeys": "로컬 키 관리",
-    "settings.connection": "동작 설정", "theme.light": "라이트 모드"
+    "settings.connection": "동작 설정", "theme.light": "라이트 모드",
+    "about.skin": "인터페이스 질감", "about.skin.glass": "글래스", "about.skin.flat": "플랫"
   },
   "ru": {
     "nav.main": "Главная навигация", "nav.overview": "Обзор", "nav.apps": "Приложения", "nav.settings": "Настройки",
@@ -894,7 +956,8 @@ var SHELL_TEXT = {
     "overview.relayOn": "Ретрансляция включена", "overview.relayOff": "Ретрансляция отключена",
     "overview.teeFile": "TEE Keybox", "overview.sbFile": "StrongBox Keybox", "overview.keyboxSet": "Настроено", "overview.keyboxUnset": "Не настроено", "overview.fileMissing": "Файл отсутствует",
     "overview.scope": "Область действия", "overview.global": "Глобально", "overview.listOnly": "Только по списку", "overview.listed": "Приложений в списке", "overview.manageKeys": "Локальные ключи",
-    "settings.connection": "Параметры работы", "theme.light": "Светлая тема"
+    "settings.connection": "Параметры работы", "theme.light": "Светлая тема",
+    "about.skin": "Текстура интерфейса", "about.skin.glass": "Стекло", "about.skin.flat": "Плоский"
   }
 };
 Object.keys(SHELL_TEXT).forEach(function(code){ Object.assign(I18N[code], SHELL_TEXT[code]); });
@@ -967,6 +1030,7 @@ var REMOTE_FIELDS = [
   {key:"tls_insecure",  type:"bool"},
   {key:"global_scope",  type:"bool"},
   {key:"hide_strongbox",type:"bool"},
+  {key:"hide_strongbox_hal",type:"bool"},
   {key:"hide_device_ids",type:"bool"},
   {key:"soter_hide",    type:"bool", oneZero:true},
   {key:"soter_inject",  type:"bool", oneZero:true},
@@ -1011,6 +1075,8 @@ var CAP_MASK_TEXT = {
     idsh: "系统不再要求设备 ID 证明（型号/品牌/序列号），就不必把机型同步成远端那台；重启后生效",
     reboot: "（声明已写入，重启后生效）",
     liveOn: "当前系统仍上报 StrongBox", liveOff: "当前系统已不上报 StrongBox",
+    sbHal: "同时停用 StrongBox 硬件服务",
+    sbHalh: "检测器会发现「声明说没有、但服务管理器里还挂着 StrongBox 服务」的矛盾。开启后会在首次解锁之后停掉厂商的 StrongBox 服务，让三者一致。仅停 StrongBox 专用的服务，解锁前不动，失败会退避不重试",
     fail: "能力声明写入失败：{msg}" },
   "zh-TW": { sb: "宣告不支援 StrongBox",
     sbh: "系統不再上報 StrongBox 能力，所有應用看到同一份視圖，重啟後生效；憑證、金鑰和磁碟上的檔案都不改",
@@ -1018,6 +1084,8 @@ var CAP_MASK_TEXT = {
     idsh: "系統不再要求裝置 ID 證明，就不必把機型同步成遠端那台；重啟後生效",
     reboot: "（宣告已寫入，重啟後生效）",
     liveOn: "目前系統仍上報 StrongBox", liveOff: "目前系統已不上報 StrongBox",
+    sbHal: "同時停用 StrongBox 硬體服務",
+    sbHalh: "偵測器會發現「宣告說沒有、但服務管理器裡還掛著 StrongBox 服務」的矛盾。開啟後會在首次解鎖之後停掉廠商的 StrongBox 服務，讓三者一致。僅停 StrongBox 專用的服務，解鎖前不動，失敗會退避不重試",
     fail: "能力宣告寫入失敗：{msg}" },
   "en": { sb: "Declare StrongBox unsupported",
     sbh: "The system stops reporting StrongBox, so every app sees the same view; takes effect after a reboot. Certificates, keys and on-disk files are left alone",
@@ -1025,6 +1093,8 @@ var CAP_MASK_TEXT = {
     idsh: "The system stops asking for device ID attestation, so brand/model no longer need syncing; takes effect after a reboot",
     reboot: "(declaration written; takes effect after reboot)",
     liveOn: "The system still reports StrongBox right now", liveOff: "The system no longer reports StrongBox",
+    sbHal: "Also stop the StrongBox hardware service",
+    sbHalh: "Detectors flag the mismatch between \"declared absent\" and a StrongBox service still listed by the service manager. When enabled, the vendor StrongBox service is stopped after the first unlock so all three agree. Only a StrongBox-only service is stopped, never before unlock, and a failure backs off instead of retrying",
     fail: "Could not write the capability declaration: {msg}" },
   "ja": { sb: "StrongBox 非対応を宣言",
     sbh: "システムが StrongBox を報告しなくなり、全アプリが同じビューを見ます。再起動後に有効。証明書・鍵・ディスク上のファイルは変更しません",
@@ -1032,6 +1102,8 @@ var CAP_MASK_TEXT = {
     idsh: "端末 ID 証明を要求しなくなるため、機種情報の同期は不要になります。再起動後に有効",
     reboot: "（宣言を書き込みました。再起動後に有効）",
     liveOn: "現在のシステムはまだ StrongBox を報告しています", liveOff: "現在のシステムは StrongBox を報告していません",
+    sbHal: "StrongBox ハードウェアサービスも停止する",
+    sbHalh: "「宣言は非対応なのにサービスマネージャに StrongBox が残っている」矛盾を検出器が指摘します。有効にすると初回ロック解除後にベンダーの StrongBox サービスを停止し、三者を一致させます。StrongBox 専用サービスだけを停止し、解除前は動かず、失敗時は再試行せずバックオフします",
     fail: "能力宣言の書き込みに失敗しました：{msg}" },
   "ko": { sb: "StrongBox 미지원 선언",
     sbh: "시스템이 StrongBox를 보고하지 않아 모든 앱이 같은 뷰를 봅니다. 재부팅 후 적용되며 인증서·키·디스크 파일은 건드리지 않습니다",
@@ -1039,6 +1111,8 @@ var CAP_MASK_TEXT = {
     idsh: "기기 ID 증명을 요구하지 않으므로 모델 정보 동기화가 필요 없습니다. 재부팅 후 적용",
     reboot: "(선언을 기록했습니다. 재부팅 후 적용)",
     liveOn: "현재 시스템은 아직 StrongBox를 보고합니다", liveOff: "현재 시스템은 StrongBox를 보고하지 않습니다",
+    sbHal: "StrongBox 하드웨어 서비스도 중지",
+    sbHalh: "검출기는 '지원하지 않는다고 선언했는데 서비스 관리자에는 StrongBox가 남아 있는' 모순을 지적합니다. 켜면 첫 해제 이후 벤더의 StrongBox 서비스를 중지해 셋을 일치시킵니다. StrongBox 전용 서비스만 중지하며 해제 전에는 동작하지 않고, 실패하면 재시도 없이 대기합니다",
     fail: "능력 선언 기록 실패: {msg}" },
   "ru": { sb: "Объявить отсутствие StrongBox",
     sbh: "Система перестаёт сообщать о StrongBox, все приложения видят одну картину; применяется после перезагрузки. Сертификаты, ключи и файлы на диске не изменяются",
@@ -1046,6 +1120,8 @@ var CAP_MASK_TEXT = {
     idsh: "Система перестаёт требовать подтверждение ID устройства, синхронизация модели больше не нужна; применяется после перезагрузки",
     reboot: "(декларация записана; применится после перезагрузки)",
     liveOn: "Сейчас система всё ещё сообщает о StrongBox", liveOff: "Сейчас система не сообщает о StrongBox",
+    sbHal: "Также остановить аппаратную службу StrongBox",
+    sbHalh: "Детекторы замечают несоответствие: «объявлено об отсутствии», а служба StrongBox всё ещё в менеджере служб. Если включить, служба StrongBox производителя будет остановлена после первой разблокировки, чтобы все три источника совпали. Останавливается только служба исключительно для StrongBox, до разблокировки ничего не делается, при сбое выполняется откат без повторов",
     fail: "Не удалось записать декларацию возможностей: {msg}" }
 };
 var SB_LIVE = "";  // "true"/"false" = 系统现在报不报 StrongBox；空字符串 = 还没问到
@@ -1063,6 +1139,8 @@ Object.keys(CAP_MASK_TEXT).forEach(function(code){
   I18N[code]["f.hide_strongbox.hint"] = s.sbh;
   I18N[code]["f.hide_strongbox.live.on"] = s.liveOn;
   I18N[code]["f.hide_strongbox.live.off"] = s.liveOff;
+  I18N[code]["f.hide_strongbox_hal"] = s.sbHal;
+  I18N[code]["f.hide_strongbox_hal.hint"] = s.sbHalh;
   I18N[code]["f.hide_device_ids"] = s.ids;
   I18N[code]["f.hide_device_ids.hint"] = s.idsh;
   I18N[code]["toast.maskReboot"] = s.reboot;
@@ -1832,8 +1910,19 @@ function wireTabDrag(tabs, settleContentDrag){
     ignoreClick = false;
     var button = e.target.closest(".tab");
     if (!button) return;
-    drag = {id:e.pointerId, x:e.clientX, y:e.clientY, index:Number(button.dataset.tab), step:0, frame:0};
+    var index = Number(button.dataset.tab);
+    drag = {id:e.pointerId, x:e.clientX, y:e.clientY, index:index, step:0, frame:0, provisional:false};
+    /* 按下的不是当前项时，让胶囊立刻跟到手指下面，而不是等抬手才滑过去。
+       正在跑分页弹簧时不预画（否则逐帧的 paintTab 会和它对冲），抬手交给 click。 */
+    if (!pageAnimation && index !== tabPosition){
+      paintTab(index);
+      drag.provisional = true;
+    }
   });
+  /* 预画之后又没真选中（竖向滚动、手势被系统接管、取消）：把胶囊退回当前页。 */
+  function dropProvisional(gesture){
+    if (gesture && gesture.provisional && !tabDragging) paintTab(activeTab);
+  }
   tabs.addEventListener("pointermove", function(e){
     if (!drag || drag.id !== e.pointerId) return;
     var dx = e.clientX - drag.x;
@@ -1841,7 +1930,7 @@ function wireTabDrag(tabs, settleContentDrag){
       var dy = e.clientY - drag.y;
       if (Math.max(Math.abs(dx), Math.abs(dy)) < 6) return;
       ignoreClick = true;
-      if (Math.abs(dx) <= Math.abs(dy)){ drag = null; return; }
+      if (Math.abs(dx) <= Math.abs(dy)){ dropProvisional(drag); drag = null; return; }
       var last = tabButtons.length - 1;
       drag.step = (tabButtons[last].getBoundingClientRect().left - tabButtons[0].getBoundingClientRect().left) / last;
       if (!(drag.step > 0)){ drag = null; return; }
@@ -1863,7 +1952,11 @@ function wireTabDrag(tabs, settleContentDrag){
     if (!drag || drag.id !== e.pointerId) return;
     var gesture = drag;
     drag = null;
-    if (!tabDragging) return;
+    if (!tabDragging){
+      /* 没进入拖动：单击走 click 那条，取消则把预画的胶囊退回去。 */
+      if (!commit) dropProvisional(gesture);
+      return;
+    }
     if (gesture.frame) cancelAnimationFrame(gesture.frame);
     if (commit) paintTab(gesture.index + (e.clientX - gesture.x) / gesture.step);
     tabDragging = false;
@@ -2323,6 +2416,34 @@ function openLangMenu(){
   if (!b) return;
   var items = LANGS.map(function(p){ return {v: p[0], label: p[1]}; });
   openMenu(b, items, LANG, function(code){ setLang(code); }, true);
+}
+/* 界面质感：玻璃（默认，毛玻璃 + 大圆角 + 辉光）/ 简洁（纯色平底、细边框）。
+   只切视觉变量，跟浅色/深色那一维互不影响。 */
+var SKINS = ["glass", "flat"];
+function skinName(code){
+  return code === "flat" ? t("about.skin.flat") : t("about.skin.glass");
+}
+function currentSkin(){
+  return document.documentElement.dataset.skin === "flat" ? "flat" : "glass";
+}
+function paintSkin(){
+  var b = document.getElementById("skin");
+  if (b) b.textContent = skinName(currentSkin());
+}
+function setSkin(code){
+  var root = document.documentElement;
+  if (code === "flat") root.dataset.skin = "flat";
+  else delete root.dataset.skin;
+  try { localStorage.setItem("ommega.skin", code); } catch (e){}
+  paintSkin();
+  /* 强调色、圆角这些变量变了，底栏胶囊和当前页宽高可能要重算一次。 */
+  relayoutSoon();
+}
+function openSkinMenu(){
+  var b = document.getElementById("skin");
+  if (!b) return;
+  var items = SKINS.map(function(code){ return {v: code, label: skinName(code)}; });
+  openMenu(b, items, currentSkin(), setSkin, true);
 }
 /* 贴着按钮右下角放；下面放不下就翻到按钮上方，左右再夹在屏幕内。
    单抽出来是因为转屏 / 分屏会换视口，得按新位置再贴一次，不然菜单会停在旧像素上。 */
@@ -2833,8 +2954,10 @@ async function openSysApp(){
    system_server 读完权限 XML 之后（service.sh 等 boot_completed）再 umount -l 撤掉。
    模块里已经不放 system/ 目录了，所以 metamodule（mountify 之类）不会再纳管 ommega。
    面板这边只负责把开关落成 mask.state（post-fs-data 会读）+ config，不需要写 XML。 */
-async function syncCapabilityMask(sb, ids){
-  var text = "hide_strongbox=" + (sb ? 1 : 0) + "\n" + "hide_device_ids=" + (ids ? 1 : 0) + "\n";
+async function syncCapabilityMask(sb, ids, sbHal){
+  var text = "hide_strongbox=" + (sb ? 1 : 0) + "\n" +
+             "hide_strongbox_hal=" + (sbHal ? 1 : 0) + "\n" +
+             "hide_device_ids=" + (ids ? 1 : 0) + "\n";
   var r = await exec("mkdir -p " + STATE + "/conf && printf '%s' '" + text.replace(/'/g, "'\\''") +
                      "' > " + STATE + "/conf/mask.state");
   return Number(r.errno) === 0;
@@ -2848,7 +2971,7 @@ async function saveRemote(){
   curConfText = text;
   aDirty = false;
   paintOverviewConfig(vals);
-  var masked = await syncCapabilityMask(truthy(vals.hide_strongbox), truthy(vals.hide_device_ids));
+  var masked = await syncCapabilityMask(truthy(vals.hide_strongbox), truthy(vals.hide_device_ids), truthy(vals.hide_strongbox_hal));
   if (!masked){ toast(t("toast.maskFail", {msg: "capability-mask.xml"}), true); return; }
   var note = (truthy(vals.hide_strongbox) || truthy(vals.hide_device_ids)) ? " " + t("toast.maskReboot") : "";
   toast(t("toast.saved") + note);
@@ -3180,6 +3303,7 @@ function setLang(code){
   var about = document.getElementById("about-modal");
   if (about) applyI18n(about);
   paintLang();
+  paintSkin();
   scheduleLangPass();
 }
 
@@ -3309,6 +3433,11 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
     var langBtn = document.getElementById("lang");
     langBtn.onclick = openLangMenu;
     paintLang();
+    var skinBtn = document.getElementById("skin");
+    if (skinBtn){
+      skinBtn.onclick = openSkinMenu;
+      paintSkin();
+    }
 
     setT(document.getElementById("toggle-system"), showSystem ? "apps.hideSys" : "apps.showSys");
     document.getElementById("about-ver").textContent = ver;
