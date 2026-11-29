@@ -4,6 +4,7 @@
 
 ## 1.7.18
 
+- Fixed one-off keystore2 restarts and read-only database errors that could appear on the first detection run or after an upgrade.
 - Fixed self-signed certificate signing when generating RSA keys locally, so RSA-PSS attestation keys can be created again.
 - Fixed server-side RSA-OAEP SHA-256 decryption when MGF1 uses SHA-1.
 - Creating RSA keys no longer waits for on-the-spot key generation.
