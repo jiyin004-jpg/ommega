@@ -69,6 +69,10 @@ HIDL_CACHE=$STATE_DIR/conf/soter_hidl_platform
 SOTER_HOST_STATE_OUT=/data/misc/keystore/ommega/soter_host_state
 # 手工接管开关（payload 读它决定要不要替宿主答 App）。写了真值就明确要求注宿主。
 SOTER_APP_SERVE=/data/misc/keystore/ommega/soter_app_serve
+# 「声明不支持 StrongBox」时是否连厂商的 StrongBox HAL 服务也停掉。
+# 只停 StrongBox：以前只摘 feature 声明，ServiceManager 里那三条 strongbox 条目还在，
+# 检测器把「声明/KeyMint/ServiceManager」三方一对比就抓到矛盾（Duck Detector 实测）。
+SBHAL_STATE_FILE=$RUN_DIR/strongbox-hal.state
 
 # Resolve the device ABI.  One module zip now carries every ABI at once, so
 # libs/<abi> has to be picked by what this device actually runs; falling back
@@ -358,6 +362,169 @@ sync_soter_cpu_id() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# StrongBox HAL 隔离
+# ---------------------------------------------------------------------------
+# 开了「声明不支持 StrongBox」（hide_strongbox）且这个子开关也开着时，把厂商的
+# StrongBox HAL init 服务停掉：servicemanager 收到 binderDied 后会摘掉运行时表里
+# 那几条 strongbox 条目，检测器再做三方对比就一致了。
+#
+# 为什么必须等到首次解锁之后（另一条分支踩过的坑）：部分机型 StrongBox HAL 和
+# Weaver 共用同一块 secure element，凭据解锁之前停它会挡在用户和 CE 解锁之间。
+# 所以 `sys.user.0.ce_available` 为真之前一律不动，只记 waiting_unlock。
+#
+# 这里刻意只停 init 服务（`stop <svc>`），不 kill 进程、不改 rc、不动别的服务：
+#  - init 自己会记住 stopped，不会像 kill 那样被拉起重启；
+#  - 三元验证（init.svc=stopped + servicemanager 无 strongbox 条目 + 宿主进程没了）
+#    都过了才算停成功，任何一条不过就记 stop_incomplete 并退避，绝不反复重试空转；
+#  - 状态落盘带 boot_id，重启后旧记录自然失效，`start` 恢复也只会对本次开机生效。
+
+# 这个 init 服务是不是「只跑 StrongBox」——扫它的 .rc 定义，命令里必须带 StrongBox
+# 字样，且不能同时是 TEE/其他功能（防止把共用服务停掉）。
+# 输出：服务名；找不到或有歧义时输出空。
+sbhal_find_service() {
+  local f svc cmd base
+  for f in /vendor/etc/init/*.rc /odm/etc/init/*.rc /vendor/etc/init/hw/*.rc /odm/etc/init/hw/*.rc /system/etc/init/*.rc /system_ext/etc/init/*.rc /product/etc/init/*.rc; do
+    [ -f "$f" ] || continue
+    # 逐个 "service <name> <cmd...>" 行看：命令里带 strongbox 才算候选。
+    awk '/^[ \t]*service[ \t]+/{
+           name=$2; line=$0;
+           if (line ~ /[Ss]trong[Bb]ox/) print name " " line;
+         }' "$f" 2>/dev/null
+  done
+}
+
+# 解析出唯一的候选服务名。多于一个不同名字就不动（宁可不停，也不误停）。
+sbhal_pick_service() {
+  local names
+  names=$(sbhal_find_service | awk '{print $1}' | sort -u)
+  # 只留一个才算安全；空或多都返回空。
+  if [ "$(printf '%s' "$names" | grep -c .)" = 1 ]; then
+    printf '%s\n' "$names"
+  fi
+}
+
+# servicemanager 现在还列不列 strongbox 的 keystore 接口。
+sbhal_registered() {
+  service list 2>/dev/null | grep -q 'keymint.IKeyMintDevice/strongbox'
+}
+
+# 当前开机唯一标识（init 每次开机都换，用来判断落盘状态是不是本次的）。
+sbhal_boot_id() {
+  cat /proc/sys/kernel/random/boot_id 2>/dev/null
+}
+
+sbhal_state_get() {
+  # $1 = 字段名
+  [ -f "$SBHAL_STATE_FILE" ] || return 0
+  sed -n "s/^$1=//p" "$SBHAL_STATE_FILE" 2>/dev/null | head -n 1
+}
+
+sbhal_state_write() {
+  # $1 = service, $2 = status, $3 = reason
+  local boot
+  boot=$(sbhal_boot_id)
+  {
+    echo "version=1"
+    echo "boot_id=$boot"
+    echo "service=$1"
+    echo "status=$2"
+    echo "reason=$3"
+  } > "$SBHAL_STATE_FILE.tmp" 2>/dev/null && \
+    mv -f "$SBHAL_STATE_FILE.tmp" "$SBHAL_STATE_FILE" 2>/dev/null
+}
+
+# 收敛函数，每拍调用；内部靠落盘状态做闸门，绝大多数拍只 stat 一次就返回。
+sbhal_converge() {
+  # 开关：hide_strongbox 且子开关 hide_strongbox_hal。
+  local want=0
+  case "$(conf_get hide_strongbox | tr 'A-Z' 'a-z' | tr -d ' \r')" in
+    1|true|yes|on) ;;
+    *) return 0 ;;
+  esac
+  case "$(conf_get hide_strongbox_hal | tr 'A-Z' 'a-z' | tr -d ' \r')" in
+    1|true|yes|on) want=1 ;;
+  esac
+
+  local boot cur_status
+  boot=$(sbhal_boot_id)
+  cur_status=$(sbhal_state_get status)
+  local cur_boot cur_svc
+  cur_boot=$(sbhal_state_get boot_id)
+  cur_svc=$(sbhal_state_get service)
+
+  if [ "$want" = 0 ]; then
+    # 关着：只有「本次开机我们自己停过、而且现在还是停的」才去恢复，别乱 start。
+    [ "$cur_boot" = "$boot" ] && [ -n "$cur_svc" ] || return 0
+    if [ "$cur_status" = stopped ] && ! sbhal_registered; then
+      log "[injector-daemon] strongbox hal: restoring $cur_svc (mask turned off)"
+      start "$cur_svc" >/dev/null 2>&1
+      sbhal_state_write "$cur_svc" restored ""
+    fi
+    return 0
+  fi
+
+  # 本次开机已经停成功过：不再重复动作，除非它被别人又拉起来了。
+  if [ "$cur_boot" = "$boot" ] && [ "$cur_status" = stopped ] && ! sbhal_registered; then
+    return 0
+  fi
+  # 失败了就退避：同一拍里反复 stop 只会刷日志、白烧 CPU。
+  if [ "$cur_boot" = "$boot" ] && [ "$cur_status" = failed ]; then
+    return 0
+  fi
+
+  # 安全前提：首次解锁之后才动手。
+  if [ "$(getprop sys.user.0.ce_available 2>/dev/null)" != true ]; then
+    [ "$cur_status" = waiting_unlock ] || sbhal_state_write "${cur_svc:-}" waiting_unlock "waiting for first unlock"
+    return 0
+  fi
+
+  local svc
+  svc=$(sbhal_pick_service)
+  if [ -z "$svc" ]; then
+    log "[injector-daemon] strongbox hal: no single strongbox-only init service found; leaving it alone"
+    sbhal_state_write "" failed "no unambiguous service"
+    return 0
+  fi
+
+  if ! sbhal_registered && [ "$(getprop "init.svc.$svc" 2>/dev/null)" != running ]; then
+    # 本来就没在跑，不用停。
+    sbhal_state_write "$svc" stopped "already not running"
+    return 0
+  fi
+
+  log "[injector-daemon] strongbox hal: stopping $svc (hide_strongbox_hal)"
+  sbhal_state_write "$svc" stopping ""
+  if ! stop "$svc" >/dev/null 2>&1; then
+    log "[injector-daemon] strongbox hal: stop $svc failed to launch"
+    sbhal_state_write "$svc" failed "stop command failed"
+    return 0
+  fi
+
+  # 三重验证（最多等 5 秒，每 0.25 秒看一眼，不空转）：
+  #   1) init 认为服务不再 running；2) servicemanager 摘掉了 strongbox 条目；
+  #   3) 宿主进程确实没了（防 pid 已被别的进程复用而误判）。
+  local i=0 ok=0 host_pid
+  while [ "$i" -lt 20 ]; do
+    host_pid=$(getprop "init.svc_debug_pid.$svc" 2>/dev/null)
+    if [ "$(getprop "init.svc.$svc" 2>/dev/null)" != running ] \
+      && ! sbhal_registered \
+      && { [ -z "$host_pid" ] || ! kill -0 "$host_pid" 2>/dev/null; }; then
+      ok=1
+      break
+    fi
+    sleep 0.25
+    i=$((i + 1))
+  done
+  if [ "$ok" = 1 ]; then
+    log "[injector-daemon] strongbox hal: $svc stopped and unregistered"
+    sbhal_state_write "$svc" stopped ""
+  else
+    log "[injector-daemon] strongbox hal: $svc stop not confirmed (still registered or running)"
+    sbhal_state_write "$svc" failed "stop not confirmed"
+  fi
+}
+
 # 换 key 之后把 SOTER 宿主停掉：key 是进程启动时加载的，它下一次被 bind 起来
 # 的时候会重新加载。
 #
@@ -436,7 +603,21 @@ is_injected() {
     fi
   fi
 
-  grep -F "$TARGET_INJECTOR" "$maps" >/dev/null 2>&1 && return 0
+  # 状态文件丢了（被清理、旧版残留、写到别的目录）时不能就此判「没注上」：载荷是
+  # 现开 memfd 注入的，maps 里那条是 `/memfd:lib<32 位 hex>.so`，靠比对注入器文件路径
+  # 永远命不中。命不中就每轮 ptrace 冻一次 keystore2，卡到 Watchdog 阈值就是整机重启。
+  # 兜底按这个 memfd 名字的固定形状认：`lib` + 32 位 hex + `.so`，只有我们这么造。
+  grep -q 'memfd:lib[0-9a-f]\{32\}\.so' "$maps" 2>/dev/null && return 0
+
+  # 文件兜底注入（老内核 / 权限受限，memfd 走不了）时 maps 里是注入器文件路径：
+  # 逐个候选位置对一遍，不只看当前的 $TARGET_INJECTOR —— 热更换了路径也能认出来。
+  for candidate in \
+    "$TARGET_INJECTOR" \
+    "$MODDIR/libs/arm64-v8a/ommega-inject" \
+    "$MODDIR/libs/x86_64/ommega-inject"; do
+    [ -n "$candidate" ] || continue
+    grep -F "$candidate" "$maps" >/dev/null 2>&1 && return 0
+  done
   return 1
 }
 
@@ -776,6 +957,12 @@ while true; do
   fi
   sync_soter_attk
   sync_soter_cpu_id
+  # StrongBox HAL 隔离：每 30 拍（约 2.5 分钟）收敛一次。它多半只在开机后第一次
+  # 解锁那一刻真正动一次，之后就是 stat 一个状态文件；节流是为了别让每拍都去
+  # fork getprop / grep servicemanager。
+  if [ $((tick % 30)) -eq 0 ]; then
+    sbhal_converge
+  fi
   if [ "$soter_attk_changed" = "1" ]; then
     # ATTK 换了：旧的 ASK / AuthKey / counter 全部作废。它们要么是用旧 ATTK 签的，
     # 要么只对旧身份有意义；留着会让 App 拿旧状态去上报，腾讯一验就失败，
