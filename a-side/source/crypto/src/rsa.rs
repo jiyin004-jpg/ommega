@@ -133,31 +133,47 @@ fn parse_key(key: &crypto::rsa::Key) -> Result<PKey<Private>, Error> {
     PKey::from_rsa(rsa).map_err(|e| km_err!(UnknownError, "failed to parse RSA key: {e:?}"))
 }
 
-/// 签名操作最多能收多少字节：NoPadding 一个模长，PKCS#1 v1.5 要留 11 字节填充。
-fn mode_max_input(key: &crypto::rsa::Key, mode: SignMode) -> Result<usize, Error> {
+/// 签名操作最多能收多少字节。
+///
+/// 只有「不哈希的裸模式」有长度上限：NoPadding 一个模长，PKCS#1 v1.5 要留 11 字节
+/// 填充。带摘要的模式收的是**消息本体**（AOSP 的 `EVP_DigestSign` 语义），长度由
+/// 调用方决定，不能按模长限制 —— 证书 TBS 动辄几百字节，限成模长会把 generateKey
+/// 的自签证书直接挡掉。
+fn mode_max_input(key: &crypto::rsa::Key, mode: SignMode) -> Result<Option<usize>, Error> {
     let key_len = key.size();
     Ok(match mode {
-        SignMode::NoPadding => key_len,
+        SignMode::NoPadding => Some(key_len),
         SignMode::Pkcs1_1_5Padding(Digest::None) => {
-            key_len - PKCS1_UNDIGESTED_SIGNATURE_PADDING_OVERHEAD
+            Some(key_len - PKCS1_UNDIGESTED_SIGNATURE_PADDING_OVERHEAD)
         }
-        // 摘要签名：输入已经算好摘要，按模长给上限即可。
-        _ => key_len,
+        _ => None,
     })
 }
 
-/// 摘要 → 给 `PkeyCtx` 用的 `MdRef`。
-fn md_ref(digest: Digest) -> Result<&'static openssl::md::MdRef, Error> {
-    let nid = match digest {
+fn digest_nid(digest: Digest) -> Result<openssl::nid::Nid, Error> {
+    Ok(match digest {
         Digest::Sha1 => openssl::nid::Nid::SHA1,
         Digest::Sha224 => openssl::nid::Nid::SHA224,
         Digest::Sha256 => openssl::nid::Nid::SHA256,
         Digest::Sha384 => openssl::nid::Nid::SHA384,
         Digest::Sha512 => openssl::nid::Nid::SHA512,
         d => return Err(km_err!(UnsupportedDigest, "unsupported digest {:?}", d)),
-    };
-    openssl::md::Md::from_nid(nid)
+    })
+}
+
+/// 摘要 → 给 `PkeyCtx` 用的 `MdRef`。
+fn md_ref(digest: Digest) -> Result<&'static openssl::md::MdRef, Error> {
+    openssl::md::Md::from_nid(digest_nid(digest)?)
         .ok_or_else(|| km_err!(UnsupportedDigest, "no such digest {:?}", digest))
+}
+
+/// 对消息本体做一次摘要。带摘要的 RSA 签名输入是消息，不是摘要。
+fn hash_with(digest: Digest, data: &[u8]) -> Result<Vec<u8>, Error> {
+    let md = openssl::hash::MessageDigest::from_nid(digest_nid(digest)?)
+        .ok_or_else(|| km_err!(UnsupportedDigest, "no such digest {:?}", digest))?;
+    Ok(openssl::hash::hash(md, data)
+        .map_err(|e| km_err!(UnknownError, "RSA digest: {e:?}"))?
+        .to_vec())
 }
 
 /// RSA 解密操作。
@@ -223,12 +239,12 @@ pub struct OmmegaRsaSignOperation {
     key: crypto::rsa::Key,
     mode: SignMode,
     pending_input: Vec<u8>,
-    max_size: usize,
+    max_size: Option<usize>,
 }
 
 impl crypto::AccumulatingOperation for OmmegaRsaSignOperation {
     fn max_input_size(&self) -> Option<usize> {
-        Some(self.max_size)
+        self.max_size
     }
 
     fn update(&mut self, data: &[u8]) -> Result<(), Error> {
@@ -243,13 +259,15 @@ impl crypto::AccumulatingOperation for OmmegaRsaSignOperation {
         ctx.sign_init()
             .map_err(|e| km_err!(UnknownError, "RSA sign init: {e:?}"))?;
 
-        // 签名输入都是「已经算好的摘要或裸数据」，所以一律用 `PkeyCtx::sign`
-        // （签摘要语义）。`Signer` 会自己再哈希一遍，摘要签名会算错。
+        // AOSP 的 `SignMode::Pkcs1_1_5Padding(digest)` / `PssPadding(digest)` 收的是
+        // **消息本体**，由实现自己摘要（BoringSSL 的 `EVP_DigestSign` 就是这样，旧
+        // RustCrypto 实现也如此）。`PkeyCtx::sign` 要的是已算好的摘要，所以这里先
+        // 按请求的摘要哈希一遍，再带 `set_signature_md` 签摘要。
         let data: Vec<u8> = match self.mode {
             SignMode::NoPadding => {
                 ctx.set_rsa_padding(Padding::NONE)
                     .map_err(|e| km_err!(UnknownError, "RSA padding: {e:?}"))?;
-                zero_pad_left(&self.pending_input, self.max_size)?
+                zero_pad_left(&self.pending_input, self.key.size())?
             }
             SignMode::Pkcs1_1_5Padding(Digest::None) => {
                 ctx.set_rsa_padding(Padding::PKCS1)
@@ -261,7 +279,7 @@ impl crypto::AccumulatingOperation for OmmegaRsaSignOperation {
                     .map_err(|e| km_err!(UnknownError, "RSA padding: {e:?}"))?;
                 ctx.set_signature_md(md_ref(digest)?)
                     .map_err(|e| km_err!(UnknownError, "RSA signature md: {e:?}"))?;
-                try_to_vec(&self.pending_input)?
+                hash_with(digest, &self.pending_input)?
             }
             SignMode::PssPadding(digest) => {
                 ctx.set_rsa_padding(Padding::PKCS1_PSS)
@@ -271,7 +289,7 @@ impl crypto::AccumulatingOperation for OmmegaRsaSignOperation {
                     .map_err(|e| km_err!(UnknownError, "RSA signature md: {e:?}"))?;
                 ctx.set_rsa_mgf1_md(md)
                     .map_err(|e| km_err!(UnknownError, "RSA MGF1 md: {e:?}"))?;
-                try_to_vec(&self.pending_input)?
+                hash_with(digest, &self.pending_input)?
             }
         };
 
@@ -306,13 +324,11 @@ mod digest_tests {
     }
 
     /// PKCS#1 的 DigestInfo 前缀得跟请求的摘要一致；写死 SHA-256 的话
-    /// SHA-384 的签名用同样算法验不过。
+    /// SHA-384 的签名用同样算法验不过。输入是消息本体，由实现自己摘要。
     #[test]
     fn pkcs1_sign_follows_the_requested_digest() {
         let (pkey, key) = rsa_key();
         let message = b"ommega rsa digest check";
-        let hashed =
-            openssl::hash::hash(openssl::hash::MessageDigest::sha384(), message).expect("sha384");
 
         let mut op = crypto::Rsa::begin_sign(
             &OmmegaRsa::default(),
@@ -320,7 +336,7 @@ mod digest_tests {
             SignMode::Pkcs1_1_5Padding(Digest::Sha384),
         )
         .expect("begin sign");
-        op.update(&hashed).expect("update");
+        op.update(message).expect("update");
         let sig = op.finish().expect("finish");
 
         let mut verifier =
@@ -332,13 +348,11 @@ mod digest_tests {
         );
     }
 
-    /// PSS 的盐长度跟着摘要走，换摘要也要能验过。
+    /// PSS 的盐长度跟着摘要走，换摘要也要能验过。输入同样是消息本体。
     #[test]
     fn pss_sign_follows_the_requested_digest() {
         let (pkey, key) = rsa_key();
         let message = b"ommega rsa pss check";
-        let hashed =
-            openssl::hash::hash(openssl::hash::MessageDigest::sha1(), message).expect("sha1");
 
         let mut op = crypto::Rsa::begin_sign(
             &OmmegaRsa::default(),
@@ -346,7 +360,7 @@ mod digest_tests {
             SignMode::PssPadding(Digest::Sha1),
         )
         .expect("begin sign");
-        op.update(&hashed).expect("update");
+        op.update(message).expect("update");
         let sig = op.finish().expect("finish");
 
         let mut verifier =
@@ -359,6 +373,40 @@ mod digest_tests {
             verifier.verify_oneshot(&sig, message).unwrap_or(false),
             "SHA1withRSA/PSS 验签失败"
         );
+    }
+
+    /// AOSP 的 `SignMode` 收的是**消息本体**，长度可以远大于摘要 —— 证书 TBS 就有
+    /// 几百字节。实现必须自己哈希，也不能按模长限制输入长度；否则 generateKey 的
+    /// 自签证书会直接报 `invalid digest length` / `too much input`。
+    #[test]
+    fn digest_sign_hashes_long_messages_like_aosp() {
+        let (pkey, key) = rsa_key();
+        let message = vec![0x5au8; 700];
+        let md = openssl::hash::MessageDigest::sha256();
+        for mode in [
+            SignMode::Pkcs1_1_5Padding(Digest::Sha256),
+            SignMode::PssPadding(Digest::Sha256),
+        ] {
+            let mut op =
+                crypto::Rsa::begin_sign(&OmmegaRsa::default(), key.clone().into(), mode).unwrap();
+            assert!(
+                op.max_input_size().is_none(),
+                "摘要模式的输入长度不能被模长限制: {mode:?}"
+            );
+            op.update(&message).unwrap();
+            let sig = op.finish().unwrap();
+
+            let mut verifier = openssl::sign::Verifier::new(md, &pkey).unwrap();
+            if matches!(mode, SignMode::PssPadding(_)) {
+                verifier
+                    .set_rsa_padding(openssl::rsa::Padding::PKCS1_PSS)
+                    .unwrap();
+            }
+            assert!(
+                verifier.verify_oneshot(&sig, &message).unwrap_or(false),
+                "长消息签名验不过: {mode:?}"
+            );
+        }
     }
 
     /// 不合法的指数要被拒（在生成之前就该挡掉，不用等到 OpenSSL）。
