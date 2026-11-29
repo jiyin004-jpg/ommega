@@ -28,6 +28,7 @@ quick-xml = { version = "0.41.0", features = ["serialize"] }
 rsproperties = { version = "0.6.0", features = ["builder"] }
 sec1 = { version = "0.8.1", features = ["alloc", "der"] }
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
 spki = { version = "0.8.0"}
 zeroize = { version = "1.9.0", features = ["alloc", "zeroize_derive"] }
 

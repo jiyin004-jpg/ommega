@@ -34,6 +34,7 @@ pub mod runtime;
 pub mod selinux;
 pub mod soter_counter;
 pub mod soter_relay;
+pub mod soter_store;
 pub mod tag;
 pub mod vintf;
 

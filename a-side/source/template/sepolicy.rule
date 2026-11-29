@@ -45,7 +45,7 @@ allow crash_dump keystore process *
 # keymaster.db 在数据根里，SQLite 会自己开 journal、加锁、删 journal，少了 lock/unlink/rename
 # 就是每写一笔刷三条 denied（实测）。injector.log 的轮转要 append/setattr。
 allow keystore system_data_file file { read open getattr write create lock unlink rename setattr }
-allow keystore system_data_file dir { read open search getattr write add_name remove_name }
+allow keystore system_data_file dir { read open search getattr lock write add_name remove_name }
 allow keystore system_app_data_file dir { read open search getattr lock write add_name }
 allow keystore system_app_data_file file { read open getattr write create append setattr }
 # 远程出证的连接：reqwest 要建 socket、连、读写、收尾（之前只放了 shutdown，其余全靠

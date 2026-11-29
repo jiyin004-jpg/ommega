@@ -35,15 +35,10 @@ interface IMaintenanceService {
     // 这里的 peer 已经过了 socket 鉴权，跟 reportHookEvent 同理。
     byte[] forwardSoter(in String request);
 
-    // 把整份 SOTER 料库文本落盘。app 域的进程（SOTER 宿主是 platform_app、带 MLS
-    // 类别）读不到也写不动那个文件——数据根现在在 0700 的 `/data/misc/keystore` 底下。
-    // 所以那半边只能把整份文本交给 daemon 代写。
-    // 跟 forwardSoter 同理：能走到这里的 peer 已经过了 socket 鉴权，不需要 caller context。
+    // Retain the transaction number for old clients. Full-store writes are rejected.
     boolean writeSoterStore(in String text);
 
-    // 料库那半边的读：daemon 读出来原样交给调用方，没有这个文件就回 null。
-    // 写走上面的 writeSoterStore，读走这里——两边必须成对，不然调用方读到的是「空」，
-    // 它按空料库做一次读-改-写就把别人的键整段铲掉了。
+    // null means the store does not exist. Unreadable storage returns an error.
     @nullable String readSoterStore();
 
     // 数据根里其它小件（log_flag / config / soter_ok / soter_counter / cpu_id …）
@@ -55,4 +50,9 @@ interface IMaintenanceService {
     // app 域加不了 counter（它进不去数据根，而这个号必须单调递增）。这边拿与注入器
     // 那一份相同的 flock 和文本格式去加，算完把新值带回去；回 -1 = 没落盘，调用方只留内存。
     long bumpCounter(in int uid, in long memoryFloor);
+
+    // Apply one typed change under the same storage lock used by direct writers.
+    // false means a create-only operation found an existing key.
+    boolean updateSoterStore(in String attk, in String change);
+    @nullable String readSoterStoreEntry(in String attk, in String section, in String key);
 }
