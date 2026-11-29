@@ -5,6 +5,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, LazyLock, Mutex, Once, OnceLock, RwLock,
     },
+    time::Duration,
 };
 
 use rsbinder::Strong;
@@ -31,6 +32,12 @@ use crate::{
 static DB_INIT: Once = Once::new();
 const OMMEGA_DB_ROOT: &str = "/data/misc/keystore/ommega/data";
 const DB_ORPHAN_LIMIT: usize = 100_000;
+/// 开库失败时的重试次数/间隔。首轮检测（或热重注入）时，`data/` 目录、权限或另一个
+/// 进程可能正好在重建库；`ATTACH` 会以 SQLITE_CANTOPEN 立刻失败。以前这里直接
+/// `panic!`，而 keystore2 是 panic=abort：一次瞬时失败就把 keystore2 打崩（tombstone），
+/// 所有在途操作报「连不上 keystore」。重试足以跨过这个窗口。
+const DB_OPEN_RETRIES: usize = 50;
+const DB_OPEN_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 pub fn db_root_path() -> &'static Path {
     Path::new(OMMEGA_DB_ROOT)
@@ -66,7 +73,7 @@ static GC: LazyLock<Arc<Gc>> = LazyLock::new(|| {
                     .map_err(|e| anyhow::anyhow!("Failed to delete key blob: {e}"))
                     .context(err!("Trying to invalidate key blob."))
             }),
-            KeymasterDb::new(db_root_path(), None).expect("Failed to open database"),
+            open_keystore_db(None),
             SUPER_KEY.clone(),
         )
     }))
@@ -80,30 +87,51 @@ static GC: LazyLock<Arc<Gc>> = LazyLock::new(|| {
 /// a gc. Although one GC is created for each thread local database connection, this closure
 /// is run only once, as long as the ASYNC_TASK instance is the same. So only one additional
 /// database connection is created for the garbage collector worker.
-pub fn create_thread_local_db() -> KeymasterDb {
-    let result = KeymasterDb::new(db_root_path(), Some(GC.clone()));
-    let mut db = match result {
-        Ok(db) => db,
-        Err(e) => {
-            log::error!(
-                "Failed to open Keystore database at {:?}: {e:?}",
-                db_root_path()
-            );
-            log::error!("Has /data been mounted correctly?");
-            panic!("Failed to open database for Keystore, cannot continue: {e:?}")
+/// 打开 keystore 库。失败先重跑一遍 `prepare_android_storage()`（目录/权限/属主），
+/// 再以 100ms 间隔重试；仍然失败就干净地退出，让 init 重启 keystore2，而不是
+/// `panic!` → SIGABRT（tombstone），也避免把半初始化的状态留在进程里。
+fn open_keystore_db(gc: Option<Arc<Gc>>) -> KeymasterDb {
+    let mut last_error = None;
+    for attempt in 0..DB_OPEN_RETRIES {
+        match KeymasterDb::new(db_root_path(), gc.clone()) {
+            Ok(db) => {
+                if attempt != 0 {
+                    log::info!("Keystore database opened after {attempt} retries");
+                }
+                return db;
+            }
+            Err(error) => {
+                last_error = Some(error);
+                // 第一次失败时把目录/权限修回来；之后只等，不反复 chown。
+                if attempt == 0 {
+                    crate::prepare_android_storage();
+                }
+                std::thread::sleep(DB_OPEN_RETRY_DELAY);
+            }
         }
-    };
+    }
+    log::error!(
+        "Failed to open Keystore database at {:?}: {last_error:?}",
+        db_root_path()
+    );
+    log::error!("Has /data been mounted correctly?");
+    // panic=abort 会把整个 keystore2 打崩；干净退出交给 init 重启。
+    std::process::exit(1)
+}
+
+pub fn create_thread_local_db() -> KeymasterDb {
+    let mut db = open_keystore_db(Some(GC.clone()));
 
     DB_INIT.call_once(|| {
         log::info!("Touching Keystore 2.0 database for this first time since boot.");
         log::info!("Calling cleanup_leftovers({DB_ORPHAN_LIMIT}).");
-        let n = db
-            .cleanup_leftovers(DB_ORPHAN_LIMIT)
-            .expect("Failed to cleanup database on startup");
-        if n != 0 {
-            log::info!(
+        match db.cleanup_leftovers(DB_ORPHAN_LIMIT) {
+            Ok(0) => {}
+            Ok(n) => log::info!(
                 "Cleaned up {n} failed entries, indicating keystore crash on key generation"
-            );
+            ),
+            // 清理失败不该把 keystore2 打崩；下一次连接还会再试。
+            Err(error) => log::error!("Failed to cleanup database on startup: {error:?}"),
         }
     });
     db

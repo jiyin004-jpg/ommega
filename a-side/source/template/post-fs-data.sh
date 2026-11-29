@@ -196,6 +196,17 @@ log_line() {
 }
 rm -f "$RUN_DIR/restart.keymint" "$RUN_DIR/restart.injector" "$RUN_DIR/restart.all"
 
+# 运行期发现 boot root-of-trust 和库里的记录不一致时，payload 只落 rot_mismatch 标记
+# （运行中删库会让 keystore2 拿到 DBMOVED/CANTOPEN，甚至 panic→abort）。真正的清理
+# 放在这里：keystore2 / KeyMint 都还没启动，keymaster.db 没有打开者，删掉后下次启动
+# 会按新的 root-of-trust 重建。
+if [ -f "$TARGET_DIR/rot_mismatch" ]; then
+  rm -f "$TARGET_DIR/data/keymaster.db" "$TARGET_DIR/data/keymaster.db-wal" \
+        "$TARGET_DIR/data/keymaster.db-shm" "$TARGET_DIR/data/keymint.dat"
+  rm -f "$TARGET_DIR/rot_mismatch"
+  log_line "ommega: cleared keymaster.db for root-of-trust change before start"
+fi
+
 # Make the shared A-side config directory traversable and expose the data dir.
 mkdir -p "$CLIENTA_DIR"
 chmod 0755 "$CLIENTA_DIR"

@@ -117,7 +117,7 @@ fn repair_ommega_data_files() {
     }
 }
 
-fn prepare_android_storage() {
+pub(crate) fn prepare_android_storage() {
     // 状态目录 0771，logs 目录 1777（带 sticky 位）。
     for (dir, mode) in [
         (root_path!(), 0o771),
@@ -520,24 +520,19 @@ fn is_root_of_trust_mismatch(error: &anyhow::Error) -> bool {
     )
 }
 
-/// Remove the persistent keystore database and the secure-deletion data file so a fresh one
-/// is built against the new root of trust on restart. The SDD file is re-created on demand.
-fn clear_ommega_keymaster_db() -> Result<()> {
-    let db_root = crate::global::db_root_path();
-    for name in [
-        "keymaster.db",
-        "keymaster.db-wal",
-        "keymaster.db-shm",
-        "keymint.dat",
-    ] {
-        let path = db_root.join(name);
-        match std::fs::remove_file(&path) {
-            Ok(()) => info!("removed {path:?} after root-of-trust change"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => warn!("failed to remove {path:?}: {e}"),
-        }
+/// 运行期发现 boot root-of-trust 和库里的记录不一致时，**不能**在这里删库：
+/// 这个 payload 就是 keystore2 进程，别的线程还拿着连接，删掉会让它们后续写入拿到
+/// SQLITE_READONLY_DBMOVED（1032），新线程再开库拿到 SQLITE_CANTOPEN（14），
+/// 以前更是直接 panic→abort 把 keystore2 打崩。
+///
+/// 这里只落一个标记；真正的清理放在下一次开机的 `post-fs-data.sh` 里，那时还没有
+/// 任何进程打开 keymaster.db。清完重建的库会按新的 root-of-trust 重新加密。
+const ROT_MISMATCH_PATH: &str = "/data/misc/keystore/ommega/rot_mismatch";
+
+fn mark_keymaster_db_for_rebuild() {
+    if let Err(error) = std::fs::write(ROT_MISMATCH_PATH, b"1\n") {
+        warn!("failed to mark keymaster.db for rebuild at {ROT_MISMATCH_PATH}: {error}");
     }
-    Ok(())
 }
 
 fn run() -> Result<()> {
@@ -573,28 +568,35 @@ fn run() -> Result<()> {
     install_module_info_bundle_if_available().context("failed to initialize moduleHash input")?;
 
     crate::keymaster::entropy::register_feeder();
-    let boot_level_cache = global::DB.with(|db| {
-        crate::keymaster::super_key::SuperKeyManager::set_up_boot_level_cache(
-            &global::SUPER_KEY,
-            &mut db.borrow_mut(),
-        )
-    });
+    // 瞬时读属性失败也会表现为 ROT 不一致；先重试几次，别拿一次抖动去判死整库。
+    let mut boot_level_cache: Result<()> = Ok(());
+    for attempt in 0..3 {
+        boot_level_cache = global::DB.with(|db| {
+            crate::keymaster::super_key::SuperKeyManager::set_up_boot_level_cache(
+                &global::SUPER_KEY,
+                &mut db.borrow_mut(),
+            )
+        });
+        if boot_level_cache.is_ok() {
+            break;
+        }
+        if attempt != 2 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     if let Err(error) = boot_level_cache {
-        // ro.boot.vbmeta.digest / ro.boot.vbmeta.public_key_digest (the WebUI boot-hash and
-        // boot-key settings) is part of the device root of trust: changing either makes every
-        // keyblob in keymaster.db undecryptable. On that error drop the DB and exit 0 so the
-        // watchdog rebuilds it; every other error is a real startup failure.
+        // ro.boot.vbmeta.digest / ro.boot.vbmeta.public_key_digest（面板里的 boot-hash /
+        // boot-key）属于设备 root-of-trust：改了它们，keymaster.db 里的 keyblob 都解不开。
+        // 但**运行期绝不删库**：只在下次开机早期清，避免 DBMOVED/CANTOPEN 和 keystore2
+        // 被 abort。其它错误仍然是真正的启动失败。
         if is_root_of_trust_mismatch(&error) {
             warn!(
-                "boot root-of-trust changed; clearing ommega keymaster.db and restarting to rebuild: {error:#}"
+                "boot root-of-trust changed; keeping the live keymaster.db and scheduling a rebuild on the next early boot: {error:#}"
             );
-            if let Err(cleanup_error) = clear_ommega_keymaster_db() {
-                error!("failed to clear ommega keymaster.db after ROT change: {cleanup_error:#}");
-                return Err(error);
-            }
-            std::process::exit(0);
+            mark_keymaster_db_for_rebuild();
+        } else {
+            return Err(error).context("failed to initialize boot-level key cache");
         }
-        return Err(error).context("failed to initialize boot-level key cache");
     }
     // 开机是否已经完成：先看 root 侧落下的 `boot_done` 标记，再看属性。
     //
