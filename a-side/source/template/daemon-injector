@@ -160,22 +160,14 @@ soter_hidl_platform() {
   return 1
 }
 
-# 要不要把载荷注进 SOTER 宿主。三种机器需要：
-#   * 手工/面板要求接管（`soter_app_serve` 写了真值）：App 面向的答复由我们顶；
-#   * HIDL 平台：客户端走 hwservicemanager，那个名字我们顶不了，只能注进宿主截它发往
-#     HAL 的调用；
-#   * 宿主是壳：它压根不发 HAL 请求，得在它进程里替它答 App（见 sync_soter_host_state）。
-# 正常宿主的 AIDL 机器不注 —— 跟以前一样，省一次 ptrace，也不给宿主添每秒一次 HAL 自检
-# 的流量（那个自检会把原厂懒加载 HAL 叫起来抢服务名）。
+# 要不要把载荷注进 SOTER 宿主。
+#
+# 不按处理器/平台/宿主形态分支：只要 SOTER 宿主进程在跑就注。
+# 不同 ROM 的 HAL 服务名、HIDL/AIDL 形态、宿主是不是壳都不一致（联发科 Trustonic
+# 就是 AIDL 名字、real 宿主，但原厂 HAL 被停掉后不一定接得上），靠 real/stub/HIDL
+# 判定会漏接管。注进宿主后由载荷自己决定哪些 App 调用本地答、哪些透传。
 soter_host_needs_payload() {
-  case "$(cat "$SOTER_APP_SERVE" 2>/dev/null | tr -d ' \r\n' | tr 'A-Z' 'a-z')" in
-    1|true|on|stub) return 0 ;;
-  esac
-  soter_hidl_platform && return 0
-  case "$(cat "$SOTER_HOST_STATE_OUT" 2>/dev/null | tr -d ' \r\n')" in
-    stub) return 0 ;;
-  esac
-  return 1
+  [ -n "$(soter_pid)" ]
 }
 
 # 日志只落文件。「启用调试日志」关着时一条都不打，开关按循环现读，WebUI 一改
