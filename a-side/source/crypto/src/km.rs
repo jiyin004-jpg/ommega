@@ -187,7 +187,7 @@ impl<'a> Password<'a> {
 pub fn hkdf_extract(secret: &[u8], salt: &[u8]) -> Result<ZVec, Error> {
     let mut prk = ZVec::new(HMAC_SHA256_LEN)?;
     let (out, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(salt), secret);
-    prk.copy_from_slice(out.as_slice());
+    prk.copy_from_slice(out.as_ref());
     Ok(prk)
 }
 
@@ -273,7 +273,7 @@ pub fn ec_key_generate_key() -> Result<ECKey, Error> {
 pub fn ec_key_marshal_private_key(key: &ECKey) -> Result<ZVec, Error> {
     let mut buf = ZVec::new(ECDH_P521_OUTPUT_LEN)?;
     let scalar = key.0.to_bytes();
-    let bytes = scalar.as_slice();
+    let bytes = scalar.as_ref();
     let pad = ECDH_P521_OUTPUT_LEN.saturating_sub(bytes.len());
     buf[pad..].copy_from_slice(bytes);
     Ok(buf)
