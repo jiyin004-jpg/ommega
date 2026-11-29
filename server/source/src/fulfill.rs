@@ -1550,7 +1550,7 @@ fn parse_leaf_key(pem_data: &str) -> anyhow::Result<cert::KeyMaterial> {
 ///
 /// 必须按**请求的真实算法**签 / 解：`NONEwithECDSA` 的输入本身就是摘要（再哈希
 /// 一层验签必挂），`SHA384withRSA` 的 DigestInfo 前缀也与 SHA-256 不同。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LeafDigest {
     None,
     Sha1,
@@ -1561,22 +1561,49 @@ enum LeafDigest {
 }
 
 impl LeafDigest {
-    fn from_algorithm(algorithm: &str) -> LeafDigest {
+    /// 从一段算法名里认出摘要；整段都没有摘要关键字时返回 `None`。
+    fn parse(algorithm: &str) -> Option<LeafDigest> {
         let up = algorithm.to_ascii_uppercase();
         if up.contains("NONE") {
-            LeafDigest::None
+            Some(LeafDigest::None)
         } else if up.contains("SHA1") || up.contains("SHA-1") {
-            LeafDigest::Sha1
+            Some(LeafDigest::Sha1)
         } else if up.contains("SHA224") || up.contains("SHA-224") {
-            LeafDigest::Sha224
+            Some(LeafDigest::Sha224)
         } else if up.contains("SHA384") || up.contains("SHA-384") {
-            LeafDigest::Sha384
+            Some(LeafDigest::Sha384)
         } else if up.contains("SHA512") || up.contains("SHA-512") {
-            LeafDigest::Sha512
+            Some(LeafDigest::Sha512)
+        } else if up.contains("SHA256") || up.contains("SHA-256") {
+            Some(LeafDigest::Sha256)
         } else {
-            LeafDigest::Sha256
+            None
         }
     }
+
+    fn from_algorithm(algorithm: &str) -> LeafDigest {
+        Self::parse(algorithm).unwrap_or(LeafDigest::Sha256)
+    }
+}
+
+/// OAEP 算法串里的 `(消息摘要, MGF1 摘要)`。
+///
+/// 两段可以不同：Java 的 `OAEPWithSHA-256AndMGF1Padding` 摘要用 SHA-256、MGF1
+/// 默认用 SHA-1，A 端转发的串是 `RSA/OAEP/SHA-256/MGF1-SHA1`。MGF1 那一段也含
+/// `SHA1`，所以**不能拿整串去猜消息摘要**，否则会把消息摘要误判成 SHA-1，密文
+/// 必然解不开（`RSA_padding_check_PKCS1_OAEP_mgf1: oaep decoding error`）。
+fn oaep_digests(algorithm: &str) -> (LeafDigest, LeafDigest) {
+    let up = algorithm.to_ascii_uppercase();
+    let mut parts = up.splitn(2, "MGF1");
+    let head = parts.next().unwrap_or(&up);
+    let msg = LeafDigest::parse(head).unwrap_or(LeafDigest::Sha256);
+    // 写了 MGF1 但摘要在里头：按 Java 默认的 SHA-1；整串没有 MGF1 段
+    // （RFC 8017 风格）则跟随消息摘要。
+    let mgf = match parts.next() {
+        Some(tail) => LeafDigest::parse(tail).unwrap_or(LeafDigest::Sha1),
+        None => msg,
+    };
+    (msg, mgf)
 }
 
 /// 摘要 → `Nid`。OpenSSL 里 `hash::MessageDigest`（给 `hash()` 用）和
@@ -1667,13 +1694,7 @@ fn decrypt_data(key: &cert::KeyMaterial, data: &[u8], algorithm: &str) -> anyhow
         ctx.set_rsa_padding(openssl::rsa::Padding::NONE)?;
     } else {
         ctx.set_rsa_padding(openssl::rsa::Padding::PKCS1_OAEP)?;
-        let digest = LeafDigest::from_algorithm(&up);
-        let mgf = if up.contains("MGF1-SHA1") {
-            LeafDigest::Sha1
-        } else {
-            LeafDigest::from_algorithm(up.split("MGF1").nth(1).unwrap_or(&up))
-        };
-        // OAEP 的摘要没写就按 SHA-256；MGF1 没写跟随摘要。
+        let (digest, mgf) = oaep_digests(&up);
         let md = digest
             .md_ref()
             .unwrap_or_else(|| openssl::md::Md::from_nid(openssl::nid::Nid::SHA256).unwrap());
@@ -2072,6 +2093,60 @@ mod layer_crypto_tests {
             .expect("encrypt");
         let out = decrypt_data(&leaf, &enc, "RSA/OAEP/SHA-256/MGF1-SHA256").expect("oaep decrypt");
         assert_eq!(out, msg);
+    }
+
+    /// Java 默认的 `OAEPWithSHA-256AndMGF1Padding`：摘要 SHA-256、MGF1 用 SHA-1。
+    /// 解析时不能被 `MGF1-SHA1` 这段带偏，把消息摘要也当成 SHA-1 —— 那会直接
+    /// `oaep decoding error`（Duck Detector 的 RSA-OAEP SHA-256 就是这样挂的）。
+    #[test]
+    fn oaep_sha256_with_mgf1_sha1_decrypts() {
+        let (leaf, _priv_key) = rsa_leaf();
+        let msg = b"ommega-oaep-sha256-mgf1-sha1";
+        let pub_pem = leaf.0.public_key_to_pem().expect("public pem");
+        let public = openssl::pkey::PKey::public_key_from_pem(&pub_pem).expect("public key");
+        let mut ctx = openssl::pkey_ctx::PkeyCtx::new(&public).expect("encrypt ctx");
+        ctx.encrypt_init().expect("encrypt init");
+        ctx.set_rsa_padding(openssl::rsa::Padding::PKCS1_OAEP)
+            .expect("oaep padding");
+        ctx.set_rsa_oaep_md(openssl::md::Md::from_nid(openssl::nid::Nid::SHA256).unwrap())
+            .expect("oaep md");
+        ctx.set_rsa_mgf1_md(openssl::md::Md::from_nid(openssl::nid::Nid::SHA1).unwrap())
+            .expect("mgf1 md");
+        let mut enc = Vec::new();
+        ctx.encrypt_to_vec(msg, &mut enc).expect("encrypt");
+
+        // A 端转发的显式串。
+        let out = decrypt_data(&leaf, &enc, "RSA/OAEP/SHA-256/MGF1-SHA1").expect("oaep decrypt");
+        assert_eq!(out, msg);
+        // Java 风格的串，MGF1 摘要在串里没写，按 Java 默认 SHA-1。
+        let out = decrypt_data(&leaf, &enc, "RSA/ECB/OAEPWithSHA-256AndMGF1Padding")
+            .expect("oaep decrypt (java style)");
+        assert_eq!(out, msg);
+    }
+
+    /// OAEP 的消息摘要与 MGF1 摘要必须分开解析。
+    #[test]
+    fn oaep_digests_split_message_and_mgf1() {
+        assert_eq!(
+            oaep_digests("RSA/OAEP/SHA-256/MGF1-SHA1"),
+            (LeafDigest::Sha256, LeafDigest::Sha1)
+        );
+        assert_eq!(
+            oaep_digests("RSA/OAEP/SHA-256/MGF1-SHA256"),
+            (LeafDigest::Sha256, LeafDigest::Sha256)
+        );
+        assert_eq!(
+            oaep_digests("RSA/OAEP/SHA-1/MGF1-SHA1"),
+            (LeafDigest::Sha1, LeafDigest::Sha1)
+        );
+        assert_eq!(
+            oaep_digests("RSA/ECB/OAEPWithSHA-256AndMGF1Padding"),
+            (LeafDigest::Sha256, LeafDigest::Sha1)
+        );
+        assert_eq!(
+            oaep_digests("RSA/OAEP/SHA-384"),
+            (LeafDigest::Sha384, LeafDigest::Sha384)
+        );
     }
 
     /// `NONEwithECDSA`：输入本身就是摘要，服务端必须直接签摘要，不能再哈希一层。
