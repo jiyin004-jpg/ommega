@@ -4,6 +4,8 @@
 
 ## 1.7.18
 
+- Fixed self-signed certificate signing when generating RSA keys locally, so RSA-PSS attestation keys can be created again.
+- Fixed server-side RSA-OAEP SHA-256 decryption when MGF1 uses SHA-1.
 - Creating RSA keys no longer waits for on-the-spot key generation.
 - Remote attestation picks the attestation identity matching the key algorithm again, so RSA and EC are signed separately.
 - Panel colours and copy polished; keybox repair text now covers Traditional Chinese, Japanese, Korean and Russian.
