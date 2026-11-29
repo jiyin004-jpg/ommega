@@ -908,6 +908,8 @@ trap 'release_lock' EXIT INT TERM HUP
 # getprop 没问题）落成文件，包那侧只 stat。post-fs-data 每次开机先删掉。
 BOOT_DONE_OUT=/data/misc/keystore/ommega/boot_done
 boot_done_written=0
+# StrongBox HAL 收敛的拍数（首拍必跑，见主循环开头）。
+shbal_tick=0
 
 sync_soter_host_state
 while true; do
@@ -924,6 +926,15 @@ while true; do
 
   LOG_ON=0
   debug_logging_enabled && LOG_ON=1
+
+  # StrongBox HAL 隔离放在循环最前面：它以前排在靠后，前面任何一条 continue
+  # （prepare_injector 失败、重新注入等等）都会把它跳过，表现就是「开了开关、
+  # 重启了也不停」。首拍无条件跑一次，之后每 30 拍（约 2.5 分钟）一次 ——
+  # 这个函数的常态是 stat 一个状态文件就返回，节流只为别每拍 fork getprop。
+  if [ "$shbal_tick" -eq 0 ] || [ $((shbal_tick % 30)) -eq 0 ]; then
+    sbhal_converge
+  fi
+  shbal_tick=$((shbal_tick + 1))
 
   # 开关每拍只读一次。开/关切换时立刻做完整动作，之后按这个意图维持：
   # 开着就一直维持 HAL 接管 + 宿主注入；关掉就归还原厂 HAL，并把已注入的宿主换掉。
@@ -957,12 +968,6 @@ while true; do
   fi
   sync_soter_attk
   sync_soter_cpu_id
-  # StrongBox HAL 隔离：每 30 拍（约 2.5 分钟）收敛一次。它多半只在开机后第一次
-  # 解锁那一刻真正动一次，之后就是 stat 一个状态文件；节流是为了别让每拍都去
-  # fork getprop / grep servicemanager。
-  if [ $((tick % 30)) -eq 0 ]; then
-    sbhal_converge
-  fi
   if [ "$soter_attk_changed" = "1" ]; then
     # ATTK 换了：旧的 ASK / AuthKey / counter 全部作废。它们要么是用旧 ATTK 签的，
     # 要么只对旧身份有意义；留着会让 App 拿旧状态去上报，腾讯一验就失败，
