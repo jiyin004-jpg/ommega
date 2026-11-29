@@ -21,22 +21,26 @@
     --switch-track:var(--btn-bg);--switch-line:var(--btn-line);--switch-thumb:#dfd5ee;
     --switch-on:var(--selected-glass);--switch-thumb-on:var(--accent-ink);
     --badge-bg:#ffffff12;--card-shadow:0 4px 12px #0002;--sticky-shadow:#0004;
+    --refresh-bg:linear-gradient(145deg,#65529f,#385686);--refresh-ink:#f6efff;
     --card-bg:linear-gradient(212deg,#2b243cdb,#242e46cc);
     --runtime-card-bg:linear-gradient(212deg,#2a2336,#222a3c);
     --hero-bg:linear-gradient(212deg,#35274fe0,#263655ce);--hero-emblem-bg:#3b315b;
     --material-bg:linear-gradient(212deg,#302738d6,#272f3fd1);--material-ink:#d6cde1;--material-muted:#ad9fb9;--material-control:#373041;
+    --material-link-bg:linear-gradient(115deg,#41324e,#3b3451 54%,#2e3852);
     --page-glow-top:#322544;--page-glow-bottom:#232d50;--apps-edge-tint:#2a233973;
     --card-rim:linear-gradient(142deg,#e4d4ff8c,#a389ce40 48%,#1a162f9c 73%,#b4a5ef70);
     --card-rim-highlight:#fff2;
+    --patch-editor-bg:linear-gradient(150deg,#392e4caa,#24385491);
+    --patch-open-shadow:0 9px 24px #100c2a6e,inset 0 1px 0 #cfbef96b,inset 0 -1px 0 #7baaf442;
     --toolbar-glass:linear-gradient(145deg,#312840c9,#232f49ad);--panel-glass:linear-gradient(145deg,#342b43ec,#2a374ce5);--modal-scrim:#0006;
     --about-glass:linear-gradient(145deg,#3c3153cf,#2b3b57c4);--about-scrim:#120d2050;
     --panel-shadow:0 1px 0 #fff1 inset,0 12px 28px #0006;
     --nav-bg:#302a3e;--nav-line:#e3d9fc66;
     --nav-glass:radial-gradient(ellipse 82% 50% at 16% 0%,#e9deff20,transparent),
-      linear-gradient(173deg,#cabcff0f,transparent 40%,#120e2238 78%,#b7a6ec20),#1b172b59;
+      linear-gradient(173deg,#cabcff0f,transparent 40%,#120e2238 78%,#b7a6ec20),#1b172b3d;
     --nav-filter:blur(6px) saturate(140%);
     --nav-shadow:0 10px 24px #08071075,inset 0 1px 1px #fff9,inset 0 -1px 1px #c2b2f27a,inset 0 -5px 8px #a491dc24;
-    --pill-bg:linear-gradient(155deg,#d8ccff28,#8a78bf22 53%,#bca9f526);--pill-line:#e3d9fc6b;
+    --pill-bg:linear-gradient(155deg,#d8ccff22,#8a78bf1c 53%,#bca9f520);--pill-line:#e3d9fc6b;
     --pill-shadow:inset 0 1px 1px #ffffff96,inset 0 -1px 1px #d8c8ff45,0 2px 6px #0004;
     --nav-ink:#f3f3f5;--nav-active-ink:#e4dcff;--nav-label-shadow:0 1px 2px #0d091bcc;
     --radius-card:24px;--radius-input:12px;--radius-pill:999px;
@@ -61,21 +65,25 @@
     --btn-bg:linear-gradient(145deg,#f3eafbd4,#e5effbd0);--btn-line:#694f9c47;--selected-bg:#eee8fa;--selected-line:#5642a52b;--app-selected:#aa93cb26;
     --switch-track:var(--btn-bg);--switch-line:var(--btn-line);--switch-thumb:#6a5c7c;
     --badge-bg:#f1f1f4;--card-shadow:0 4px 12px #0000000a;--sticky-shadow:#1717221a;
+    --refresh-bg:linear-gradient(145deg,#d9c6fa,#b4ccf6);--refresh-ink:#402d84;
     --card-bg:linear-gradient(212deg,#fbf6ffe0,#edf4ffcc);
     --runtime-card-bg:linear-gradient(212deg,#f7f1fc,#ecf3fc);
     --hero-bg:linear-gradient(212deg,#eee4fbe0,#e0eafbcc);--hero-emblem-bg:#e0d7f7;
     --material-bg:linear-gradient(212deg,#f4edf8d9,#e8eff9cc);--material-ink:#4d435c;--material-muted:#6c6079;--material-control:#e8e1f0;
+    --material-link-bg:linear-gradient(115deg,#eee4fa,#e9e2f8 54%,#dbe9fa);
     --page-glow-top:#e8dcf7;--page-glow-bottom:#dce7fa;--apps-edge-tint:#f1ecf8a3;
     --card-rim:linear-gradient(142deg,#fff 12%,#c1b0e5aa 52%,#b7b8da80 75%,#fff);
     --card-rim-highlight:#fffc;
+    --patch-editor-bg:linear-gradient(150deg,#ede4f8b8,#e1ebf9b8);
+    --patch-open-shadow:0 8px 22px #58438326,inset 0 1px 0 #fff,inset 0 -1px 0 #a1a9d136;
     --toolbar-glass:linear-gradient(145deg,#f7f1fcc8,#e1ecf9b8);--panel-glass:linear-gradient(145deg,#f7f0fbec,#eaf2fbe6);--modal-scrim:#14141c40;
     --about-glass:linear-gradient(145deg,#f5ebf9d9,#e5effbcb);--about-scrim:#251c392c;
     --panel-shadow:0 1px 0 #fffe inset,0 12px 28px #16162024;
     --nav-bg:#f3eff8;--nav-line:#fffdfdec;
-    --nav-glass:radial-gradient(ellipse 82% 50% at 16% 0%,#fff9,transparent),
-      linear-gradient(173deg,#fff6,transparent 40%,#c4b5e620 78%,#fff8),#f8f4ff42;
+    --nav-glass:radial-gradient(ellipse 82% 50% at 16% 0%,#fff8,transparent),
+      linear-gradient(173deg,#fff5,transparent 40%,#c4b5e620 78%,#fff6),#f8f4ff2d;
     --nav-shadow:0 9px 24px #42355738,inset 0 1px 1px #fff,inset 0 -1px 1px #fffc,inset 0 -5px 9px #bda6e234;
-    --pill-bg:linear-gradient(155deg,#fff9,#eee5fa2e 53%,#d9c9f36b);--pill-line:#fffd;
+    --pill-bg:linear-gradient(155deg,#fff7,#eee5fa22 53%,#d9c9f352);--pill-line:#fffd;
     --pill-shadow:inset 0 1px 1px #fff,inset 0 -1px 1px #fff9,0 2px 7px #5642a52b;
     --nav-ink:#362d49;--nav-active-ink:var(--accent);--nav-label-shadow:0 1px 2px #fffc;
     --field-bg:linear-gradient(145deg,#eee6f7da,#e4edf9d1);--selected-glass:linear-gradient(145deg,#e7d7f7e0,#d8e5fade);
@@ -100,7 +108,7 @@
       width:calc(100% - var(--gutter) * 2 - var(--safe-left) - var(--safe-right));max-width:490px;
       --tab-gap:3px;--tab-inset:4px;
       display:flex;gap:var(--tab-gap);padding:var(--tab-inset);border:1px solid var(--nav-line);border-radius:var(--radius-pill);
-      background:var(--nav-bg);box-shadow:var(--nav-shadow)}
+      background:var(--nav-bg);box-shadow:var(--nav-shadow);touch-action:pan-y pinch-zoom;user-select:none}
   @supports ((backdrop-filter:blur(9px)) or (-webkit-backdrop-filter:blur(9px))){
     .tabs{background:var(--nav-glass);
       -webkit-backdrop-filter:var(--nav-filter);backdrop-filter:var(--nav-filter)}
@@ -110,6 +118,10 @@
       background:var(--pill-bg);border:1px solid var(--pill-line);box-shadow:var(--pill-shadow);
       pointer-events:none;will-change:transform;
       transform:translate3d(calc((100% + var(--tab-gap)) * var(--tab-position,0)),0,0)}
+  @media (prefers-reduced-motion:no-preference){
+    .tab-pill{transition:scale .16s ease-out}
+    .tabs.dragging .tab-pill{scale:1.035}
+  }
   .tab{flex:1;min-width:0;min-height:55px;display:grid;justify-items:center;align-content:center;gap:3px;
       padding:5px 3px;border-radius:var(--radius-pill);border:0;background:transparent;position:relative;
       color:var(--nav-ink);font-size:12px;font-weight:650;line-height:1.2;text-shadow:var(--nav-label-shadow)}
@@ -142,6 +154,9 @@
   .icon-btn{flex:none;display:grid;place-items:center;width:44px;height:44px;border:1px solid var(--btn-line);
       border-radius:var(--radius-pill);background:var(--btn-bg);color:var(--fg);box-shadow:inset 0 1px 0 var(--card-rim-highlight)}
   .icon-btn:disabled{opacity:.55}
+  #overview-refresh{background:var(--refresh-bg);color:var(--refresh-ink);
+      box-shadow:0 3px 9px var(--primary-shadow),inset 0 1px 0 var(--card-rim-highlight)}
+  #overview-refresh[aria-busy=true]{opacity:.82}
   #theme-toggle[aria-pressed=true]{background:var(--selected-glass)}
   #theme-toggle .icon{grid-area:1/1;transition:transform .32s cubic-bezier(.2,.75,.25,1),opacity .22s ease}
   #theme-toggle .theme-sun{opacity:0;transform:rotate(-55deg) scale(.7)}
@@ -166,7 +181,8 @@
   .overview-material{--card-fill:var(--material-bg);color:var(--material-ink)}
   .overview-material .card-kicker,.overview-material .metrics dt{color:var(--material-muted)}
   .overview-material .badge{background:var(--material-control);color:inherit}
-  .overview-material .card-link{background:var(--material-control);color:var(--material-muted);font-weight:500}
+  .overview-material .card-link{background:var(--material-link-bg);border:1px solid var(--btn-line);
+      color:var(--material-muted);font-weight:500;box-shadow:0 2px 7px var(--primary-shadow),inset 0 1px 0 var(--card-rim-highlight)}
   .card-top,.card-kicker,.hero-main{display:flex;align-items:center;gap:8px}
   .card-top,.hero-main{justify-content:space-between}
   .card-top{align-items:flex-start}
@@ -204,6 +220,21 @@
   .settings-tabs button{min-height:42px;border:1px solid transparent;border-radius:var(--radius-pill);padding:6px 4px;
       background:transparent;color:var(--dim);font-size:12px;font-weight:700;line-height:1.25;overflow-wrap:anywhere}
   .settings-tabs button[aria-pressed=true]{background:var(--selected-glass);border-color:var(--btn-line);color:var(--accent-ink);box-shadow:inset 0 1px 0 var(--card-rim-highlight)}
+  .patch-card{--patch-outset:0px;--patch-motion:.34s cubic-bezier(.22,.72,.24,1);
+      margin-inline:calc(0px - var(--patch-outset));padding-inline:calc(clamp(16px,5.1vw,26px) + var(--patch-outset));
+      transition:margin-inline var(--patch-motion),padding-inline var(--patch-motion),box-shadow var(--patch-motion)}
+  .patch-card.is-editing{--patch-outset:3px;box-shadow:var(--patch-open-shadow)}
+  .patch-card::before{transition:filter var(--patch-motion)}
+  .patch-card.is-editing::before{filter:brightness(1.24) saturate(1.12)}
+  #patch-edit[aria-expanded=true]{background:var(--selected-glass);color:var(--accent-ink);
+      box-shadow:inset 0 1px 0 var(--card-rim-highlight)}
+  #patch-manual{display:grid;grid-template-rows:0fr;visibility:hidden;opacity:0;
+      transition:grid-template-rows var(--patch-motion),opacity .24s ease,visibility 0s linear .34s}
+  .patch-card.is-editing #patch-manual{grid-template-rows:1fr;visibility:visible;opacity:1;transition-delay:0s}
+  .patch-manual-clip{min-width:0;min-height:0;overflow:hidden}
+  .patch-manual-fields{margin-top:12px;padding:6px 12px 12px;border:1px solid var(--selected-line);
+      border-radius:var(--radius-input);background:var(--patch-editor-bg)}
+  .patch-manual-fields input:-webkit-autofill{-webkit-text-fill-color:var(--fg);box-shadow:inset 0 0 0 60px var(--surface)}
   .row{display:flex;align-items:center;gap:12px;padding:12px 0;border-top:1px solid var(--line)}
   .row:first-of-type{border-top:0}
   .row .name{flex:1;min-width:0}
@@ -397,7 +428,7 @@
   @media (hover:hover){
     .settings-tabs button[aria-pressed=false]:hover,.apick-item:not(.on):hover{background:var(--btn-bg)}
     button.btn.primary:not(:disabled):hover{background-color:var(--primary-hover)}
-    .card-link:hover{background:var(--surface)}
+    .card-link:hover{box-shadow:0 4px 12px var(--primary-shadow),inset 0 1px 0 var(--card-rim-highlight)}
   }
   @media (hover:hover) and (prefers-reduced-motion:no-preference){
     button.btn.primary:not(:disabled):hover{transform:translateY(-2px);box-shadow:0 7px 16px var(--primary-shadow),inset 0 1px 0 var(--card-rim-highlight)}
@@ -407,7 +438,7 @@
   }
   @media (prefers-reduced-motion:reduce){
     #theme-toggle .icon,.sw,.sw::after,#toast,button.btn,button.btn.primary,.card-link,.quiet-btn,.icon-btn,
-    .settings-tabs button,.apick-item{transition:none}
+    .settings-tabs button,.apick-item,.patch-card,.patch-card::before,#patch-manual{transition:none}
   }
   @media (max-width:360px){
     .heading-actions{gap:5px}
@@ -593,7 +624,7 @@
       </div>
 
       <div id="settings-patch" data-settings-pane hidden>
-        <div class="card">
+        <div class="card patch-card">
           <h2 data-i18n="patch.title"></h2>
           <div id="grp-patch"></div>
           <p class="hint" data-i18n="patch.current"></p>
@@ -604,36 +635,40 @@
           </div>
           <p class="hint" data-i18n="patch.sync.hint"></p>
           <p class="hint" data-i18n="patch.store.hint"></p>
-          <div id="patch-manual" class="hidden">
-            <div class="row stacked"><div class="name"><b data-i18n="patch.hash"></b><small data-i18n="patch.hash.hint"></small></div>
-              <input type="text" id="boot-hash" autocapitalize="none"></div>
-            <div class="row stacked"><div class="name"><b data-i18n="patch.boot"></b><small data-i18n="patch.boot.hint"></small></div>
-              <input type="text" id="patch-boot" autocapitalize="none" placeholder="2025-01-01"></div>
-            <div class="row stacked"><div class="name"><b data-i18n="patch.system"></b><small data-i18n="patch.system.hint"></small></div>
-              <input type="text" id="patch-system" autocapitalize="none" placeholder="2025-01-01"></div>
-            <div class="row stacked"><div class="name"><b data-i18n="patch.vendor"></b><small data-i18n="patch.vendor.hint"></small></div>
-              <input type="text" id="patch-vendor" autocapitalize="none" placeholder="2025-01-01"></div>
-            <div id="patch-identity">
-              <div class="row stacked"><div class="name"><b data-i18n="patch.release"></b><small data-i18n="patch.release.hint"></small></div>
-                <input type="text" id="ident-release" autocapitalize="none" placeholder="16"></div>
-              <div class="row stacked"><div class="name"><b data-i18n="patch.ident.brand"></b><small data-i18n="patch.ident.brand.hint"></small></div>
-                <input type="text" id="ident-brand" autocapitalize="none"></div>
-              <div class="row stacked"><div class="name"><b data-i18n="patch.ident.device"></b><small data-i18n="patch.ident.device.hint"></small></div>
-                <input type="text" id="ident-device" autocapitalize="none"></div>
-              <div class="row stacked"><div class="name"><b data-i18n="patch.ident.name"></b><small data-i18n="patch.ident.name.hint"></small></div>
-                <input type="text" id="ident-name" autocapitalize="none"></div>
-              <div class="row stacked"><div class="name"><b data-i18n="patch.ident.manufacturer"></b><small data-i18n="patch.ident.manufacturer.hint"></small></div>
-                <input type="text" id="ident-manufacturer" autocapitalize="none"></div>
-              <div class="row stacked"><div class="name"><b data-i18n="patch.model"></b><small data-i18n="patch.ident.model.hint"></small></div>
-                <input type="text" id="ident-model" autocapitalize="none"></div>
-              <div class="row stacked"><div class="name"><b data-i18n="patch.fingerprint"></b><small data-i18n="patch.fingerprint.hint"></small></div>
-                <input type="text" id="ident-fingerprint" autocapitalize="none"></div>
+          <div id="patch-manual" inert>
+            <div class="patch-manual-clip">
+              <div class="patch-manual-fields">
+                <div class="row stacked"><div class="name"><b data-i18n="patch.hash"></b><small data-i18n="patch.hash.hint"></small></div>
+                  <input type="text" autocomplete="off" id="boot-hash" autocapitalize="none"></div>
+                <div class="row stacked"><div class="name"><b data-i18n="patch.boot"></b><small data-i18n="patch.boot.hint"></small></div>
+                  <input type="text" autocomplete="off" id="patch-boot" autocapitalize="none" placeholder="2025-01-01"></div>
+                <div class="row stacked"><div class="name"><b data-i18n="patch.system"></b><small data-i18n="patch.system.hint"></small></div>
+                  <input type="text" autocomplete="off" id="patch-system" autocapitalize="none" placeholder="2025-01-01"></div>
+                <div class="row stacked"><div class="name"><b data-i18n="patch.vendor"></b><small data-i18n="patch.vendor.hint"></small></div>
+                  <input type="text" autocomplete="off" id="patch-vendor" autocapitalize="none" placeholder="2025-01-01"></div>
+                <div id="patch-identity">
+                  <div class="row stacked"><div class="name"><b data-i18n="patch.release"></b><small data-i18n="patch.release.hint"></small></div>
+                    <input type="text" autocomplete="off" id="ident-release" autocapitalize="none" placeholder="16"></div>
+                  <div class="row stacked"><div class="name"><b data-i18n="patch.ident.brand"></b><small data-i18n="patch.ident.brand.hint"></small></div>
+                    <input type="text" autocomplete="off" id="ident-brand" autocapitalize="none"></div>
+                  <div class="row stacked"><div class="name"><b data-i18n="patch.ident.device"></b><small data-i18n="patch.ident.device.hint"></small></div>
+                    <input type="text" autocomplete="off" id="ident-device" autocapitalize="none"></div>
+                  <div class="row stacked"><div class="name"><b data-i18n="patch.ident.name"></b><small data-i18n="patch.ident.name.hint"></small></div>
+                    <input type="text" autocomplete="off" id="ident-name" autocapitalize="none"></div>
+                  <div class="row stacked"><div class="name"><b data-i18n="patch.ident.manufacturer"></b><small data-i18n="patch.ident.manufacturer.hint"></small></div>
+                    <input type="text" autocomplete="off" id="ident-manufacturer" autocapitalize="none"></div>
+                  <div class="row stacked"><div class="name"><b data-i18n="patch.model"></b><small data-i18n="patch.ident.model.hint"></small></div>
+                    <input type="text" autocomplete="off" id="ident-model" autocapitalize="none"></div>
+                  <div class="row stacked"><div class="name"><b data-i18n="patch.fingerprint"></b><small data-i18n="patch.fingerprint.hint"></small></div>
+                    <input type="text" autocomplete="off" id="ident-fingerprint" autocapitalize="none"></div>
+                </div>
+                <div class="acts">
+                  <button class="btn primary" id="save-patch" data-i18n="patch.save"></button>
+                  <button class="btn sm" id="patch-clear" data-i18n="patch.clear"></button>
+                </div>
+                <p class="hint" data-i18n="patch.save.hint"></p>
+              </div>
             </div>
-            <div class="acts">
-              <button class="btn primary" id="save-patch" data-i18n="patch.save"></button>
-              <button class="btn sm" id="patch-clear" data-i18n="patch.clear"></button>
-            </div>
-            <p class="hint" data-i18n="patch.save.hint"></p>
           </div>
         </div>
       </div>
@@ -1515,6 +1550,7 @@ var pageTrack = document.getElementById("page-track");
 var tabPill = document.getElementById("tabPill");
 var tabButtons = document.querySelectorAll(".tab");
 var activeTab = 0, pagePosition = 0, pageVelocity = 0, pageAnimation = 0;
+var tabPosition = 0, tabDragging = false;
 var reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
 /* QQ 音乐项目 TabMotion.PageSpring 的刚度、阻尼比和物理像素收敛阈值。 */
@@ -1524,11 +1560,15 @@ var PAGE_VISIBILITY_PX = 0.5;
 var PAGE_DECAY = Math.sqrt(PAGE_STIFFNESS) * PAGE_DAMPING_RATIO;
 var PAGE_FREQUENCY = Math.sqrt(PAGE_STIFFNESS - PAGE_DECAY * PAGE_DECAY);
 
-function paintPage(position){
+function paintTab(position){
+  tabPosition = Math.max(0, Math.min(tabButtons.length - 1, position));
+  tabPill.style.setProperty("--tab-position", tabPosition);
+}
+
+function paintPage(position, marker){
   pagePosition = position;
   pageTrack.style.transform = "translate3d(" + (-position * 100) + "%,0,0)";
-  var marker = Math.max(0, Math.min(tabButtons.length - 1, position));
-  tabPill.style.setProperty("--tab-position", marker);
+  if (!tabDragging) paintTab(marker === undefined ? position : marker);
 }
 
 function stopPageMotion(){
@@ -1558,8 +1598,11 @@ function selectPage(index, animate, speed){
   var from = pagePosition;
   var delta = from - next;
   var sineWeight = (velocity + PAGE_DECAY * delta) / PAGE_FREQUENCY;
+  /* 底栏拖动期间只移动胶囊，松手时两者从各自当前位置吸附。 */
+  var tabDelta = tabPosition - next;
+  var tabSineWeight = (velocity + PAGE_DECAY * tabDelta) / PAGE_FREQUENCY;
   var pageWidthPx = pageTrack.clientWidth * (window.devicePixelRatio || 1);
-  var amplitudePx = Math.hypot(delta, sineWeight) * pageWidthPx;
+  var amplitudePx = Math.max(Math.hypot(delta, sineWeight), Math.hypot(tabDelta, tabSineWeight)) * pageWidthPx;
   if (amplitudePx <= PAGE_VISIBILITY_PX){
     paintPage(next);
     return;
@@ -1586,7 +1629,7 @@ function selectPage(index, animate, speed){
     pageVelocity = position === clipped
       ? decay * (PAGE_FREQUENCY * (sineWeight * cos - delta * sin) - PAGE_DECAY * wave)
       : 0;
-    paintPage(clipped);
+    paintPage(clipped, next + decay * (tabDelta * cos + tabSineWeight * sin));
     pageAnimation = requestAnimationFrame(step);
   }
   pageAnimation = requestAnimationFrame(step);
@@ -1778,6 +1821,67 @@ function wireTabs(){
   }
   pages.addEventListener("touchend", endDrag, {passive: true});
   pages.addEventListener("touchcancel", settleDrag, {passive: true});
+  wireTabDrag(document.getElementById("tabs"), settleDrag);
+}
+
+function wireTabDrag(tabs, settleContentDrag){
+  var drag = null;
+  var ignoreClick = false;
+  tabs.addEventListener("pointerdown", function(e){
+    if (!e.isPrimary || e.button !== 0 || drag) return;
+    ignoreClick = false;
+    var button = e.target.closest(".tab");
+    if (!button) return;
+    drag = {id:e.pointerId, x:e.clientX, y:e.clientY, index:Number(button.dataset.tab), step:0, frame:0};
+  });
+  tabs.addEventListener("pointermove", function(e){
+    if (!drag || drag.id !== e.pointerId) return;
+    var dx = e.clientX - drag.x;
+    if (!tabDragging){
+      var dy = e.clientY - drag.y;
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < 6) return;
+      ignoreClick = true;
+      if (Math.abs(dx) <= Math.abs(dy)){ drag = null; return; }
+      var last = tabButtons.length - 1;
+      drag.step = (tabButtons[last].getBoundingClientRect().left - tabButtons[0].getBoundingClientRect().left) / last;
+      if (!(drag.step > 0)){ drag = null; return; }
+      settleContentDrag();
+      tabs.setPointerCapture(e.pointerId);
+      tabDragging = true;
+      tabs.classList.add("dragging");
+    }
+    var gesture = drag;
+    gesture.position = gesture.index + dx / gesture.step;
+    if (!gesture.frame){
+      gesture.frame = requestAnimationFrame(function(){
+        gesture.frame = 0;
+        paintTab(gesture.position);
+      });
+    }
+  });
+  function finish(e, commit){
+    if (!drag || drag.id !== e.pointerId) return;
+    var gesture = drag;
+    drag = null;
+    if (!tabDragging) return;
+    if (gesture.frame) cancelAnimationFrame(gesture.frame);
+    if (commit) paintTab(gesture.index + (e.clientX - gesture.x) / gesture.step);
+    tabDragging = false;
+    tabs.classList.remove("dragging");
+    selectPage(commit ? Math.round(tabPosition) : activeTab, true, 0);
+  }
+  tabs.addEventListener("pointerup", function(e){ finish(e, true); });
+  tabs.addEventListener("pointercancel", function(e){ finish(e, false); });
+  tabs.addEventListener("pointerleave", function(e){ if (!tabDragging) finish(e, false); });
+  tabs.addEventListener("lostpointercapture", function(e){
+    if (e.target === tabs) finish(e, false);
+  });
+  tabs.addEventListener("click", function(e){
+    if (!ignoreClick || e.detail === 0) return;
+    ignoreClick = false;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
 }
 function setActiveTab(i){
   if (i === activeTab) return;      // 同一个就别重写 class，免得闪
@@ -2044,6 +2148,7 @@ var EYE_ICON = (function(){
   };
 })();
 function renderRemote(conf){
+  if (!("soter_remote" in conf) && "remote_soter" in conf) conf.soter_remote = conf.remote_soter;
   var host = document.getElementById("grp-remote");
   var patchHost = document.getElementById("grp-patch");
   host.innerHTML = "";
@@ -2452,6 +2557,8 @@ async function readSoterRecord(){
 function paintOverviewConfig(conf){
   var relayEnabled = truthy(conf.remote);
   var globalScope = !("global_scope" in conf) || truthy(conf.global_scope);
+  /* 时间徽标的绿色跟随已保存的 SOTER 开关，签名记录里只有时间和操作。 */
+  document.getElementById("overview-age").classList.toggle("enabled", truthy(conf.soter_remote));
   var badge = document.getElementById("overview-relay");
   setT(badge, relayEnabled ? "overview.relayOn" : "overview.relayOff");
   badge.classList.toggle("enabled", relayEnabled);
@@ -3345,7 +3452,8 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
     /* 伪装参数页 */
     document.getElementById("patch-edit").onclick = function(){
       var box = document.getElementById("patch-manual");
-      var shown = !box.classList.toggle("hidden");
+      var shown = box.closest(".patch-card").classList.toggle("is-editing");
+      box.toggleAttribute("inert", !shown);
       this.setAttribute("aria-expanded", String(shown));
     };
     document.getElementById("patch-sync").onclick = function(){
