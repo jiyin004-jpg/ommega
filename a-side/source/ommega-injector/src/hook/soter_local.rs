@@ -17,8 +17,10 @@
 //! 边界：自签链只能本机自洽，过不了业务服务端的证书校验，私钥就在 binary 里。
 //! 错误码跟真机宿主一致（-5 = 钥匙不在这台设备上）。
 
+use kmr_common::soter_store::{self as store, ask_gone_key, auth_id, Change};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -167,10 +169,8 @@ impl SignSession {
 struct State {
     /// 签名根（ATTK），全设备只一把；外面用 [`current_attk`] 取（文件换了会现读）。
     attk: Mutex<Key>,
-    /// 对外导出的 ASK，每个 uid 一把（真机是 ATTK 下挂 N 把 ASK）。
-    asks: Mutex<HashMap<i32, Key>>,
-    /// `{uid}|{alias}` -> AuthKey。
-    auth: Mutex<HashMap<String, Key>>,
+    /// Only ASK keys that could not be persisted are kept in process memory.
+    volatile_asks: Mutex<HashMap<i32, Key>>,
     /// uid -> 签名计数器（ASK JSON 里的 counter）。
     counters: Mutex<HashMap<i32, u64>>,
     /// 已经建过 ASK 的 uid。
@@ -250,15 +250,6 @@ fn legacy_ask_file_paths(uid: i32) -> [String; 1] {
     [format!("/data/misc/keystore/ommega/soter_ask_{uid}.pem")]
 }
 
-/// 所有 uid 的 ASK 和 AuthKey 存在这一个文件里，不要按 uid/alias 散成一堆 pem。
-///
-/// ```json
-/// { "asks": { "10496": "<pem>" }, "authkeys": { "10496|SoterAuthKey": "<pem>" } }
-/// ```
-///
-/// 位置唯一：`/data/misc/keystore/ommega/`（`system_data_file`，app 域和 keystore 域都读得到）。
-const ASK_STORE_PATH: &str = "/data/misc/keystore/ommega/soter_asks.json";
-
 /// store 路径。`OMMEGA_SOTER_ASK_STORE` 是真机单测的隔离口（测试与线上模块共用同一个
 /// 文件会互相踩），跑测试时指到 /data/local/tmp 下的临时文件。
 fn ask_store_path() -> &'static str {
@@ -266,16 +257,10 @@ fn ask_store_path() -> &'static str {
     PATH.get_or_init(|| {
         std::env::var_os("OMMEGA_SOTER_ASK_STORE")
             .map(|value| value.to_string_lossy().into_owned())
-            .unwrap_or_else(|| ASK_STORE_PATH.to_string())
+            .unwrap_or_else(|| store::PATH.to_string())
     })
     .as_str()
 }
-const ASK_SECTION: &str = "asks";
-const AUTH_SECTION: &str = "authkeys";
-/// 这把 ASK/AuthKey 由哪把 ATTK 签发（ATTK 公钥的 sha256）。
-const ATTK_FIELD: &str = "attk";
-
-/// 当前 ATTK 公钥的指纹（sha256 hex）。
 fn attk_fingerprint() -> Option<String> {
     let attk = current_attk()?;
     let digest =
@@ -283,232 +268,60 @@ fn attk_fingerprint() -> Option<String> {
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// 落盘那一瞬间的互斥：读改写不是原子操作，两个 uid 同时进来会互相盖掉。
-static ASK_STORE_LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
-
-/// 整份料库读回来。`None` = 读不动（不知道该不该当成空），调用方一律不得在这个
-/// 状态下回写 —— 把「读不动」当成「空」正是把 ASK / AuthKey 覆盖掉的入口。
-fn read_ask_store() -> Option<serde_json::Map<String, serde_json::Value>> {
-    let path = ask_store_path();
-    // app 域进不去数据根：那条路只能让 daemon 代读。
-    let text = if path == ASK_STORE_PATH {
-        match crate::state::read_checked("soter_asks.json") {
-            crate::state::Read::Got(text) => text,
-            crate::state::Read::Missing => return Some(serde_json::Map::new()),
-            crate::state::Read::Unreadable => return None,
-        }
-    } else {
-        match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Some(serde_json::Map::new())
-            }
-            Err(_) => return None,
-        }
-    };
-    match serde_json::from_str::<serde_json::Value>(&text) {
-        Ok(serde_json::Value::Object(mut map)) => {
-            // 扁平格式：顶层键是 uid。
-            let flat = !map.is_empty() && map.keys().all(|key| key.parse::<i32>().is_ok());
-            if flat {
-                let mut wrapped = serde_json::Map::new();
-                wrapped.insert(ASK_SECTION.to_string(), serde_json::Value::Object(map));
-                return Some(wrapped);
-            }
-            map.retain(|key, _| {
-                key == ASK_SECTION
-                    || key == AUTH_SECTION
-                    || key == GONE_SECTION
-                    || key == ATTK_FIELD
-            });
-            // 指纹对不上（换了 ATTK）或没记指纹的旧 store：整份作废，让调用方重新生成 ——
-            // 留着只会拿旧 ATTK 签的链去跑，本地能过、腾讯不认。
-            let want = attk_fingerprint();
-            let got = map.get(ATTK_FIELD).and_then(|v| v.as_str());
-            if !matches!((want.as_deref(), got), (Some(w), Some(g)) if w == g) {
-                log::info!(
-                    "soter local ask store was not minted by the current ATTK; discarding it"
-                );
-                return Some(serde_json::Map::new());
-            }
-            Some(map)
-        }
-        _ => {
-            log::warn!("soter local ask store at {path} is not a json object; ignoring it");
-            Some(serde_json::Map::new())
-        }
-    }
-}
-
-fn write_ask_store(map: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
-    let mut out = map.clone();
-    if let Some(fingerprint) = attk_fingerprint() {
-        out.insert(
-            ATTK_FIELD.to_string(),
-            serde_json::Value::String(fingerprint),
-        );
-    }
-    let text = serde_json::to_string_pretty(&out).ok()?;
-    let path = ask_store_path();
-    if let Some(dir) = std::path::Path::new(path).parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    // 写临时文件再 rename：中途掉电不会留个半个 json。落盘统一 0666：这份 store 是几个域
-    // 一起写的，谁把 tmp 用默认 0644 rename 上去，另外几家就写不动了。
-    // 临时名带 pid + 序号：几个域并发写同一个文件时，固定的 `.tmp` 会被踩。
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tmp = format!(
-        "{path}.{}.{}.tmp",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    );
-    if std::fs::write(&tmp, text.as_bytes()).is_ok() {
-        let _ = std::fs::set_permissions(
-            &tmp,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o666),
-        );
-        if std::fs::rename(&tmp, path).is_ok() {
-            return Some(path.to_string());
-        }
-    }
-    let _ = std::fs::remove_file(&tmp);
-    // app 域写不动这个文件（MLS 要求主体与客体级别相等），整份文本交给跑在 s0 上的 daemon 代写。
-    // 测试用的临时 store 不走 RPC（那里没有 daemon）。
-    if path == ASK_STORE_PATH {
-        match crate::ipc::write_soter_store(&text) {
-            Ok(true) => {
-                log::info!("event=soter ask store written by the daemon");
-                return Some(path.to_string());
-            }
-            Ok(false) => log::warn!("event=soter daemon refused to write the ask store"),
-            Err(error) => {
-                log::warn!("event=soter daemon could not write the ask store ({error:#})")
-            }
-        }
-    }
-    log::warn!("soter local cannot write the ask store at {path}");
-    None
-}
-
-fn section_of<'a>(
-    map: &'a mut serde_json::Map<String, serde_json::Value>,
-    section: &str,
-) -> &'a mut serde_json::Map<String, serde_json::Value> {
-    let entry = map
-        .entry(section.to_string())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if !entry.is_object() {
-        *entry = serde_json::Value::Object(serde_json::Map::new());
-    }
-    entry
-        .as_object_mut()
-        .expect("the section was just replaced with an object")
-}
-
 fn read_store_pem(section: &str, key: &str) -> Option<String> {
-    let map = read_ask_store()?;
-    let table = map.get(section)?.as_object()?;
-    match table.get(key)? {
-        serde_json::Value::String(pem) => Some(pem.clone()),
-        _ => None,
-    }
-}
-
-/// AUTH 段最多留这么多把 AuthKey（每把约 1.7KB PEM），超了按 key 顺序挤掉一批。
-/// 被挤掉的那把下次 `has_auth_key` 回 false，App 自己重签。
-const MAX_AUTH_KEYS: usize = 1024;
-const AUTH_KEYS_KEEP: usize = MAX_AUTH_KEYS * 3 / 4;
-/// 未完成的 initSign 会话最多留这么多条，超了整表清。
-const MAX_SIGN_SESSIONS: usize = 256;
-/// 一个签名会话的生命周期（跟服务端一致 60 秒）；过期就当没这个号，让上层重开。
-const SESSION_TTL: Duration = Duration::from_secs(60);
-/// 内存里那层 AuthKey 缓存，它只是 store 的缓存，满了清掉就回盘上重读。
-const MAX_AUTH_CACHE: usize = MAX_AUTH_KEYS;
-
-fn store_pem(section: &str, key: &str, pem: &str) -> Option<String> {
-    let _guard = ASK_STORE_LOCK.lock().ok()?;
-    let mut map = read_ask_store()?;
-    let entries = section_of(&mut map, section);
-    entries.insert(key.to_string(), serde_json::Value::String(pem.to_string()));
-    if section == AUTH_SECTION && entries.len() > MAX_AUTH_KEYS {
-        // 超上限时压到 3/4，按 key 顺序挤掉一批。
-        let mut victims: Vec<String> = entries
-            .keys()
-            .filter(|k| k.as_str() != key)
-            .take(entries.len() - AUTH_KEYS_KEEP)
-            .cloned()
-            .collect();
-        victims.sort();
-        for victim in victims {
-            entries.remove(&victim);
+    let path = ask_store_path();
+    let attk = attk_fingerprint()?;
+    match store::read_entry(Path::new(path), &attk, section, key) {
+        Ok(pem) => pem,
+        Err(error)
+            if path == store::PATH && error.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            crate::ipc::read_soter_store_entry(&attk, section, key).ok()?
+        }
+        Err(error) => {
+            log::warn!("cannot read the SOTER store: {error}");
+            None
         }
     }
-    write_ask_store(&map)
 }
 
-fn forget_pem(section: &str, key: &str) {
-    let Ok(_guard) = ASK_STORE_LOCK.lock() else {
-        return;
-    };
-    let Some(mut map) = read_ask_store() else {
-        return;
-    };
-    let removed = section_of(&mut map, section).remove(key).is_some();
-    if removed {
-        write_ask_store(&map);
+fn update_ask_store(change: &Change) -> Option<bool> {
+    let attk = attk_fingerprint()?;
+    let path = ask_store_path();
+    match store::update(Path::new(path), &attk, change) {
+        Ok(updated) => Some(updated),
+        Err(error)
+            if path == store::PATH && error.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            match crate::ipc::update_soter_store(&attk, change) {
+                Ok(updated) => Some(updated),
+                Err(error) => {
+                    log::warn!(
+                        "event=soter maintenance RPC could not update the SOTER store: {error:#}"
+                    );
+                    None
+                }
+            }
+        }
+        Err(error) => {
+            log::warn!("event=soter cannot update the SOTER store: {error}");
+            None
+        }
     }
 }
 
-/// 「删过了」的墓碑段（落盘，重启也黏着）：`removeAllUidKey` / `removeAuthKey` 之后，
-/// 后面的 `export*` 不能现造一把顶上。键：`ask:<uid>` / `auth:<uid>|<alias>`。
-const GONE_SECTION: &str = "gone";
+const MAX_SIGN_SESSIONS: usize = 256;
+const SESSION_TTL: Duration = Duration::from_secs(60);
 
-fn mark_gone(key: &str) {
-    store_pem(GONE_SECTION, key, "1");
-}
-
-fn clear_gone(key: &str) {
-    forget_pem(GONE_SECTION, key);
-}
-
-/// 这个 key 删过（墓碑在）。
 fn is_gone(key: &str) -> bool {
-    read_store_pem(GONE_SECTION, key).is_some()
-}
-
-fn ask_gone_key(uid: i32) -> String {
-    format!("ask:{uid}")
-}
-
-fn auth_gone_key(uid: i32, alias: &str) -> String {
-    format!("auth:{uid}|{alias}")
-}
-
-/// 删掉某个 uid 的 ASK、AuthKey 和散落的 pem。
-fn forget_uid_keys(uid: i32) {
-    let Ok(_guard) = ASK_STORE_LOCK.lock() else {
-        return;
-    };
-    let Some(mut map) = read_ask_store() else {
-        return;
-    };
-    section_of(&mut map, ASK_SECTION).remove(&uid.to_string());
-    let prefix = format!("{uid}|");
-    section_of(&mut map, AUTH_SECTION).retain(|key, _| !key.starts_with(&prefix));
-    write_ask_store(&map);
-    for path in legacy_ask_file_paths(uid) {
-        let _ = std::fs::remove_file(path);
-    }
+    read_store_pem(store::GONE_SECTION, key).is_some()
 }
 
 /// 测试用：把本地兜底的内存态和 store 全清掉，让「这把钥匙还没建」这类前提在重复跑时也成立。
 #[cfg(test)]
 pub(crate) fn reset_local_state_for_test() {
     if let Some(state) = state() {
-        if let Ok(mut map) = state.asks.lock() {
-            map.clear();
-        }
-        if let Ok(mut map) = state.auth.lock() {
+        if let Ok(mut map) = state.volatile_asks.lock() {
             map.clear();
         }
         if let Ok(mut map) = state.counters.lock() {
@@ -545,12 +358,9 @@ fn current_attk() -> Option<Key> {
         if let Some((key, origin)) = load_attk_key() {
             *cached = key.clone();
             *known = stamp;
-            // ATTK 换了 = 新身份：内存里的 ASK / AuthKey / counter / 已建 ASK 全是旧链，
+            // ATTK 换了 = 新身份：内存里的 ASK / counter / 已建 ASK 全是旧链，
             // 必须清（磁盘 store 那边有指纹校验会自己作废）。
-            if let Ok(mut map) = state.asks.lock() {
-                map.clear();
-            }
-            if let Ok(mut map) = state.auth.lock() {
+            if let Ok(mut map) = state.volatile_asks.lock() {
                 map.clear();
             }
             if let Ok(mut map) = state.counters.lock() {
@@ -560,7 +370,7 @@ fn current_attk() -> Option<Key> {
                 set.clear();
             }
             log::info!(
-                "event=soter ATTK hot-reloaded from {origin}; cleared in-memory ask/auth/counter"
+                "event=soter ATTK hot-reloaded from {origin}; cleared in-memory ASK and counter"
             );
             return Some(key);
         }
@@ -570,27 +380,19 @@ fn current_attk() -> Option<Key> {
 
 /// 只看已有的 ASK（内存或盘上），不现造。
 fn ask_existing(state: &State, uid: i32) -> Option<Key> {
-    if let Some(key) = state.asks.lock().ok()?.get(&uid).cloned() {
-        return Some(key);
-    }
-    let pem = read_store_pem(ASK_SECTION, &uid.to_string())?;
-    let key = Key::from_pem(&pem)?;
-    if let Ok(mut map) = state.asks.lock() {
-        map.insert(uid, key.clone());
-    }
-    Some(key)
+    stored_ask(uid)
+        .map(|(key, _)| key)
+        .or_else(|| volatile_ask(state, uid))
 }
 
-/// 取（必要时造）某个 uid 的 ASK：先看内存，再读 store / 旧文件，最后现生成并落盘。
-fn ask_for(state: &State, uid: i32) -> Option<Key> {
-    if let Some(key) = state.asks.lock().ok()?.get(&uid).cloned() {
-        return Some(key);
-    }
+fn volatile_ask(state: &State, uid: i32) -> Option<Key> {
+    let key = state.volatile_asks.lock().ok()?.get(&uid).cloned()?;
+    (!is_gone(&ask_gone_key(uid))).then_some(key)
+}
 
-    let (key, origin) = load_or_generate_ask(uid)?;
-    if let Ok(mut map) = state.asks.lock() {
-        map.insert(uid, key.clone());
-    }
+/// 取（必要时造）某个 uid 的 ASK：先读 store，再看内存和旧文件，最后现生成并落盘。
+fn ask_for(state: &State, uid: i32) -> Option<Key> {
+    let (key, origin) = load_or_generate_ask(state, uid)?;
     if let Ok(mut map) = ASK_ORIGINS.lock() {
         map.insert(uid, origin.clone());
     }
@@ -601,15 +403,21 @@ fn ask_for(state: &State, uid: i32) -> Option<Key> {
     Some(key)
 }
 
-/// 读某个 uid 的 ASK：store → 旧的 per-uid 文件（读到就迁走）→ 现生成并写进 store。
-fn load_or_generate_ask(uid: i32) -> Option<(Key, String)> {
-    if let Some(pem) = read_store_pem(ASK_SECTION, &uid.to_string()) {
+fn load_or_generate_ask(state: &State, uid: i32) -> Option<(Key, String)> {
+    let mut replace = false;
+    if let Some(pem) = read_store_pem(store::ASK_SECTION, &uid.to_string()) {
         match Key::from_pem(&pem) {
             Some(key) => return Some((key, format!("store:uid={uid}"))),
-            None => log::warn!(
-                "soter local ask for uid {uid} in the store is not a usable RSA PEM; ignoring it"
-            ),
+            None => {
+                log::warn!(
+                    "soter local ask for uid {uid} in the store is not a usable RSA PEM; ignoring it"
+                );
+                replace = true;
+            }
         }
+    }
+    if let Some(key) = volatile_ask(state, uid) {
+        return Some((key, format!("generated:memory:{uid}")));
     }
 
     // 按 uid 散落的 pem：读到就迁进 store 并删掉。
@@ -623,31 +431,46 @@ fn load_or_generate_ask(uid: i32) -> Option<(Key, String)> {
             );
             continue;
         };
-        let origin = match store_pem(ASK_SECTION, &uid.to_string(), &pem) {
-            Some(store) => {
+        let change = Change::PutAsk { uid, pem, replace };
+        match update_ask_store(&change) {
+            Some(true) => {
                 let _ = std::fs::remove_file(&path);
-                format!("migrated:{path}->{store}")
+                return Some((key, format!("migrated:{path}->{}", ask_store_path())));
             }
-            None => format!("file:{path}"),
-        };
-        return Some((key, origin));
+            Some(false) => return stored_ask(uid),
+            None => return Some((key, format!("file:{path}"))),
+        }
     }
 
-    generate_ask_for(uid)
+    generate_ask_for(state, uid, replace)
 }
 
-/// 给某个 uid 现生成一把 ASK 并写进 store；落盘失败就只留内存里，并告警。
-fn generate_ask_for(uid: i32) -> Option<(Key, String)> {
+fn stored_ask(uid: i32) -> Option<(Key, String)> {
+    let pem = read_store_pem(store::ASK_SECTION, &uid.to_string())?;
+    Some((Key::from_pem(&pem)?, format!("store:uid={uid}")))
+}
+
+fn generate_ask_for(state: &State, uid: i32, replace: bool) -> Option<(Key, String)> {
     let key = Key::generate()?;
-    let private_pem = String::from_utf8(key.private.private_key_to_pem_pkcs8().ok()?).ok()?;
-
-    if let Some(store) = store_pem(ASK_SECTION, &uid.to_string(), &private_pem) {
-        log::info!("soter local generated a new ASK for uid {uid} in {store}");
-        return Some((key, format!("generated:{store}#uid={uid}")));
+    let pem = String::from_utf8(key.private.private_key_to_pem_pkcs8().ok()?).ok()?;
+    match update_ask_store(&Change::PutAsk { uid, pem, replace }) {
+        Some(true) => {
+            if let Ok(mut asks) = state.volatile_asks.lock() {
+                asks.remove(&uid);
+            }
+            let path = ask_store_path();
+            log::info!("soter local generated a new ASK for uid {uid} in {path}");
+            Some((key, format!("generated:{path}#uid={uid}")))
+        }
+        Some(false) => stored_ask(uid),
+        None => {
+            state.volatile_asks.lock().ok()?.insert(uid, key.clone());
+            log::warn!(
+                "soter local is using an in-memory ASK for uid {uid}; it changes after restart"
+            );
+            Some((key, format!("generated:memory:{uid}")))
+        }
     }
-
-    log::warn!("soter local is using an in-memory ASK for uid {uid}; it changes after restart");
-    Some((key, format!("generated:memory:{uid}")))
 }
 
 fn state() -> Option<&'static State> {
@@ -662,8 +485,7 @@ fn state() -> Option<&'static State> {
             }
             Some(State {
                 attk: Mutex::new(attk),
-                asks: Mutex::new(HashMap::new()),
-                auth: Mutex::new(HashMap::new()),
+                volatile_asks: Mutex::new(HashMap::new()),
                 counters: Mutex::new(HashMap::new()),
                 ask_built: Mutex::new(HashSet::new()),
                 sessions: Mutex::new(HashMap::new()),
@@ -1021,7 +843,6 @@ fn answer_inner(call: &soter::SoterCall) -> Option<Answer> {
                     data: None,
                 });
             };
-            clear_gone(&ask_gone_key(uid));
             let counter = bump_counter(state, uid);
             let document = ask_json(&ask.pem, uid, counter).ok()?;
             let signature = current_attk()?.sign(&document)?;
@@ -1041,14 +862,12 @@ fn answer_inner(call: &soter::SoterCall) -> Option<Answer> {
         3 => {
             let (uid, alias) = (call.uid?, call.alias.as_deref()?);
             // 有料就导出，跟 ASK（1 号）同源：都看 store，不看墓碑。
-            let Some(key) = auth_key(state, uid, alias) else {
+            let Some(key) = auth_key(uid, alias) else {
                 return Some(Answer::Buffer {
                     code: AUTH_KEY_NOT_READY,
                     data: None,
                 });
             };
-            clear_gone(&auth_gone_key(uid, alias));
-            clear_gone(&ask_gone_key(uid));
             let counter = bump_counter(state, uid);
             let document = auth_json(&key, uid, counter);
             // 这层必须用 **该 uid 的 ASK** 签：App 手里只有这个 uid 的 ASK 公钥
@@ -1074,7 +893,7 @@ fn answer_inner(call: &soter::SoterCall) -> Option<Answer> {
             }
             let found = peeked
                 .filter(|s| s.is_usable(call.caller_uid))
-                .and_then(|s| auth_key(state, s.uid, &s.alias).map(|k| (s, k)));
+                .and_then(|s| auth_key(s.uid, &s.alias).map(|k| (s, k)));
             match found {
                 Some((s, key)) => {
                     state.sessions.lock().ok()?.remove(&session);
@@ -1095,12 +914,8 @@ fn answer_inner(call: &soter::SoterCall) -> Option<Answer> {
         // counter 不能重置 —— 回退会被 App 当重放。
         5 => {
             let uid = call.uid?;
-            clear_gone(&ask_gone_key(uid));
             if platform().generate_rotates {
-                let (key, origin) = generate_ask_for(uid)?;
-                if let Ok(mut map) = state.asks.lock() {
-                    map.insert(uid, key);
-                }
+                let (_, origin) = generate_ask_for(state, uid, true)?;
                 if let Ok(mut map) = ASK_ORIGINS.lock() {
                     map.insert(uid, origin);
                 }
@@ -1126,19 +941,28 @@ fn answer_inner(call: &soter::SoterCall) -> Option<Answer> {
         // generateAuthKeyPair(uid, alias) —— 高通重铸回 0；MTK 已存在时回 -5。
         7 => {
             let (uid, alias) = (call.uid?, call.alias.as_deref()?);
-            clear_gone(&auth_gone_key(uid, alias));
-            if !platform().generate_rotates && auth_key(state, uid, alias).is_some() {
+            let replace = platform().generate_rotates;
+            if !replace && auth_key(uid, alias).is_some() {
                 return Some(Answer::Code(NOT_FOUND));
             }
-            let key = Key::generate()?;
-            // 落盘：真机的 AuthKey 重启还在。
-            if let Ok(pem) = key.private.private_key_to_pem_pkcs8() {
-                if let Ok(private_pem) = String::from_utf8(pem) {
-                    store_pem(AUTH_SECTION, &auth_id(uid, alias), &private_pem);
-                }
-            }
-            state.auth.lock().ok()?.insert(auth_id(uid, alias), key);
-            Some(Answer::Code(OK))
+            let pem = Key::generate()
+                .and_then(|key| key.private.private_key_to_pem_pkcs8().ok())
+                .and_then(|pem| String::from_utf8(pem).ok());
+            let Some(pem) = pem else {
+                return Some(Answer::Code(AUTH_KEY_NOT_READY));
+            };
+            let change = Change::PutAuth {
+                uid,
+                alias: alias.to_string(),
+                pem,
+                replace,
+            };
+            let code = match update_ask_store(&change) {
+                Some(true) => OK,
+                Some(false) => NOT_FOUND,
+                None => AUTH_KEY_NOT_READY,
+            };
+            Some(Answer::Code(code))
         }
         // getDeviceId()：真机回 **32 个 ASCII 十六进制字符 + 结尾 `\0`**（33 字节，MTK）或
         // 16 字节二进制（高通），形状要跟真机一致。
@@ -1160,13 +984,13 @@ fn answer_inner(call: &soter::SoterCall) -> Option<Answer> {
         // hasAuthKey(uid, alias)
         10 => {
             let (uid, alias) = (call.uid?, call.alias.as_deref()?);
-            let present = auth_key(state, uid, alias).is_some();
+            let present = auth_key(uid, alias).is_some();
             Some(Answer::Code(if present { OK } else { AUTH_KEY_NOT_READY }))
         }
         // initSign(uid, alias, challenge)
         11 => {
             let (uid, alias) = (call.uid?, call.alias.as_deref()?);
-            if auth_key(state, uid, alias).is_none() {
+            if auth_key(uid, alias).is_none() {
                 return Some(Answer::Init {
                     status: AUTH_KEY_NOT_READY,
                     session: 0,
@@ -1207,18 +1031,18 @@ fn answer_inner(call: &soter::SoterCall) -> Option<Answer> {
         // removeAllUidKey(uid)：连同该 uid 的 ASK 一起删（ASK 是 per-uid 的），下次 9 号答「没有」。
         12 => {
             let uid = call.uid?;
-            let prefix = format!("{uid}|");
-            if let Ok(mut map) = state.auth.lock() {
-                map.retain(|k, _| !k.starts_with(&prefix));
+            if update_ask_store(&Change::RemoveUid { uid }) != Some(true) {
+                return Some(Answer::Code(NOT_FOUND));
             }
-            if let Ok(mut map) = state.asks.lock() {
+            if let Ok(mut map) = state.volatile_asks.lock() {
                 map.remove(&uid);
             }
             if let Ok(mut map) = ASK_ORIGINS.lock() {
                 map.remove(&uid);
             }
-            forget_uid_keys(uid);
-            mark_gone(&ask_gone_key(uid));
+            for path in legacy_ask_file_paths(uid) {
+                let _ = std::fs::remove_file(path);
+            }
             if let Ok(mut set) = state.ask_built.lock() {
                 set.remove(&uid);
             }
@@ -1227,12 +1051,16 @@ fn answer_inner(call: &soter::SoterCall) -> Option<Answer> {
         // removeAuthKey(uid, alias)
         13 => {
             let (uid, alias) = (call.uid?, call.alias.as_deref()?);
-            if let Ok(mut map) = state.auth.lock() {
-                map.remove(&auth_id(uid, alias));
-            }
-            forget_pem(AUTH_SECTION, &auth_id(uid, alias));
-            mark_gone(&auth_gone_key(uid, alias));
-            Some(Answer::Code(OK))
+            let change = Change::RemoveAuth {
+                uid,
+                alias: alias.to_string(),
+            };
+            let code = if update_ask_store(&change) == Some(true) {
+                OK
+            } else {
+                AUTH_KEY_NOT_READY
+            };
+            Some(Answer::Code(code))
         }
         _ => None,
     }
@@ -1257,41 +1085,16 @@ pub(crate) fn ask_public_document(uid: i32) -> Vec<u8> {
     envelope(&document, &signature)
 }
 
-fn auth_id(uid: i32, alias: &str) -> String {
-    format!("{uid}|{alias}")
-}
-
 /// 这个 uid 的 ASK 在不在（内存缓存或盘上那份都算）。给 `generateAskKeyPair` 用：
 /// 真机对已有 ASK 的请求回 -5，不重铸。
 fn ask_exists(state: &State, uid: i32) -> bool {
-    if state
-        .asks
-        .lock()
-        .map(|map| map.contains_key(&uid))
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    read_store_pem(ASK_SECTION, &uid.to_string()).is_some()
+    read_store_pem(store::ASK_SECTION, &uid.to_string()).is_some()
+        || volatile_ask(state, uid).is_some()
 }
 
-/// 取某个 uid 的 AuthKey；内存里没有（payload 重新注入过）就从 store 读回来并缓存。
-fn auth_key(state: &State, uid: i32, alias: &str) -> Option<Key> {
-    let id = auth_id(uid, alias);
-    if let Some(key) = state.auth.lock().ok()?.get(&id).cloned() {
-        return Some(key);
-    }
-
-    let pem = read_store_pem(AUTH_SECTION, &id)?;
-    let key = Key::from_pem(&pem)?;
-    if let Ok(mut map) = state.auth.lock() {
-        // 这层只是缓存，跟 store 一样加个上限；清了下次从盘上读回来。
-        if map.len() >= MAX_AUTH_CACHE {
-            map.clear();
-        }
-        map.insert(id, key.clone());
-    }
-    Some(key)
+fn auth_key(uid: i32, alias: &str) -> Option<Key> {
+    let pem = read_store_pem(store::AUTH_SECTION, &auth_id(uid, alias))?;
+    Key::from_pem(&pem)
 }
 
 fn bump_counter(state: &State, uid: i32) -> u64 {

@@ -1,17 +1,9 @@
-//! 本地 SOTER 料库（ASK / AuthKey / 墓碑）的落盘。
-//!
-//! 注入在 app 域的那份 payload（SOTER 宿主是 platform_app、带 MLS 类别）读得到这份
-//! 文件，但写不动：MLS 的写约束要求主体和客体的级别相等，SELinux 的类型规则放行了
-//! 也没用。所以它的写顺着 `IMaintenanceService::writeSoterStore` 走到这里，由 daemon
-//! 代写。
-//!
-//! 收进来的是整份文本（调用方自己做过读-改-写）。落盘走「临时文件 + rename」：中途
-//! 掉电不会留半个 json，读的那一侧也只会看到完整的旧版或新版。
+//! SOTER state files served by maintenance RPC.
 
+use kmr_common::soter_store as store;
+use std::io;
+use std::path::Path;
 use std::sync::Mutex;
-
-/// 跟 `hook::soter_local::ASK_STORE_PATH` 是同一个地方。
-pub const STORE_PATH: &str = "/data/misc/keystore/ommega/soter_asks.json";
 
 /// 数据根：料库和那几份小件都在这个目录里。
 pub const DATA_ROOT: &str = "/data/misc/keystore/ommega";
@@ -44,9 +36,23 @@ pub fn write_named(name: &str, text: &str) -> bool {
     }
 }
 
-/// 整份料库读出来；没有这个文件就是 `None`。
-pub fn read() -> Option<String> {
-    std::fs::read_to_string(STORE_PATH).ok()
+pub fn read() -> io::Result<Option<String>> {
+    store::load(Path::new(store::PATH))
+}
+
+pub fn update(attk: &str, text: &str) -> io::Result<bool> {
+    if attk.len() != 64 || !attk.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid ATTK fingerprint",
+        ));
+    }
+    let change = serde_json::from_str(text)?;
+    store::update(Path::new(store::PATH), attk, &change)
+}
+
+pub fn read_entry(attk: &str, section: &str, key: &str) -> io::Result<Option<String>> {
+    store::read_entry(Path::new(store::PATH), attk, section, key)
 }
 
 /// 某个 uid 的下一个 counter。
@@ -84,16 +90,7 @@ pub fn bump_counter(uid: i32, memory_floor: u64) -> Option<u64> {
     Some(next)
 }
 
-/// 读-改-写在调用方那边，这里只保证「写」是串行的。
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
-
-/// 把整份文本写进料库。返回 false = 没写进去（目录没权限、磁盘满之类）。
-pub fn write(text: &str) -> bool {
-    let Ok(_guard) = WRITE_LOCK.lock() else {
-        return false;
-    };
-    write_at(STORE_PATH, text)
-}
 
 fn write_at(path: &str, text: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -149,7 +146,60 @@ fn write_at(path: &str, text: &str) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use kmr_common::soter_store::Change;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_updates_keep_both_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.json");
+        let barrier = Barrier::new(2);
+        std::thread::scope(|scope| {
+            for uid in [101, 102] {
+                let path = &path;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for index in 0..8 {
+                        let change = Change::PutAuth {
+                            uid,
+                            alias: format!("key{index}"),
+                            pem: format!("key for {uid}"),
+                            replace: false,
+                        };
+                        assert!(store::update(path, "attk", &change).unwrap());
+                    }
+                });
+            }
+        });
+        for uid in [101, 102] {
+            for index in 0..8 {
+                let key = store::auth_id(uid, &format!("key{index}"));
+                let stored = store::read_entry(&path, "attk", store::AUTH_SECTION, &key).unwrap();
+                assert_eq!(stored, Some(format!("key for {uid}")));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_store_fails_the_update_and_preserves_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.json");
+        std::fs::write(&path, b"{").unwrap();
+        let change = Change::PutAuth {
+            uid: 1,
+            alias: "auth".to_string(),
+            pem: "key".to_string(),
+            replace: false,
+        };
+
+        assert_eq!(
+            store::update(&path, "attk", &change).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+    }
 
     #[test]
     fn writes_the_text_and_leaves_the_file_writable_for_every_domain() {

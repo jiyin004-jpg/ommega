@@ -648,31 +648,24 @@ pub fn forward_soter(request: &str) -> Result<Vec<u8>> {
     })
 }
 
-/// 把整份 SOTER 料库文本交给 daemon 代写。
-///
-/// app 域的进程（SOTER 宿主是 platform_app、带 MLS 类别）读不到也写不动
-/// `/data/misc/keystore/ommega/soter_asks.json`：数据根在 0700 的 keystore 目录底下，
-/// DAC 就先把它挡住了。宿主里那份料因此只能顺着这条 RPC 落到 daemon（跑在 keystore
-/// 域，能进那个目录）手里。
-///
-/// 同步等结果：调用方正在建料/签名的路上，写不进去它要退到「只在内存里」。
-pub fn write_soter_store(text: &str) -> Result<bool> {
+/// Apply a single key-store change on behalf of a caller without write access.
+pub fn update_soter_store(attk: &str, change: &kmr_common::soter_store::Change) -> Result<bool> {
+    let change = serde_json::to_string(change)?;
     ensure_process_state();
     with_ommega_maintenance_once(|maintenance| {
         maintenance
-            .writeSoterStore(text)
-            .context("writeSoterStore failed")
+            .updateSoterStore(attk, &change)
+            .context("updateSoterStore failed")
     })
 }
 
-/// 读整份料库（daemon 代读）。写走 [`write_soter_store`]，读走这里——两边必须成对，
-/// 否则调用方会把「读不到」当成「料库是空的」。
-pub fn read_soter_store() -> Result<Option<String>> {
+/// Read one key-store entry on behalf of a caller without read access.
+pub fn read_soter_store_entry(attk: &str, section: &str, key: &str) -> Result<Option<String>> {
     ensure_process_state();
     with_ommega_maintenance_once(|maintenance| {
         maintenance
-            .readSoterStore()
-            .context("readSoterStore failed")
+            .readSoterStoreEntry(attk, section, key)
+            .context("readSoterStoreEntry failed")
     })
 }
 

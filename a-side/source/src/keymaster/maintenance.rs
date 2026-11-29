@@ -554,18 +554,37 @@ impl IMaintenanceService for MaintenanceManager {
         Ok(crate::soter_relay::forward(request))
     }
 
-    /// app 域的 payload 写不动 SOTER 料库（MLS 的写约束要求级别相等），整份文本交给
-    /// 这里落盘。与 `forwardSoter` 同理：peer 已经过了 socket 鉴权，不查 caller。
-    fn writeSoterStore(&self, text: &str) -> rsbinder::status::Result<bool> {
-        let _wp = wd::watch("IMaintenanceService::writeSoterStore");
-        Ok(crate::soter_store::write(text))
+    fn writeSoterStore(&self, _text: &str) -> rsbinder::status::Result<bool> {
+        Ok(false)
     }
 
-    /// 料库那半边的读。写走 `writeSoterStore`、读走这里，两边必须成对：调用方读不到就会
-    /// 把料库当成空的，接着一次读-改-写就把里面已有的 ASK / AuthKey 整段铲掉。
     fn readSoterStore(&self) -> rsbinder::status::Result<Option<String>> {
         let _wp = wd::watch("IMaintenanceService::readSoterStore");
-        Ok(crate::soter_store::read())
+        crate::soter_store::read().map_err(|error| {
+            log::warn!("failed to read the SOTER store: {error}");
+            rsbinder::StatusCode::FailedTransaction.into()
+        })
+    }
+
+    fn updateSoterStore(&self, attk: &str, change: &str) -> rsbinder::status::Result<bool> {
+        let _wp = wd::watch("IMaintenanceService::updateSoterStore");
+        crate::soter_store::update(attk, change).map_err(|error| {
+            log::warn!("failed to update the SOTER store: {error}");
+            rsbinder::StatusCode::FailedTransaction.into()
+        })
+    }
+
+    fn readSoterStoreEntry(
+        &self,
+        attk: &str,
+        section: &str,
+        key: &str,
+    ) -> rsbinder::status::Result<Option<String>> {
+        let _wp = wd::watch("IMaintenanceService::readSoterStoreEntry");
+        crate::soter_store::read_entry(attk, section, key).map_err(|error| {
+            log::warn!("failed to read a SOTER store entry: {error}");
+            rsbinder::StatusCode::FailedTransaction.into()
+        })
     }
 
     /// 数据根里其它小件的按名读。app 域的宿主进不去那个 0770 目录，开关和状态只能这么读。
@@ -625,6 +644,7 @@ fn read_only(name: &str) -> bool {
             | "soter_host_state"
             | "soter_cpu_id.force"
             | "soter_attk.pem"
+            | "soter_asks.json"
             | "soter_platform"
             | "patch.state"
             | "foreground"
