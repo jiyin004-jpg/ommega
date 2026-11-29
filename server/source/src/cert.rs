@@ -10,7 +10,28 @@
 
 pub use x509_parser::parse_x509_certificate;
 
+use openssl::x509::{X509NameRef, X509};
+
 use crate::db::DeviceIdentity;
+
+fn name_der(name: &X509NameRef) -> Vec<u8> {
+    name.to_der().unwrap_or_default()
+}
+
+fn cert_pem(der: &[u8]) -> anyhow::Result<String> {
+    let cert = X509::from_der(der)?;
+    Ok(String::from_utf8(cert.to_pem()?)?)
+}
+
+fn name_text(name: &X509NameRef) -> String {
+    let mut parts = Vec::new();
+    for entry in name.entries() {
+        if let Ok(value) = entry.data().to_string() {
+            parts.push(value);
+        }
+    }
+    parts.join(", ")
+}
 
 pub const ATTESTATION_OID: &[u64] = &[1, 3, 6, 1, 4, 1, 11129, 2, 1, 17];
 const OID_ECDSA_SHA256: &[u64] = &[1, 2, 840, 10045, 4, 3, 2];
@@ -703,9 +724,10 @@ fn decode_private_key(s: &str) -> Option<KeyMaterial> {
     decode_sec1_without_parameters(s)
 }
 
-/// 参数段缺失的 SEC1 EC 私钥：交给 RustCrypto 按曲线试一遍，拿到曲线后转 PKCS#8。
+/// 参数段缺失的 SEC1 EC 私钥：解析出标量后按曲线长度重建 OpenSSL EC key。
 fn decode_sec1_without_parameters(s: &str) -> Option<KeyMaterial> {
-    use pkcs8::EncodePrivateKey as _;
+    use sec1::der::Decode as _;
+
     let der: Vec<u8> = {
         // PEM 正文 → DER
         let body: String = s
@@ -714,20 +736,43 @@ fn decode_sec1_without_parameters(s: &str) -> Option<KeyMaterial> {
             .collect();
         base64_decode(&body)?
     };
-    let p8: Vec<u8> = if let Ok(sk) = p224::SecretKey::from_sec1_der(&der) {
-        sk.to_pkcs8_der().ok()?.as_bytes().to_vec()
-    } else if let Ok(sk) = p256::SecretKey::from_sec1_der(&der) {
-        sk.to_pkcs8_der().ok()?.as_bytes().to_vec()
-    } else if let Ok(sk) = p384::SecretKey::from_sec1_der(&der) {
-        sk.to_pkcs8_der().ok()?.as_bytes().to_vec()
-    } else if let Ok(sk) = p521::SecretKey::from_sec1_der(&der) {
-        sk.to_pkcs8_der().ok()?.as_bytes().to_vec()
-    } else {
-        return None;
+    let ec = sec1::EcPrivateKey::from_der(&der).ok()?;
+    let scalar = ec.private_key;
+
+    // 标量长度基本能唯一确定曲线；再按 P-224/256/384/521 兜底。
+    let primary = match scalar.len() {
+        28 => Some(openssl::nid::Nid::SECP224R1),
+        32 => Some(openssl::nid::Nid::X9_62_PRIME256V1),
+        48 => Some(openssl::nid::Nid::SECP384R1),
+        66 => Some(openssl::nid::Nid::SECP521R1),
+        _ => None,
     };
-    openssl::pkey::PKey::private_key_from_der(&p8)
-        .ok()
+    let all = [
+        openssl::nid::Nid::SECP224R1,
+        openssl::nid::Nid::X9_62_PRIME256V1,
+        openssl::nid::Nid::SECP384R1,
+        openssl::nid::Nid::SECP521R1,
+    ];
+    primary
+        .into_iter()
+        .chain(all)
+        .find_map(|nid| ec_key_from_scalar(nid, scalar))
         .map(KeyMaterial)
+}
+
+/// 用标量重建 PKey；曲线不匹配或标量越界时返回 None。
+fn ec_key_from_scalar(
+    nid: openssl::nid::Nid,
+    scalar: &[u8],
+) -> Option<openssl::pkey::PKey<openssl::pkey::Private>> {
+    let group = openssl::ec::EcGroup::from_curve_name(nid).ok()?;
+    let bn = openssl::bn::BigNum::from_slice(scalar).ok()?;
+    let mut ctx = openssl::bn::BigNumContext::new().ok()?;
+    let mut public = openssl::ec::EcPoint::new(&group).ok()?;
+    public.mul_generator2(&group, &bn, &mut ctx).ok()?;
+    let key = openssl::ec::EcKey::from_private_components(&group, &bn, &public).ok()?;
+    key.check_key().ok()?;
+    openssl::pkey::PKey::from_ec_key(key).ok()
 }
 
 /// 标准 base64（无换行）解码，返回 None 表示不是合法 base64。
@@ -778,11 +823,14 @@ pub fn validate_identity_pem(private_key_pem: &str, chain_pem: &str) -> Option<S
         Some(c) => c,
         None => return Some("certificate chain is empty".to_string()),
     };
-    let leaf = match x509_parser::parse_x509_certificate(leaf_der) {
-        Ok((_, c)) => c,
+    let leaf = match X509::from_der(leaf_der) {
+        Ok(c) => c,
         Err(e) => return Some(format!("cannot parse leaf certificate: {e}")),
     };
-    let leaf_pub = leaf.tbs_certificate.subject_pki.raw.to_vec();
+    let leaf_pub = match leaf.public_key().and_then(|k| k.public_key_to_der()) {
+        Ok(p) => p,
+        Err(e) => return Some(format!("cannot read leaf public key: {e}")),
+    };
     if key_pub == leaf_pub {
         None
     } else {
@@ -814,18 +862,18 @@ fn chain_problem(chain_pem: &str) -> Option<String> {
     }
     let mut certs = Vec::with_capacity(ders.len());
     for der in &ders {
-        match x509_parser::parse_x509_certificate(der) {
-            Ok((_, c)) => certs.push(c),
+        match X509::from_der(der) {
+            Ok(c) => certs.push(c),
             Err(e) => return Some(format!("cannot parse certificate: {e}")),
         }
     }
 
     let leaf = &certs[0];
-    if leaf.issuer() == leaf.subject() {
+    if name_der(leaf.issuer_name()) == name_der(leaf.subject_name()) {
         return Some("leaf certificate is self-signed".to_string());
     }
     for i in 1..certs.len() {
-        if certs[i - 1].issuer() != certs[i].subject() {
+        if name_der(certs[i - 1].issuer_name()) != name_der(certs[i].subject_name()) {
             return Some(format!(
                 "chain broken between cert {} and {i}: issuer/subject mismatch",
                 i - 1
@@ -833,10 +881,10 @@ fn chain_problem(chain_pem: &str) -> Option<String> {
         }
     }
     let root = certs.last().expect("checked non-empty");
-    if root.issuer() != root.subject() {
+    if name_der(root.issuer_name()) != name_der(root.subject_name()) {
         return Some("chain root is not self-signed".to_string());
     }
-    let name = root.subject().to_string();
+    let name = name_text(root.subject_name());
     if looks_generated(&name) {
         return Some(format!("chain root looks generated: {name}"));
     }
@@ -941,9 +989,11 @@ pub fn chain_rdn_shape(chain_pem: &str) -> RdnShape {
         return RdnShape::Unknown;
     };
     for der in ders.iter().skip(1) {
-        if let Ok((_, cert)) = x509_parser::parse_x509_certificate(der) {
-            if let Some(shape) = name_rdn_shape(cert.subject().as_raw()) {
-                return shape;
+        if let Ok(cert) = X509::from_der(der) {
+            if let Ok(raw) = cert.subject_name().to_der() {
+                if let Some(shape) = name_rdn_shape(&raw) {
+                    return shape;
+                }
             }
         }
     }
@@ -967,31 +1017,32 @@ pub fn chain_security_levels(chain_pem: &str) -> Vec<String> {
     };
     let mut out: Vec<String> = Vec::new();
     for der in ders.iter() {
-        let Ok((_, cert)) = x509_parser::parse_x509_certificate(der) else {
+        let Ok(cert) = X509::from_der(der) else {
             continue;
         };
-        for rdn in cert.subject().iter() {
-            for attr in rdn.iter() {
-                let oid = attr.attr_type().to_id_string();
-                // 2.5.4.12 = title，2.5.4.10 = O，2.5.4.11 = OU
-                let is_title = oid == "2.5.4.12";
-                if !is_title && oid != "2.5.4.10" && oid != "2.5.4.11" {
-                    continue;
-                }
-                let Ok(value) = attr.as_str() else {
-                    continue;
-                };
-                let value = value.trim();
-                if value.is_empty() {
-                    continue;
-                }
-                // title 以外的字段只有长得像级别名的才收。
-                if !is_title && level_from_title(value).is_none() {
-                    continue;
-                }
-                if !out.iter().any(|v| v.eq_ignore_ascii_case(value)) {
-                    out.push(value.to_string());
-                }
+        for entry in cert.subject_name().entries() {
+            // 2.5.4.12 = title，2.5.4.10 = O，2.5.4.11 = OU
+            let nid = entry.object().nid();
+            let is_title = nid == openssl::nid::Nid::TITLE;
+            if !is_title
+                && nid != openssl::nid::Nid::ORGANIZATIONNAME
+                && nid != openssl::nid::Nid::ORGANIZATIONALUNITNAME
+            {
+                continue;
+            }
+            let Ok(value) = entry.data().to_string() else {
+                continue;
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            // title 以外的字段只有长得像级别名的才收。
+            if !is_title && level_from_title(value).is_none() {
+                continue;
+            }
+            if !out.iter().any(|v| v.eq_ignore_ascii_case(value)) {
+                out.push(value.to_string());
             }
         }
     }
@@ -1069,18 +1120,14 @@ pub fn current_hour_stamp() -> String {
 /// **绝不允许全零**：全零是「没有 rootOfTrust」的明确特征，本地链和远程链都不能
 /// 把它发出去，否则检测器和 Play Integrity 会直接当未签名设备处理。
 pub fn boot_value_seed(device_id: &str, kind: &str, stamp: &str) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
+    let mut hasher = openssl::sha::Sha256::new();
     hasher.update(b"ommega-boot-value|");
     hasher.update(kind.as_bytes());
     hasher.update(b"|");
     hasher.update(device_id.as_bytes());
     hasher.update(b"|");
     hasher.update(stamp.as_bytes());
-    let digest = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+    hasher.finish()
 }
 
 fn default_name() -> Vec<u8> {
@@ -1141,9 +1188,12 @@ fn build_chain_signed_by(
             identity.device_id
         );
     }
-    let (_, issuer_cert) = parse_x509_certificate(&ders[0])
+    let issuer_cert = X509::from_der(&ders[0])
         .map_err(|e| anyhow::anyhow!("failed to parse issuer cert: {e}"))?;
-    let issuer_name = issuer_cert.subject().as_raw().to_vec();
+    let issuer_name = issuer_cert
+        .subject_name()
+        .to_der()
+        .map_err(|e| anyhow::anyhow!("failed to encode issuer subject: {e}"))?;
 
     // 3) Generate a NEW leaf key (EC P-256 or RSA 2048).
     let (leaf_key, leaf_key_pem) = generate_leaf_key(p)?;
@@ -1282,7 +1332,7 @@ fn build_chain_signed_by(
     cert.seq(&inner.into_vec());
     let cert_der = cert.into_vec();
 
-    let pem_leaf = pem::encode(&pem::Pem::new("CERTIFICATE", cert_der));
+    let pem_leaf = cert_pem(&cert_der)?;
 
     // 5) Assemble chain: [new_leaf, issuer_cert, ...CA_certs]
     //    Match Django's `full_chain = [leaf_cert] + issuer_certs`.
@@ -1292,7 +1342,7 @@ fn build_chain_signed_by(
     chain.push('\n');
     if !p.synthetic_challenge {
         for der in &ders {
-            chain.push_str(&pem::encode(&pem::Pem::new("CERTIFICATE", der.clone())));
+            chain.push_str(&cert_pem(der)?);
             chain.push('\n');
         }
     }
@@ -1602,9 +1652,9 @@ fn build_self_signed_chain(
     //    [new_leaf, intermediate, root]
     // ========================================================================
     let mut chain = String::new();
-    chain.push_str(&pem::encode(&pem::Pem::new("CERTIFICATE", ca_cert_der)));
+    chain.push_str(&cert_pem(&ca_cert_der)?);
     chain.push('\n');
-    chain.push_str(&pem::encode(&pem::Pem::new("CERTIFICATE", root_cert_der)));
+    chain.push_str(&cert_pem(&root_cert_der)?);
     chain.push('\n');
 
     Ok(chain)
@@ -1612,11 +1662,10 @@ fn build_self_signed_chain(
 
 /// Parse a PEM chain into DER certificates.
 pub fn parse_chain_pem(pem: &str) -> anyhow::Result<Vec<Vec<u8>>> {
-    let mut out = Vec::new();
-    for p in pem::parse_many(pem)? {
-        if p.tag() == "CERTIFICATE" {
-            out.push(p.contents().to_vec());
-        }
+    let certs = X509::stack_from_pem(pem.as_bytes())?;
+    let mut out = Vec::with_capacity(certs.len());
+    for cert in certs {
+        out.push(cert.to_der()?);
     }
     Ok(out)
 }
@@ -2525,18 +2574,32 @@ mod tests {
     use super::*;
     use base64::Engine as _;
 
+    fn fixed_p256_key(scalar: u8) -> openssl::ec::EcKey<openssl::pkey::Private> {
+        let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1)
+            .expect("P-256 group");
+        let bn = openssl::bn::BigNum::from_slice(&[scalar; 32]).expect("fixed scalar");
+        let mut ctx = openssl::bn::BigNumContext::new().expect("bignum ctx");
+        let mut public = openssl::ec::EcPoint::new(&group).expect("point");
+        public
+            .mul_generator2(&group, &bn, &mut ctx)
+            .expect("public point");
+        openssl::ec::EcKey::from_private_components(&group, &bn, &public).expect("EC key")
+    }
+
     /// 固定标量的 P-256 钥匙（SEC1 PEM）。
     fn fixed_p256_sec1_pem(scalar: u8) -> String {
-        let sk = p256::SecretKey::from_slice(&[scalar; 32]).expect("fixed scalar");
-        let doc = sk.to_sec1_pem(pkcs8::LineEnding::LF).expect("encode sec1");
-        String::from_utf8(doc.as_bytes().to_vec()).expect("utf8")
+        String::from_utf8(
+            fixed_p256_key(scalar)
+                .private_key_to_pem()
+                .expect("encode sec1 pem"),
+        )
+        .expect("utf8")
     }
 
     /// 解出来的 P-256 私钥必须和输入是同一把。
-    fn assert_same_p256(got: &KeyMaterial, sk: &p256::SecretKey) {
-        // 两边都取 SEC1 DER 的私钥标量比，避免依赖具体编码形式。
+    fn assert_same_p256(got: &KeyMaterial, scalar: u8) {
         let got_bytes = got.0.ec_key().unwrap().private_key().to_vec();
-        assert_eq!(got_bytes, sk.to_bytes().to_vec(), "解出来的私钥不对");
+        assert_eq!(got_bytes, [scalar; 32].to_vec(), "解出来的私钥不对");
     }
 
     /// keybox.xml 里那种「一整行超长 base64」的 SEC1 私钥必须能解出来：严格 PEM
@@ -2545,23 +2608,21 @@ mod tests {
     #[test]
     fn single_line_sec1_private_key_parses() {
         let pem = fixed_p256_sec1_pem(9);
-        let sk = p256::SecretKey::from_slice(&[9u8; 32]).unwrap();
         // 把正文压成一行，做成 keybox.xml 里常见的形状。
         let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
         assert!(body.len() > 64, "正文应该比一行宽：{} 字符", body.len());
         let one_line =
             format!("-----BEGIN EC PRIVATE KEY-----\n{body}\n-----END EC PRIVATE KEY-----\n");
         let got = parse_private_key(one_line.as_bytes()).expect("单行 SEC1 私钥没解出来");
-        assert_same_p256(&got, &sk);
+        assert_same_p256(&got, 9);
     }
 
     /// 标准 64 列的 PEM 走快路径，不能被折行逻辑改坏。
     #[test]
     fn wrapped_sec1_private_key_still_parses() {
         let pem = fixed_p256_sec1_pem(5);
-        let sk = p256::SecretKey::from_slice(&[5u8; 32]).unwrap();
         let got = parse_private_key(pem.as_bytes()).expect("标准 PEM 没解出来");
-        assert_same_p256(&got, &sk);
+        assert_same_p256(&got, 5);
     }
 
     /// 真机链的中间证书是 `(title=TEE, serialNumber=…)`，老公开 keybox 是反的。
@@ -2613,18 +2674,16 @@ mod tests {
 
         // 直接看中间证书的 subject DER，不经我们自己的 OID 过滤：标题真的写进去了。
         let ders = parse_chain_pem(&sb.certificate_chain_pem).unwrap();
-        let (_, ca) = x509_parser::parse_x509_certificate(&ders[0]).unwrap();
+        let ca = X509::from_der(&ders[0]).unwrap();
+        let ca_subject = ca.subject_name().to_der().unwrap();
         assert!(
-            ca.subject().as_raw().windows(9).any(|w| w == b"StrongBox"),
+            ca_subject.windows(9).any(|w| w == b"StrongBox"),
             "中间证书的 subject 里没有 StrongBox"
         );
         // 根不标级别（真机 keybox 的根也不带 title）。
-        let (_, root) = x509_parser::parse_x509_certificate(&ders[1]).unwrap();
-        assert!(!root
-            .subject()
-            .as_raw()
-            .windows(9)
-            .any(|w| w == b"StrongBox"));
+        let root = X509::from_der(&ders[1]).unwrap();
+        let root_subject = root.subject_name().to_der().unwrap();
+        assert!(!root_subject.windows(9).any(|w| w == b"StrongBox"));
     }
 
     /// 链上标的级别（title 属性）→ KeyMint 数字，没标就是 None。

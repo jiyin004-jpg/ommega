@@ -9,7 +9,6 @@
 use base64::Engine;
 use chrono::Utc;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -906,9 +905,13 @@ impl Fulfill {
             let leaf = ders
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("issuer session has no leaf"))?;
-            let (_, parsed) = cert::parse_x509_certificate(leaf)
+            let parsed = openssl::x509::X509::from_der(leaf)
                 .map_err(|e| anyhow::anyhow!("parse issuer leaf: {e}"))?;
-            if parsed.subject().as_raw() != subject.as_slice() {
+            let parsed_subject = parsed
+                .subject_name()
+                .to_der()
+                .map_err(|e| anyhow::anyhow!("encode issuer subject: {e}"))?;
+            if parsed_subject != subject {
                 anyhow::bail!("issuer subject mismatch for alias {alias}");
             }
         }
@@ -998,7 +1001,7 @@ impl Fulfill {
         }
 
         let key_fp = base64::engine::general_purpose::STANDARD
-            .encode(Sha256::digest(new_leaf_key_pem.as_bytes()));
+            .encode(openssl::sha::sha256(new_leaf_key_pem.as_bytes()));
         tracing::info!(
             "attest_and_cache: device={} alias={alias} chain_certs={} leaf_fp={}",
             identity.device_id,
@@ -1291,7 +1294,7 @@ impl Fulfill {
         // Debug: log which session leaf key is signing this request.
         tracing::info!(
             "try_handle_sign: device={device_id} alias={alias} leaf_fp={}",
-            sha2::Sha256::digest(s.leaf_key_pem.as_bytes())
+            openssl::sha::sha256(s.leaf_key_pem.as_bytes())
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .take(8)
@@ -1927,7 +1930,7 @@ mod tests {
         assert_eq!(
             fingerprint,
             base64::engine::general_purpose::STANDARD
-                .encode(Sha256::digest(old.leaf_key_pem.as_bytes()))
+                .encode(openssl::sha::sha256(old.leaf_key_pem.as_bytes()))
         );
         crate::util::mu(&f.inner)
             .sessions
@@ -2048,36 +2051,45 @@ mod boot_value_tests {
 mod layer_crypto_tests {
     use super::*;
 
-    /// 返回 (OpenSSL 私钥用于签名, 等价的 RustCrypto 私钥用于独立验签)。
-    /// 两边是不同实现 —— OpenSSL 签出来的东西能被 RustCrypto 验过，才说明互通。
-    fn rsa_leaf() -> (cert::KeyMaterial, rsa::RsaPrivateKey) {
-        use rsa::pkcs8::DecodePrivateKey as _;
-        let key = crate::cert::generate_rsa_key(2048).unwrap();
-        let der = key.0.private_key_to_pkcs8().unwrap();
-        let rustcrypto = rsa::RsaPrivateKey::from_pkcs8_der(&der).unwrap();
-        (key, rustcrypto)
+    fn rsa_leaf() -> cert::KeyMaterial {
+        crate::cert::generate_rsa_key(2048).unwrap()
     }
 
-    fn p256_leaf() -> (cert::KeyMaterial, p256::SecretKey) {
-        use p256::pkcs8::DecodePrivateKey as _;
-        let key = crate::cert::generate_ec_key(openssl::nid::Nid::X9_62_PRIME256V1).unwrap();
-        let der = key.0.private_key_to_pkcs8().unwrap();
-        let rustcrypto = p256::SecretKey::from_pkcs8_der(&der).unwrap();
-        (key, rustcrypto)
+    fn p256_leaf() -> cert::KeyMaterial {
+        crate::cert::generate_ec_key(openssl::nid::Nid::X9_62_PRIME256V1).unwrap()
+    }
+
+    fn public_key(leaf: &cert::KeyMaterial) -> openssl::pkey::PKey<openssl::pkey::Public> {
+        let pem = leaf.0.public_key_to_pem().expect("public pem");
+        openssl::pkey::PKey::public_key_from_pem(&pem).expect("public key")
+    }
+
+    fn rsa_encrypt(
+        public: &openssl::pkey::PKey<openssl::pkey::Public>,
+        msg: &[u8],
+        padding: openssl::rsa::Padding,
+        oaep: Option<(&'static openssl::md::MdRef, &'static openssl::md::MdRef)>,
+    ) -> Vec<u8> {
+        let mut ctx = openssl::pkey_ctx::PkeyCtx::new(public).expect("encrypt ctx");
+        ctx.encrypt_init().expect("encrypt init");
+        ctx.set_rsa_padding(padding).expect("padding");
+        if let Some((md, mgf1)) = oaep {
+            ctx.set_rsa_oaep_md(md).expect("oaep md");
+            ctx.set_rsa_mgf1_md(mgf1).expect("mgf1 md");
+        }
+        let mut out = Vec::new();
+        ctx.encrypt_to_vec(msg, &mut out).expect("encrypt");
+        out
     }
 
     /// PKCS#1 v1.5 解密：`RSA/ECB/PKCS1Padding` 请求必须在服务端 keybox 层成功，
     /// 不能落到设备层报 key_not_found。
     #[test]
     fn pkcs1_decrypt_round_trips() {
-        let (leaf, priv_key) = rsa_leaf();
+        let leaf = rsa_leaf();
         let msg = b"ommega-pkcs1-check";
-        use rsa::traits::PublicKeyParts;
-        let pub_key = priv_key.to_public_key();
-        let enc = pub_key
-            .encrypt(&mut rand::rngs::OsRng, rsa::Pkcs1v15Encrypt, msg)
-            .expect("encrypt");
-        assert_eq!(enc.len(), priv_key.size());
+        let enc = rsa_encrypt(&public_key(&leaf), msg, openssl::rsa::Padding::PKCS1, None);
+        assert_eq!(enc.len(), leaf.0.size());
         let out = decrypt_data(&leaf, &enc, "RSA/ECB/PKCS1Padding").expect("pkcs1 decrypt");
         assert_eq!(out, msg);
     }
@@ -2085,12 +2097,17 @@ mod layer_crypto_tests {
     /// OAEP（摘要 SHA-256 + MGF1 SHA-1，Java 常用组合）必须可解密。
     #[test]
     fn oaep_decrypt_still_works() {
-        let (leaf, priv_key) = rsa_leaf();
+        let leaf = rsa_leaf();
         let msg = b"ommega-oaep-check";
-        let pub_key = priv_key.to_public_key();
-        let enc = pub_key
-            .encrypt(&mut rand::rngs::OsRng, rsa::Oaep::new::<Sha256>(), msg)
-            .expect("encrypt");
+        let enc = rsa_encrypt(
+            &public_key(&leaf),
+            msg,
+            openssl::rsa::Padding::PKCS1_OAEP,
+            Some((
+                openssl::md::Md::from_nid(openssl::nid::Nid::SHA256).unwrap(),
+                openssl::md::Md::from_nid(openssl::nid::Nid::SHA256).unwrap(),
+            )),
+        );
         let out = decrypt_data(&leaf, &enc, "RSA/OAEP/SHA-256/MGF1-SHA256").expect("oaep decrypt");
         assert_eq!(out, msg);
     }
@@ -2100,20 +2117,17 @@ mod layer_crypto_tests {
     /// `oaep decoding error`（Duck Detector 的 RSA-OAEP SHA-256 就是这样挂的）。
     #[test]
     fn oaep_sha256_with_mgf1_sha1_decrypts() {
-        let (leaf, _priv_key) = rsa_leaf();
+        let leaf = rsa_leaf();
         let msg = b"ommega-oaep-sha256-mgf1-sha1";
-        let pub_pem = leaf.0.public_key_to_pem().expect("public pem");
-        let public = openssl::pkey::PKey::public_key_from_pem(&pub_pem).expect("public key");
-        let mut ctx = openssl::pkey_ctx::PkeyCtx::new(&public).expect("encrypt ctx");
-        ctx.encrypt_init().expect("encrypt init");
-        ctx.set_rsa_padding(openssl::rsa::Padding::PKCS1_OAEP)
-            .expect("oaep padding");
-        ctx.set_rsa_oaep_md(openssl::md::Md::from_nid(openssl::nid::Nid::SHA256).unwrap())
-            .expect("oaep md");
-        ctx.set_rsa_mgf1_md(openssl::md::Md::from_nid(openssl::nid::Nid::SHA1).unwrap())
-            .expect("mgf1 md");
-        let mut enc = Vec::new();
-        ctx.encrypt_to_vec(msg, &mut enc).expect("encrypt");
+        let enc = rsa_encrypt(
+            &public_key(&leaf),
+            msg,
+            openssl::rsa::Padding::PKCS1_OAEP,
+            Some((
+                openssl::md::Md::from_nid(openssl::nid::Nid::SHA256).unwrap(),
+                openssl::md::Md::from_nid(openssl::nid::Nid::SHA1).unwrap(),
+            )),
+        );
 
         // A 端转发的显式串。
         let out = decrypt_data(&leaf, &enc, "RSA/OAEP/SHA-256/MGF1-SHA1").expect("oaep decrypt");
@@ -2152,27 +2166,32 @@ mod layer_crypto_tests {
     /// `NONEwithECDSA`：输入本身就是摘要，服务端必须直接签摘要，不能再哈希一层。
     #[test]
     fn raw_ecdsa_signs_the_digest_as_is() {
-        use ecdsa::signature::hazmat::PrehashVerifier as _;
-        let (leaf, sk) = p256_leaf();
+        let leaf = p256_leaf();
         let digest = [0x5au8; 32];
         let sig = sign_data(&leaf, &digest, "NONEwithECDSA").expect("sign");
-        let verifier = *p256::ecdsa::SigningKey::from(&sk).verifying_key();
-        let sig = p256::ecdsa::Signature::from_der(&sig).expect("der");
-        verifier
-            .verify_prehash(&digest, &sig)
-            .expect("NONEwithECDSA signature must verify against the raw digest");
+        let public = public_key(&leaf);
+        let mut ctx = openssl::pkey_ctx::PkeyCtx::new(&public).expect("verify ctx");
+        ctx.verify_init().expect("verify init");
+        assert!(
+            ctx.verify(&digest, &sig).expect("verify"),
+            "NONEwithECDSA signature must verify against the raw digest"
+        );
     }
 
     /// SHA384withRSA：PKCS#1 的 DigestInfo 前缀必须跟着摘要走。
     #[test]
     fn sha384_rsa_signature_verifies() {
-        let (leaf, priv_key) = rsa_leaf();
+        let leaf = rsa_leaf();
         let msg = b"ommega-sha384-check";
         let sig = sign_data(&leaf, msg, "SHA384withRSA").expect("sign");
-        let hashed = sha2::Sha384::digest(msg);
-        priv_key
-            .to_public_key()
-            .verify(rsa::Pkcs1v15Sign::new::<sha2::Sha384>(), &hashed, &sig)
-            .expect("SHA384withRSA signature must verify");
+        let public = public_key(&leaf);
+        let mut verifier =
+            openssl::sign::Verifier::new(openssl::hash::MessageDigest::sha384(), &public)
+                .expect("verifier");
+        verifier.update(msg).expect("update");
+        assert!(
+            verifier.verify(&sig).expect("verify"),
+            "SHA384withRSA signature must verify"
+        );
     }
 }

@@ -12,15 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pure-Rust implementations of the legacy keystore2 crypto helpers, replacing
+//! OpenSSL implementations of the legacy keystore2 crypto helpers, replacing
 //! the BoringSSL-backed ones.  All helpers are byte-for-byte compatible with the
 //! original (same AES-GCM format, same HKDF, same PBKDF2 parameters).
 
 use crate::error::Error;
 use crate::zvec::ZVec;
 use core::convert::TryFrom;
-use elliptic_curve::sec1::ToEncodedPoint as _;
-use kmr_common::crypto::Rng;
+use kmr_common::crypto::{ec, Rng};
+use openssl::bn::BigNumContext;
+use openssl::derive::Deriver;
+use openssl::ec::{EcGroup, EcKey, EcPoint, PointConversionForm};
+use openssl::hash::MessageDigest;
+use openssl::kdf::{hkdf, HkdfMode};
+use openssl::md::Md;
+use openssl::nid::Nid;
+use openssl::pkcs5;
+use openssl::pkey::{PKey, Private};
 use std::vec;
 use std::vec::Vec;
 
@@ -119,12 +127,12 @@ pub fn aes_gcm_encrypt(plaintext: &[u8], key: &[u8]) -> Result<AesGcmEncryption,
 
 fn pbkdf2(key: &mut [u8], password: &[u8], salt: &[u8]) -> Result<(), Error> {
     let iterations = 8192;
-    if key.len() == AES_128_KEY_LENGTH {
-        pbkdf2::pbkdf2_hmac::<sha1::Sha1>(password, salt, iterations, key)
+    let digest = if key.len() == AES_128_KEY_LENGTH {
+        MessageDigest::sha1()
     } else {
-        pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password, salt, iterations, key)
-    }
-    Ok(())
+        MessageDigest::sha256()
+    };
+    pkcs5::pbkdf2_hmac(password, salt, iterations, digest, key).map_err(|_| Error::EncryptionFailed)
 }
 
 /// A high-entropy synthetic password from which an AES key may be derived.
@@ -186,17 +194,32 @@ impl<'a> Password<'a> {
 /// HKDF-Extract (SHA-256).
 pub fn hkdf_extract(secret: &[u8], salt: &[u8]) -> Result<ZVec, Error> {
     let mut prk = ZVec::new(HMAC_SHA256_LEN)?;
-    let (out, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(salt), secret);
-    prk.copy_from_slice(out.as_ref());
+    hkdf(
+        Md::sha256(),
+        secret,
+        Some(salt),
+        None,
+        HkdfMode::ExtractOnly,
+        None,
+        &mut prk,
+    )
+    .map_err(|_| Error::HKDFExtractFailed)?;
     Ok(prk)
 }
 
 /// HKDF-Expand (SHA-256).
 pub fn hkdf_expand(out_len: usize, prk: &[u8], info: &[u8]) -> Result<ZVec, Error> {
-    let hk = hkdf::Hkdf::<sha2::Sha256>::from_prk(prk).map_err(|_| Error::HKDFExpandFailed)?;
     let mut buf = ZVec::new(out_len)?;
-    hk.expand(info, &mut buf)
-        .map_err(|_| Error::HKDFExpandFailed)?;
+    hkdf(
+        Md::sha256(),
+        prk,
+        None,
+        Some(info),
+        HkdfMode::ExpandOnly,
+        None,
+        &mut buf,
+    )
+    .map_err(|_| Error::HKDFExpandFailed)?;
     Ok(buf)
 }
 
@@ -204,7 +227,8 @@ pub fn hkdf_expand(out_len: usize, prk: &[u8], info: &[u8]) -> Result<ZVec, Erro
 #[doc(hidden)]
 pub fn ommega_legacy_kdf_extract(secret: &[u8], salt: &[u8]) -> Result<ZVec, Error> {
     let mut buf = ZVec::new(HMAC_SHA256_LEN)?;
-    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(secret, salt, 1, &mut buf);
+    pkcs5::pbkdf2_hmac(secret, salt, 1, MessageDigest::sha256(), &mut buf)
+        .map_err(|_| Error::EncryptionFailed)?;
     Ok(buf)
 }
 
@@ -212,13 +236,14 @@ pub fn ommega_legacy_kdf_extract(secret: &[u8], salt: &[u8]) -> Result<ZVec, Err
 #[doc(hidden)]
 pub fn ommega_legacy_kdf_expand(out_len: usize, prk: &[u8], info: &[u8]) -> Result<ZVec, Error> {
     let mut buf = ZVec::new(out_len)?;
-    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(prk, info, 1, &mut buf);
+    pkcs5::pbkdf2_hmac(prk, info, 1, MessageDigest::sha256(), &mut buf)
+        .map_err(|_| Error::EncryptionFailed)?;
     Ok(buf)
 }
 
 /// P-521 ECDH private key used by legacy KeyMaster message encryption.
 #[derive(Clone)]
-pub struct ECKey(p521::SecretKey);
+pub struct ECKey(pub(crate) PKey<Private>);
 
 /// An owned EC_POINT object.
 pub struct OwnedECPoint(Vec<u8>);
@@ -239,19 +264,33 @@ pub enum EcdhComputeKeyVersion {
     Current,
 }
 
+fn p521_group() -> Result<EcGroup, Error> {
+    EcGroup::from_curve_name(Nid::SECP521R1).map_err(|_| Error::ECKEYGenerateKeyFailed)
+}
+
 /// Compute ECDH shared secret (P-521).
 pub fn ecdh_compute_key(
     pub_key: &[u8],
     priv_key: &ECKey,
     version: EcdhComputeKeyVersion,
 ) -> Result<ZVec, Error> {
-    let peer =
-        p521::PublicKey::from_sec1_bytes(pub_key).map_err(|_| Error::ECDHComputeKeyFailed)?;
-    let shared = p521::ecdh::diffie_hellman(&priv_key.0.to_nonzero_scalar(), peer.as_affine());
+    let group = p521_group()?;
+    let mut ctx = BigNumContext::new().map_err(|_| Error::ECDHComputeKeyFailed)?;
+    let peer_point =
+        EcPoint::from_bytes(&group, pub_key, &mut ctx).map_err(|_| Error::ECDHComputeKeyFailed)?;
+    let peer_ec =
+        EcKey::from_public_key(&group, &peer_point).map_err(|_| Error::ECDHComputeKeyFailed)?;
+    let peer = PKey::from_ec_key(peer_ec).map_err(|_| Error::ECDHComputeKeyFailed)?;
+    let mut deriver = Deriver::new(&priv_key.0).map_err(|_| Error::ECDHComputeKeyFailed)?;
+    deriver
+        .set_peer(&peer)
+        .map_err(|_| Error::ECDHComputeKeyFailed)?;
+    let shared = deriver
+        .derive_to_vec()
+        .map_err(|_| Error::ECDHComputeKeyFailed)?;
     let mut out = ZVec::new(ECDH_P521_OUTPUT_LEN)?;
-    let bytes = shared.raw_secret_bytes();
-    let pad = ECDH_P521_OUTPUT_LEN.saturating_sub(bytes.len());
-    out[pad..pad + bytes.len()].copy_from_slice(bytes);
+    let pad = ECDH_P521_OUTPUT_LEN.saturating_sub(shared.len());
+    out[pad..pad + shared.len()].copy_from_slice(&shared);
     match version {
         EcdhComputeKeyVersion::LegacyTruncated => out.reduce_len(LEGACY_TRUNCATED_ECDH_OUTPUT_LEN),
         EcdhComputeKeyVersion::Current => (),
@@ -261,35 +300,41 @@ pub fn ecdh_compute_key(
 
 /// Generate a P-521 EC key.
 pub fn ec_key_generate_key() -> Result<ECKey, Error> {
-    // Use `SecretKey::random` so the scalar is drawn uniformly in [1, n-1].
-    // (Sampling 66 random bytes and calling `from_slice` fails whenever the
-    // value is >= the P-521 order n, which is common, not a rare edge case.)
-    let mut rng = rand_core::OsRng;
-    let scalar = p521::SecretKey::random(&mut rng);
-    Ok(ECKey(scalar))
+    let key = crate::ec::generate_ec_key(ec::NistCurve::P521)
+        .map_err(|_| Error::ECKEYGenerateKeyFailed)?;
+    Ok(ECKey(key))
 }
 
 /// Marshal a P-521 private key to a 66-byte big-endian scalar.
 pub fn ec_key_marshal_private_key(key: &ECKey) -> Result<ZVec, Error> {
     let mut buf = ZVec::new(ECDH_P521_OUTPUT_LEN)?;
-    let scalar = key.0.to_bytes();
-    let bytes = scalar.as_ref();
+    let ec_key = key
+        .0
+        .ec_key()
+        .map_err(|_| Error::ECKEYMarshalPrivateKeyFailed)?;
+    let bytes = ec_key.private_key().to_vec();
     let pad = ECDH_P521_OUTPUT_LEN.saturating_sub(bytes.len());
-    buf[pad..].copy_from_slice(bytes);
+    buf[pad..].copy_from_slice(&bytes);
     Ok(buf)
 }
 
 /// Parse a P-521 private key from a big-endian scalar.
 pub fn ec_key_parse_private_key(buf: &[u8]) -> Result<ECKey, Error> {
-    let scalar = p521::SecretKey::from_slice(buf).map_err(|_| Error::ECKEYParsePrivateKeyFailed)?;
-    Ok(ECKey(scalar))
+    let key = crate::ec::pkey_from_priv(buf, ec::NistCurve::P521)
+        .map_err(|_| Error::ECKEYParsePrivateKeyFailed)?;
+    Ok(ECKey(key))
 }
 
 /// Return the public key (encoded point) for a P-521 key.
 pub fn ec_key_get0_public_key(key: &ECKey) -> &[u8] {
-    let pk = key.0.public_key();
-    let encoded = pk.as_affine().to_encoded_point(false);
-    Box::leak(encoded.as_bytes().to_vec().into_boxed_slice())
+    let group = p521_group().expect("P-521 curve unavailable");
+    let mut ctx = BigNumContext::new().expect("bignum context");
+    let ec_key = key.0.ec_key().expect("EC key");
+    let encoded = ec_key
+        .public_key()
+        .to_bytes(&group, PointConversionForm::UNCOMPRESSED, &mut ctx)
+        .expect("EC public key");
+    Box::leak(encoded.into_boxed_slice())
 }
 
 /// Convert an encoded point to octets (no-op identity wrapper).

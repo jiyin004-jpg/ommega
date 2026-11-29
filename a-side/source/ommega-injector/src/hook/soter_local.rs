@@ -828,11 +828,10 @@ fn device_info() -> &'static DeviceInfo {
 
 /// 一台像真机的设备号：平台前缀（高通 `00000000` / MTK `09000000`）+ 12 字节十六进制，只拿真实序列号算。
 fn cpu_id_from(serial: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(b"ommega-a-side-soter:");
-    hasher.update(serial.as_bytes());
-    let digest = hasher.finalize();
+    let mut input = Vec::with_capacity(24 + serial.len());
+    input.extend_from_slice(b"ommega-a-side-soter:");
+    input.extend_from_slice(serial.as_bytes());
+    let digest = openssl::sha::sha256(&input);
     let mut out = String::from(platform().cpu_prefix);
     for byte in &digest[..12] {
         out.push_str(&format!("{byte:02x}"));
@@ -842,11 +841,11 @@ fn cpu_id_from(serial: &str) -> String {
 
 /// 指纹 id：真值在 TA 里拿不到，按本机派生一个稳定的十位十进制串。
 fn fid_from(serial: Option<&str>) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(b"ommega-a-side-soter-fid:");
-    hasher.update(serial.unwrap_or(FALLBACK_SEED).as_bytes());
-    let digest = hasher.finalize();
+    let serial = serial.unwrap_or(FALLBACK_SEED);
+    let mut input = Vec::with_capacity(26 + serial.len());
+    input.extend_from_slice(b"ommega-a-side-soter-fid:");
+    input.extend_from_slice(serial.as_bytes());
+    let digest = openssl::sha::sha256(&input);
     let n = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 4_000_000_000;
     (1_000_000_000u64 + n as u64).to_string()
 }

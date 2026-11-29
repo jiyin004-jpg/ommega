@@ -1355,12 +1355,9 @@ fn derive_remote_serial(alias: &str, challenge: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// SHA-256 digest via the `sha2` crate.
+/// SHA-256 digest via OpenSSL.
 fn self_hash_sha256(data: &[u8]) -> Vec<u8> {
-    use sha2::{Digest as _, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finalize().to_vec()
+    openssl::sha::sha256(data).to_vec()
 }
 
 /// 从 `remote_identity` 读回 B 真机的 `device_locked` / `verified_boot_state`，供本地

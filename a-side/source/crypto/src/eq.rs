@@ -12,16 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pure-Rust implementation of constant-time comparisons (replaces BoringSSL).
+//! Constant-time comparisons backed by OpenSSL.
 use kmr_common::crypto;
-use subtle::ConstantTimeEq as _;
 
-/// Constant time comparator (pure Rust, `subtle`).
+/// Constant time comparator (OpenSSL `CRYPTO_memcmp`).
 #[derive(Clone)]
 pub struct OmmegaEq;
 
 impl crypto::ConstTimeEq for OmmegaEq {
     fn eq(&self, left: &[u8], right: &[u8]) -> bool {
-        left.ct_eq(right).into()
+        left.len() == right.len() && openssl::memcmp::eq(left, right)
     }
 }

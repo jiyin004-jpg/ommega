@@ -334,8 +334,10 @@ fn chain_serials(chain_pem: &str) -> Vec<String> {
         return out;
     };
     for der in &certs {
-        if let Ok((_, c)) = x509_parser::parse_x509_certificate(der) {
-            out.push(serial_decimal(c.raw_serial()));
+        if let Ok(c) = openssl::x509::X509::from_der(der) {
+            if let Ok(serial) = c.serial_number().to_bn().map(|bn| bn.to_vec()) {
+                out.push(serial_decimal(&serial));
+            }
         }
     }
     out

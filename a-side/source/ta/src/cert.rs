@@ -458,8 +458,6 @@ pub(crate) fn validate_remote_delegation(
     chain: &[Vec<u8>],
     issuer: &crate::device::RemoteAttestationKey,
 ) -> Result<(), Error> {
-    use ring::signature;
-
     let invalid = || km_err!(VerificationFailed, "remote certificate issuer mismatch");
     if chain.len() < 2 {
         return Err(invalid());
@@ -467,7 +465,8 @@ pub(crate) fn validate_remote_delegation(
     let leaf = <x509_cert::Certificate as Decode>::from_der(&chain[0]).map_err(|_| invalid())?;
     let parent = <x509_cert::Certificate as Decode>::from_der(&chain[1]).map_err(|_| invalid())?;
     let spki = parent.tbs_certificate().subject_public_key_info();
-    if spki.to_der().map_err(|_| invalid())? != issuer.public_key
+    let spki_der = spki.to_der().map_err(|_| invalid())?;
+    if spki_der != issuer.public_key
         || parent
             .tbs_certificate()
             .subject()
@@ -490,59 +489,62 @@ pub(crate) fn validate_remote_delegation(
     if parent_has_attestation {
         validate_native_attestation_issuer(&chain[1])?;
     }
-    let key_oid = spki.algorithm.oid.to_string();
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::{Id, PKey};
+    use openssl::rsa::Padding;
+    use openssl::sign::Verifier;
+
     let signature_oid = leaf.signature_algorithm().oid.to_string();
-    let curve_oid = spki
-        .algorithm
-        .parameters
-        .as_ref()
-        .and_then(|p| p.decode_as::<X509ObjectIdentifier>().ok())
-        .map(|oid| oid.to_string());
-    let algorithm: &dyn signature::VerificationAlgorithm = match (
-        key_oid.as_str(),
-        curve_oid.as_deref(),
-        signature_oid.as_str(),
-    ) {
-        ("1.2.840.10045.2.1", Some("1.2.840.10045.3.1.7"), "1.2.840.10045.4.3.2") => {
-            &signature::ECDSA_P256_SHA256_ASN1
-        }
-        ("1.2.840.10045.2.1", Some("1.2.840.10045.3.1.7"), "1.2.840.10045.4.3.3") => {
-            &signature::ECDSA_P256_SHA384_ASN1
-        }
-        ("1.2.840.10045.2.1", Some("1.3.132.0.34"), "1.2.840.10045.4.3.2") => {
-            &signature::ECDSA_P384_SHA256_ASN1
-        }
-        ("1.2.840.10045.2.1", Some("1.3.132.0.34"), "1.2.840.10045.4.3.3") => {
-            &signature::ECDSA_P384_SHA384_ASN1
-        }
-        ("1.2.840.113549.1.1.1", _, "1.2.840.113549.1.1.11") => {
-            &signature::RSA_PKCS1_2048_8192_SHA256
-        }
-        ("1.2.840.113549.1.1.1", _, "1.2.840.113549.1.1.12") => {
-            &signature::RSA_PKCS1_2048_8192_SHA384
-        }
-        ("1.2.840.113549.1.1.1", _, "1.2.840.113549.1.1.13") => {
-            &signature::RSA_PKCS1_2048_8192_SHA512
-        }
-        ("1.3.101.112", None, "1.3.101.112") => &signature::ED25519,
-        _ => {
-            return Err(km_err!(
-                IncompatibleAlgorithm,
-                "unsupported delegated issuer signature algorithm"
-            ))
-        }
-    };
-    let public_key = spki.subject_public_key.as_bytes().ok_or_else(invalid)?;
     let signature = leaf.signature().as_bytes().ok_or_else(invalid)?;
     let tbs = leaf.tbs_certificate().to_der().map_err(|_| invalid())?;
-    signature::UnparsedPublicKey::new(algorithm, public_key)
-        .verify(&tbs, signature)
-        .map_err(|_| {
-            km_err!(
-                VerificationFailed,
-                "remote child certificate signature mismatch"
-            )
-        })
+    let pkey = PKey::public_key_from_der(&spki_der).map_err(|_| invalid())?;
+    let mismatch = || {
+        km_err!(
+            VerificationFailed,
+            "remote child certificate signature mismatch"
+        )
+    };
+
+    let verified = if signature_oid == "1.3.101.112" {
+        if pkey.id() != Id::ED25519 {
+            return Err(invalid());
+        }
+        let mut verifier = Verifier::new_without_digest(&pkey).map_err(|_| invalid())?;
+        verifier
+            .verify_oneshot(signature, &tbs)
+            .map_err(|_| mismatch())?
+    } else {
+        let (md, key_id) = match signature_oid.as_str() {
+            "1.2.840.10045.4.3.2" => (MessageDigest::sha256(), Id::EC),
+            "1.2.840.10045.4.3.3" => (MessageDigest::sha384(), Id::EC),
+            "1.2.840.10045.4.3.4" => (MessageDigest::sha512(), Id::EC),
+            "1.2.840.113549.1.1.11" => (MessageDigest::sha256(), Id::RSA),
+            "1.2.840.113549.1.1.12" => (MessageDigest::sha384(), Id::RSA),
+            "1.2.840.113549.1.1.13" => (MessageDigest::sha512(), Id::RSA),
+            _ => {
+                return Err(km_err!(
+                    IncompatibleAlgorithm,
+                    "unsupported delegated issuer signature algorithm"
+                ))
+            }
+        };
+        if pkey.id() != key_id {
+            return Err(invalid());
+        }
+        let mut verifier = Verifier::new(md, &pkey).map_err(|_| invalid())?;
+        if key_id == Id::RSA {
+            verifier
+                .set_rsa_padding(Padding::PKCS1)
+                .map_err(|_| invalid())?;
+        }
+        verifier.update(&tbs).map_err(|_| invalid())?;
+        verifier.verify(signature).map_err(|_| mismatch())?
+    };
+    if verified {
+        Ok(())
+    } else {
+        Err(mismatch())
+    }
 }
 
 /// Construct x.509-cert::time::Time from `DateTime`.

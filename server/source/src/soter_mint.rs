@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
+use openssl::sha::Sha256;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::statedb;
 
@@ -1289,7 +1289,7 @@ fn time_device_id() -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"ommega-server-soter-time:");
     hasher.update(stamp.as_bytes());
-    let digest = hasher.finalize();
+    let digest = hasher.finish();
     let mut out = String::from("09000000");
     for byte in &digest[..12] {
         out.push_str(&format!("{byte:02x}"));
@@ -1303,7 +1303,7 @@ fn virtual_device_id(device_id: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"ommega-server-soter:");
     hasher.update(device_id.as_bytes());
-    let digest = hasher.finalize();
+    let digest = hasher.finish();
     let mut out = String::from("09000000");
     for byte in &digest[..12] {
         out.push_str(&format!("{byte:02x}"));
@@ -1417,7 +1417,7 @@ fn fid_of(cpu_id: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"ommega-server-soter-fid:");
     hasher.update(cpu_id.as_bytes());
-    let digest = hasher.finalize();
+    let digest = hasher.finish();
     let n = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 4_000_000_000;
     (1_000_000_000u64 + n as u64).to_string()
 }
@@ -1519,9 +1519,6 @@ mod tests {
         String::from_utf8(raw[..32].to_vec()).expect("hex text is ascii")
     }
 
-    use rsa::pss::{Signature as PssSignature, VerifyingKey as PssVerifyingKey};
-    use rsa::signature::Verifier;
-
     fn ask_payload_for(device: &str, uid: i64) -> Value {
         run(
             "self_signed",
@@ -1567,13 +1564,10 @@ mod tests {
         )
         .expect("attk export is handled");
         let pem = attk["text"].as_str().expect("ATTK PEM is printable");
-        use pkcs8::DecodePublicKey as _;
-        let public = rsa::RsaPublicKey::from_public_key_pem(pem).expect("ATTK PEM parses");
-        let verifying = PssVerifyingKey::<Sha256>::new_with_salt_len(public, ASK_SALT_LEN as usize);
-        let signature = PssSignature::try_from(signature).expect("signature parses");
-        verifying
-            .verify(document, &signature)
-            .expect("the ASK document must verify with the exported ATTK key");
+        assert!(
+            verifies(pem, document, signature),
+            "the ASK document must verify with the exported ATTK key"
+        );
     }
 
     /// 真机上 ASK 和 ATTK 是两把钥匙：`exportAskPublicKey` 吐 ASK 公钥、
@@ -1781,8 +1775,6 @@ mod tests {
     /// 私钥签、换一把 ATTK 就等于换了一整套料（旧的 AuthKey 不会再被认成新的）。
     #[test]
     fn the_attk_layer_signs_with_the_uploaded_identity() {
-        use pkcs8::DecodePublicKey as _;
-
         let device = "device-a-attk";
         let own_cpu = "09000000111122223333444455556666";
         let key = crate::cert::generate_rsa_key(2048).expect("rsa keygen");
@@ -1830,7 +1822,7 @@ mod tests {
         );
         let exported = call(json!({ "op": "export_attk_public_key" }));
         let exported_pem = exported["text"].as_str().expect("ATTK PEM is printable");
-        assert!(rsa::RsaPublicKey::from_public_key_pem(exported_pem).is_ok());
+        assert!(openssl::pkey::PKey::public_key_from_pem(exported_pem.as_bytes()).is_ok());
         assert_eq!(exported_pem, own_public, "导出的 ATTK 公钥就是上传那把");
 
         // 3. AuthKey 用 ASK 签，签名现场用 AuthKey 签，一条链自洽。
@@ -2206,16 +2198,22 @@ mod tests {
 
     /// 拿一把 PEM 公钥验一段签名（RSA-PSS-SHA256，盐长按 `ASK_SALT_LEN` 严卡）。
     fn verifies(pem: &str, message: &[u8], signature: &[u8]) -> bool {
-        use pkcs8::DecodePublicKey as _;
-        let Ok(public) = rsa::RsaPublicKey::from_public_key_pem(pem) else {
+        let Ok(public) = openssl::pkey::PKey::public_key_from_pem(pem.as_bytes()) else {
             return false;
         };
-        let Ok(signature) = PssSignature::try_from(signature) else {
+        let Ok(mut verifier) =
+            openssl::sign::Verifier::new(openssl::hash::MessageDigest::sha256(), &public)
+        else {
             return false;
         };
-        PssVerifyingKey::<Sha256>::new_with_salt_len(public, ASK_SALT_LEN as usize)
-            .verify(message, &signature)
+        verifier
+            .set_rsa_padding(openssl::rsa::Padding::PKCS1_PSS)
             .is_ok()
+            && verifier
+                .set_rsa_pss_saltlen(openssl::sign::RsaPssSaltlen::custom(ASK_SALT_LEN))
+                .is_ok()
+            && verifier.update(message).is_ok()
+            && verifier.verify(signature).unwrap_or(false)
     }
 
     /// 这一层的 ASK（也就是它的身份）公钥 PEM。

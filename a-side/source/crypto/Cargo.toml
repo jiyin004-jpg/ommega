@@ -1,5 +1,4 @@
-# Pure-Rust cryptographic backend for ommega-a. This is an original
-# implementation built on ring and RustCrypto crates, replacing the legacy
+# OpenSSL-backed cryptographic backend for ommega-a, replacing the legacy
 # BoringSSL-based backend from the upstream project.
 
 [package]
@@ -23,25 +22,11 @@ log = "0.4.33"
 anyhow = "1.0.104"
 thiserror = "2.0.19"
 nix = { version = "0.31.3", features = ["mman"] }
-ring = "0.17"
 # 密码学操作统一走 OpenSSL。`vendored` 让每个 Android ABI 自带一份静态
 # libcrypto（实测只依赖系统 libc/libdl，不引入额外 .so）；3.5 起支持 ML-DSA，
 # AOSP 的 KeyMint 也要这套算法。
 openssl = { version = "0.10", features = ["vendored"] }
-getrandom = "0.3"
-rand_core = { version = "0.6", features = ["getrandom"] }
-# 下面这些只剩测试在用（独立交叉验证 OpenSSL 签出的东西）。
-ecdsa = { version = "0.16", features = ["der"] }
-p256 = { version = "0.13", features = ["ecdsa"] }
-p384 = { version = "0.13", features = ["ecdsa"] }
-p521 = { version = "0.13", features = ["ecdsa", "ecdh"] }
-elliptic-curve = { version = "0.13", features = ["sec1", "ecdh"] }
-# 还没换的部分：HKDF/PBKDF2 与 p521 遗留 KDF（见 km.rs）。
-hkdf = "0.12"
-pbkdf2 = "0.12"
-sha1 = { version = "0.10", features = ["oid"] }
-sha2 = "0.10"
-subtle = "2"
+# DER 只用于 KeyMint 自定义结构（attestation extension / keyblob）的序列化。
 der = { version = "0.8.1", features = ["alloc", "derive"] }
 sec1 = { version = "0.8.1", features = ["alloc", "der"] }
 spki = { version = "0.8.0" }

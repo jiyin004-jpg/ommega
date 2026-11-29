@@ -65,8 +65,8 @@ impl crypto::Ec for OmmegaEc {
         _params: &[keymint::KeyParam],
     ) -> Result<crypto::KeyMaterial, Error> {
         let mut seed = [0u8; ec::CURVE25519_PRIV_KEY_LEN];
-        getrandom::fill(&mut seed)
-            .map_err(|_| km_err!(UnknownError, "ed25519 keygen RNG failed"))?;
+        openssl::rand::rand_bytes(&mut seed)
+            .map_err(|e| km_err!(UnknownError, "ed25519 keygen RNG failed: {e:?}"))?;
         let key = Key::Ed25519(ec::Ed25519Key(seed));
         Ok(crypto::KeyMaterial::Ec(
             EcCurve::Curve25519,
@@ -81,8 +81,8 @@ impl crypto::Ec for OmmegaEc {
         _params: &[keymint::KeyParam],
     ) -> Result<crypto::KeyMaterial, Error> {
         let mut seed = [0u8; ec::CURVE25519_PRIV_KEY_LEN];
-        getrandom::fill(&mut seed)
-            .map_err(|_| km_err!(UnknownError, "x25519 keygen RNG failed"))?;
+        openssl::rand::rand_bytes(&mut seed)
+            .map_err(|e| km_err!(UnknownError, "x25519 keygen RNG failed: {e:?}"))?;
         let key = Key::X25519(ec::X25519Key(seed));
         Ok(crypto::KeyMaterial::Ec(
             EcCurve::Curve25519,
@@ -201,7 +201,7 @@ fn curve_bits(curve: ec::NistCurve) -> usize {
 }
 
 /// 生成一把 EC 私钥。
-fn generate_ec_key(curve: ec::NistCurve) -> Result<PKey<Private>, Error> {
+pub(crate) fn generate_ec_key(curve: ec::NistCurve) -> Result<PKey<Private>, Error> {
     let group = openssl::ec::EcGroup::from_curve_name(curve_nid(curve))
         .map_err(|e| km_err!(UnsupportedEcCurve, "curve unavailable: {e:?}"))?;
     let key = openssl::ec::EcKey::generate(&group)
@@ -234,7 +234,10 @@ fn nist_priv_bytes(key: &Key) -> Result<Vec<u8>, Error> {
 ///
 /// `ECPrivateKey` 里若没带 `[0] parameters`（RustCrypto 的序列化就不带），
 /// `PKey::private_key_from_der` 认不出来，所以显式指定曲线、自己算公钥点再导入。
-fn pkey_from_priv(priv_bytes: &[u8], curve: ec::NistCurve) -> Result<PKey<Private>, Error> {
+pub(crate) fn pkey_from_priv(
+    priv_bytes: &[u8],
+    curve: ec::NistCurve,
+) -> Result<PKey<Private>, Error> {
     let group = openssl::ec::EcGroup::from_curve_name(curve_nid(curve))
         .map_err(|e| km_err!(UnsupportedEcCurve, "curve unavailable: {e:?}"))?;
     let bn = openssl::bn::BigNum::from_slice(priv_bytes)
@@ -516,106 +519,100 @@ impl crypto::AccumulatingOperation for OmmegaEd25519SignOperation {
 #[cfg(test)]
 mod signing_tests {
     use super::*;
-    // 验签走 RustCrypto —— 与实现（OpenSSL）是两套代码，签出来的东西能被独立
-    // 实现验过才算互通。P-521 例外，见 `p521_signs_the_truncated_digest` 的注释。
-    use ecdsa::signature::hazmat::PrehashVerifier as _;
-    use ecdsa::SigningKey as EcdsaSigningKey;
-    use p256::ecdsa::Signature as SigP256;
-    use sha2::Digest as _;
 
-    fn p256_key() -> Key {
-        let sk = p256::SecretKey::random(&mut rand_core::OsRng);
-        Key::P256(ec::NistKey(sk.to_sec1_der().unwrap().to_vec()))
+    fn nist_key(curve: ec::NistCurve) -> Key {
+        let pkey = generate_ec_key(curve).unwrap();
+        let priv_bytes = pkey.ec_key().unwrap().private_key().to_vec();
+        key_from_nist(ec::NistKey(sec1_der(&priv_bytes).unwrap()), curve)
     }
 
-    fn p256_verifier(key: &Key) -> p256::ecdsa::VerifyingKey {
-        let priv_bytes = nist_priv_bytes(key).unwrap();
-        let sk = EcdsaSigningKey::<p256::NistP256>::from_slice(&priv_bytes).unwrap();
-        *sk.verifying_key()
+    fn nist_material(key: &Key) -> ec::NistKey {
+        match key {
+            Key::P224(k) | Key::P256(k) | Key::P384(k) | Key::P521(k) => k.clone(),
+            _ => panic!("not a NIST key"),
+        }
+    }
+
+    fn pkey_of(key: &Key, curve: ec::NistCurve) -> PKey<Private> {
+        pkey_from_priv(&nist_priv_bytes(key).unwrap(), curve).unwrap()
+    }
+
+    /// 预哈希验签：输入就是摘要，OpenSSL 不再哈希一层。
+    fn verify_prehash(pkey: &PKey<Private>, digest: &[u8], sig: &[u8]) -> bool {
+        let mut ctx = openssl::pkey_ctx::PkeyCtx::new(pkey).unwrap();
+        ctx.verify_init().unwrap();
+        ctx.verify(digest, sig).unwrap_or(false)
+    }
+
+    fn verify_digest(
+        pkey: &PKey<Private>,
+        md: openssl::hash::MessageDigest,
+        msg: &[u8],
+        sig: &[u8],
+    ) -> bool {
+        let mut verifier = openssl::sign::Verifier::new(md, pkey).unwrap();
+        verifier.update(msg).unwrap();
+        verifier.verify(sig).unwrap_or(false)
     }
 
     /// DIGEST_NONE：输入本来就是摘要，不能再哈希一层。
     #[test]
     fn undigest_signs_the_given_digest_without_hashing_again() {
-        let key = p256_key();
+        let key = nist_key(ec::NistCurve::P256);
         let digest = [0x5au8; 32];
-        let mut op = OmmegaEcUndigestSignOperation::new(
-            match &key {
-                Key::P256(k) => k.clone(),
-                _ => unreachable!(),
-            },
-            ec::NistCurve::P256,
-        )
-        .unwrap();
+        let mut op =
+            OmmegaEcUndigestSignOperation::new(nist_material(&key), ec::NistCurve::P256).unwrap();
         op.update(&digest).unwrap();
         let sig = Box::new(op).finish().unwrap();
 
-        let verifier = p256_verifier(&key);
-        let sig = SigP256::from_der(&sig).unwrap();
-        verifier
-            .verify_prehash(&digest, &sig)
-            .unwrap_or_else(|e| panic!("NONEwithECDSA 验签失败（说明又哈希了一层）: {e:?}"));
+        assert!(
+            verify_prehash(&pkey_of(&key, ec::NistCurve::P256), &digest, &sig),
+            "NONEwithECDSA 验签失败（说明又哈希了一层）"
+        );
     }
 
     /// 长摘要（比域宽）：不是错误，取最左边域宽那几字节再签（RFC 6979 bits2int）。
     #[test]
     fn undigest_truncates_input_longer_than_the_field() {
-        let key = p256_key();
+        let key = nist_key(ec::NistCurve::P256);
         let long: Vec<u8> = (0u8..128).collect();
-        let mut op = OmmegaEcUndigestSignOperation::new(
-            match &key {
-                Key::P256(k) => k.clone(),
-                _ => unreachable!(),
-            },
-            ec::NistCurve::P256,
-        )
-        .unwrap();
+        let mut op =
+            OmmegaEcUndigestSignOperation::new(nist_material(&key), ec::NistCurve::P256).unwrap();
         op.update(&long[..64]).unwrap();
         op.update(&long[64..]).expect("128 字节不该报错");
         let sig = Box::new(op).finish().unwrap();
 
-        let verifier = p256_verifier(&key);
-        let sig = SigP256::from_der(&sig).unwrap();
-        verifier
-            .verify_prehash(&long[..32], &sig)
-            .unwrap_or_else(|e| panic!("长摘要应当取左边 32 字节验得过: {e:?}"));
+        assert!(
+            verify_prehash(&pkey_of(&key, ec::NistCurve::P256), &long[..32], &sig),
+            "长摘要应当取左边 32 字节验得过"
+        );
     }
 
     /// 短摘要（比域窄）：左边补 0 再签，不能直接报错。
     #[test]
     fn undigest_pads_a_short_digest_on_the_left() {
-        let key = p256_key();
+        let key = nist_key(ec::NistCurve::P256);
         let short = [0x11u8; 8];
-        let mut op = OmmegaEcUndigestSignOperation::new(
-            match &key {
-                Key::P256(k) => k.clone(),
-                _ => unreachable!(),
-            },
-            ec::NistCurve::P256,
-        )
-        .unwrap();
+        let mut op =
+            OmmegaEcUndigestSignOperation::new(nist_material(&key), ec::NistCurve::P256).unwrap();
         op.update(&short).unwrap();
         let sig = Box::new(op).finish().unwrap();
 
         let mut padded = [0u8; 32];
         padded[24..].copy_from_slice(&short);
-        let verifier = p256_verifier(&key);
-        let sig = SigP256::from_der(&sig).unwrap();
-        verifier
-            .verify_prehash(&padded, &sig)
-            .unwrap_or_else(|e| panic!("短摘要应当左补 0 后验得过: {e:?}"));
+        assert!(
+            verify_prehash(&pkey_of(&key, ec::NistCurve::P256), &padded, &sig),
+            "短摘要应当左补 0 后验得过"
+        );
     }
 
     /// 带摘要的请求：算的必须是请求指定的摘要，不是曲线默认的 SHA-256。
     #[test]
     fn digest_sign_honours_the_requested_digest() {
-        let key = p256_key();
+        let key = nist_key(ec::NistCurve::P256);
         let message = b"ommega digest check";
         let mut op = OmmegaEcDigestSignOperation::new(
-            match &key {
-                Key::P256(k) => k.clone(),
-                _ => unreachable!(),
-            },
+            nist_material(&key),
             ec::NistCurve::P256,
             Digest::Sha384,
         )
@@ -623,11 +620,15 @@ mod signing_tests {
         op.update(message).unwrap();
         let sig = Box::new(op).finish().unwrap();
 
-        let verifier = p256_verifier(&key);
-        let sig = SigP256::from_der(&sig).unwrap();
-        verifier
-            .verify_prehash(&sha2::Sha384::digest(message), &sig)
-            .unwrap_or_else(|e| panic!("SHA384withECDSA 验签失败: {e:?}"));
+        assert!(
+            verify_digest(
+                &pkey_of(&key, ec::NistCurve::P256),
+                openssl::hash::MessageDigest::sha384(),
+                message,
+                &sig
+            ),
+            "SHA384withECDSA 验签失败"
+        );
     }
 
     /// bits2int：P-521 的域是 528 位、阶只有 521 位，多出的 7 位必须右移掉。
@@ -664,28 +665,21 @@ mod signing_tests {
     #[test]
     fn repeated_ecdsa_signatures_differ() {
         let digest = [0x42u8; 32];
-        let key = p256_key();
-        let priv_bytes = nist_priv_bytes(&key).unwrap();
+        let key = nist_key(ec::NistCurve::P256);
         let first = sign_ecdsa_prehashed(&key, ec::NistCurve::P256, &digest).unwrap();
         let second = sign_ecdsa_prehashed(&key, ec::NistCurve::P256, &digest).unwrap();
         assert_ne!(first, second, "P-256 两次签名不该相同");
 
-        // 两份都得能验过（随机 k 不影响正确性）。
-        let verifier = p256_verifier(&key);
+        let pkey = pkey_of(&key, ec::NistCurve::P256);
         for der in [first, second] {
-            let sig = SigP256::from_der(&der).unwrap();
-            verifier
-                .verify_prehash(&digest, &sig)
-                .unwrap_or_else(|e| panic!("随机 k 的签名验不过: {e:?}"));
+            assert!(verify_prehash(&pkey, &digest, &der), "随机 k 的签名验不过");
         }
-        let _ = priv_bytes;
     }
 
     /// P-384 同样是随机 k。
     #[test]
     fn p384_signatures_are_randomized_too() {
-        let sk = p384::SecretKey::random(&mut rand_core::OsRng);
-        let key = Key::P384(ec::NistKey(sk.to_sec1_der().unwrap().to_vec()));
+        let key = nist_key(ec::NistCurve::P384);
         let digest = [0x24u8; 48];
         let first = sign_ecdsa_prehashed(&key, ec::NistCurve::P384, &digest).unwrap();
         let second = sign_ecdsa_prehashed(&key, ec::NistCurve::P384, &digest).unwrap();
@@ -694,35 +688,22 @@ mod signing_tests {
 
     /// P-521：域 528 位、阶 521 位。输入 66 字节（528 位）时，OpenSSL 会按阶位数
     /// 把多出的 7 位右移掉，所以等价于「先 bits2int 再签」。
-    ///
-    /// 这条用 OpenSSL 自己交叉验证（RustCrypto 的 P-521 prehash 对输入长度的处理和
-    /// OpenSSL 不同，拿它验会误判）：
-    /// - 用原始 66 字节验 `sign(digest)` —— 必须过；
-    /// - 用 bits2int 截断后的值验 —— 必须不过，说明截断确实发生了。
     #[test]
     fn p521_signs_the_truncated_digest() {
-        let sk = p521::SecretKey::random(&mut rand_core::OsRng);
-        let key = Key::P521(ec::NistKey(sk.to_sec1_der().unwrap().to_vec()));
+        let key = nist_key(ec::NistCurve::P521);
         let digest = [0x7fu8; 66];
         let der = sign_ecdsa_prehashed(&key, ec::NistCurve::P521, &digest).unwrap();
-
-        let priv_bytes = nist_priv_bytes(&key).unwrap();
-        let pkey = pkey_from_priv(&priv_bytes, ec::NistCurve::P521).unwrap();
-        let verify = |data: &[u8]| -> bool {
-            let mut ctx = openssl::pkey_ctx::PkeyCtx::new(&pkey).unwrap();
-            ctx.verify_init().unwrap();
-            ctx.verify(data, &der).unwrap_or(false)
-        };
+        let pkey = pkey_of(&key, ec::NistCurve::P521);
 
         assert!(
-            verify(&digest),
+            verify_prehash(&pkey, &digest, &der),
             "OpenSSL 应能用原始 66 字节验过自己签的东西"
         );
 
         let z = bits2int(&digest, ec::NistCurve::P521);
         assert_ne!(&z[..], &digest[..], "bits2int 应当真的改了输入");
         assert!(
-            !verify(&z),
+            !verify_prehash(&pkey, &z, &der),
             "截断后的值不该验得过 —— 说明 OpenSSL 内部已经截断过一次"
         );
     }

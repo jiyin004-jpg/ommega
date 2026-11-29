@@ -26,7 +26,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 mysql = { version = "24", default-features = false }
 rand = "0.8"
 base64 = "0.22"
-sha2 = "0.10"
 yasna = "0.5"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
@@ -37,21 +36,10 @@ anyhow = "1"
 # `RSA_generate_key_ex` 只要 ~43ms（AOSP 的 KeyMint TA 也是这条 C 实现）。
 # `vendored` 让 musl 静态构建自带一份 libcrypto，不依赖目标机的系统库。
 openssl = { version = "0.10", features = ["vendored"] }
-# Pure-Rust crypto (no system OpenSSL needed)
-p224 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
-p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8", "ecdh"] }
-p384 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8", "ecdh"] }
-p521 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
-ecdsa = { version = "0.16", features = ["pem", "signing"] }
-rsa = { version = "0.9", features = ["sha2", "pem"] }
 x509-parser = "0.16"
-pem = "3"
-pkcs8 = { version = "0.10", features = ["pem"] }
-digest = "0.10"
+sec1 = { version = "0.8.1", features = ["alloc", "der"] }
 roxmltree = "0.20"
-fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
-md-5 = "0.10"
 qrcode = "0.14"
 # ring-only crypto provider: rustls's default provider is aws-lc-rs, whose
 # C build (aws-lc-sys) does not cross-compile to musl. main.rs already installs

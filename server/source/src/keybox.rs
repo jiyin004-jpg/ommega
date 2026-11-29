@@ -157,7 +157,10 @@ fn count_certificates(pem_chain: &str) -> usize {
 
 /// Public helper: count certificates in a PEM chain (used by the admin UI).
 pub fn cert_count(pem_chain: &str) -> usize {
-    pem::parse_many(pem_chain).map(|v| v.len()).unwrap_or(0)
+    pem_chain
+        .lines()
+        .filter(|line| line.trim() == "-----BEGIN CERTIFICATE-----")
+        .count()
 }
 
 /// 把 PEM 链里的每张证书原样切出来（不重新编码，避免动到证书字节）。

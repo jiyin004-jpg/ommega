@@ -802,12 +802,11 @@ pub async fn admin_soter_attk_upload(
         return *r;
     }
     // 只收 RSA 私钥：SOTER 的签名是 RSA-PSS，EC 签不动。
-    use rsa::pkcs1::DecodeRsaPrivateKey;
-    use rsa::pkcs8::DecodePrivateKey;
     let pem = body.private_key_pem.trim().replace("\r\n", "\n");
-    if rsa::RsaPrivateKey::from_pkcs8_pem(&pem).is_err()
-        && rsa::RsaPrivateKey::from_pkcs1_pem(&pem).is_err()
-    {
+    let is_rsa = openssl::pkey::PKey::private_key_from_pem(pem.as_bytes())
+        .map(|key| key.id() == openssl::pkey::Id::RSA)
+        .unwrap_or(false);
+    if !is_rsa {
         return json_err(
             StatusCode::BAD_REQUEST,
             "not an RSA private key (expect PKCS#8 or PKCS#1 PEM)",

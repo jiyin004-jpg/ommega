@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Implementations of [`kmr_common::crypto`] traits backed by pure-Rust
-//! cryptographic crates (`ring`, RustCrypto), replacing the original
-//! BoringSSL-based implementations.
+//! Implementations of [`kmr_common::crypto`] traits backed by OpenSSL,
+//! replacing the original BoringSSL-based implementations.
 
 extern crate std;
 

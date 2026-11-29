@@ -13,13 +13,17 @@
 
 use std::collections::BTreeMap;
 
-use md5::{Digest, Md5};
+use openssl::hash::{hash, MessageDigest};
 use serde_json::Value;
 
 /// Lowercase MD5 hex digest of a string.
 pub fn md5_hex(s: &str) -> String {
-    let digest = Md5::digest(s.as_bytes());
-    format!("{digest:x}")
+    let digest = hash(MessageDigest::md5(), s.as_bytes()).expect("OpenSSL MD5 failed");
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest.iter() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
 }
 
 /// Render a QR code as an inline SVG `data:` URI, so the front-end can use a

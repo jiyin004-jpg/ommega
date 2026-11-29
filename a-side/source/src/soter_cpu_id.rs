@@ -137,9 +137,9 @@ fn serial() -> Option<String> {
 /// 一台像真机的号：`09000000` + `sha256("ommega-a-side-soter:" + serial)` 前 12 字节。
 /// 跟 payload 的 `soter_local::cpu_id_from` 同一个算法。
 fn local_id_from_serial(serial: &str) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, format!("{SEED}{serial}").as_bytes());
+    let digest = openssl::sha::sha256(format!("{SEED}{serial}").as_bytes());
     let mut out = String::from("09000000");
-    for byte in &digest.as_ref()[..12] {
+    for byte in &digest[..12] {
         out.push_str(&format!("{byte:02x}"));
     }
     out

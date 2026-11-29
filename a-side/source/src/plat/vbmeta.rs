@@ -165,12 +165,10 @@ fn cached_hex_property(name: &'static str) -> Option<[u8; 32]> {
 ///
 /// 用 boot hash 派生稳定的非零值：同机每次一致、跨机不同，仍属同一台机器的根。
 fn derived_boot_key(hash: &[u8; 32]) -> [u8; 32] {
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut ctx = openssl::sha::Sha256::new();
     ctx.update(hash);
     ctx.update(b"ommega/vbmeta-public-key");
-    let mut out = [0u8; 32];
-    out.copy_from_slice(ctx.finish().as_ref());
-    out
+    ctx.finish()
 }
 
 /// 64 位十六进制串 → 32 字节。
@@ -184,12 +182,10 @@ fn decode_hex32(value: &str) -> Option<[u8; 32]> {
 /// 不能用随机数或进程号（每笔请求都会变，检测器一看就知道是编的）。
 fn derived_boot_hash() -> [u8; 32] {
     let stamp = utc_day_stamp();
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut ctx = openssl::sha::Sha256::new();
     ctx.update(b"ommega/vbmeta-hash-fallback");
     ctx.update(stamp.as_bytes());
-    let mut out = [0u8; 32];
-    out.copy_from_slice(ctx.finish().as_ref());
-    out
+    ctx.finish()
 }
 
 /// UTC 的 `YYYYMMDD`（兜底值用天做锚点）。
@@ -598,9 +594,7 @@ fn cached_top_level_vbmeta() -> Result<&'static [u8]> {
 pub fn boot_image_public_key_digest() -> Result<String> {
     let top_level = cached_top_level_vbmeta()?;
     let key = avb_public_key(top_level)?;
-    Ok(hex::encode(
-        ring::digest::digest(&ring::digest::SHA256, key).as_ref(),
-    ))
+    Ok(hex::encode(openssl::sha::sha256(key)))
 }
 
 /// 在 vbmeta 里找 AVB 公钥结构：`num_bits(u32=2048) + n0inv(u32) + modulus(256) + rr(256)`。

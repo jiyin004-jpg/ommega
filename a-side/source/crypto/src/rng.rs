@@ -12,13 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pure-Rust implementation of random number generation (replaces the
-//! BoringSSL-backed one; `ring`'s `SystemRandom` is cryptographically secure).
+//! Random number generation backed by OpenSSL.
 use kmr_common::crypto;
-use ring::rand::SecureRandom as _;
-use std::sync::OnceLock;
 
-/// [`crypto::Rng`] implementation backed by `ring::rand::SystemRandom`.
+/// [`crypto::Rng`] implementation backed by OpenSSL `RAND_bytes`.
 ///
 /// A unit struct so callers can construct it as `OmmegaRng` directly (matching
 /// the original BoringSSL-backed API).
@@ -30,18 +27,12 @@ impl Default for OmmegaRng {
     }
 }
 
-fn rng() -> &'static ring::rand::SystemRandom {
-    static RNG: OnceLock<ring::rand::SystemRandom> = OnceLock::new();
-    RNG.get_or_init(ring::rand::SystemRandom::new)
-}
-
 impl crypto::Rng for OmmegaRng {
     fn add_entropy(&mut self, _data: &[u8]) {
-        // `ring::SystemRandom` is already seeded from the platform CSPRNG; there is
-        // no additional entropy injection API.  This is a no-op, matching the
-        // behaviour of `RAND_seed` which just mixes into the pool.
+        // OpenSSL is already seeded from the platform CSPRNG; keep the same
+        // no-op behaviour as the BoringSSL-backed implementation.
     }
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        rng().fill(dest).unwrap(); // safe: SystemRandom::fill never fails
+        openssl::rand::rand_bytes(dest).expect("OpenSSL RAND_bytes failed");
     }
 }
