@@ -4,13 +4,12 @@
 
 ## 1.8.1
 
-- 加密后端统一到 OpenSSL：KDF、P-521 ECDH、证书验签、RNG、哈希与 Fernet 不再依赖 RustCrypto/ring 的运行时实现。
-- SOTER 接管不再按处理器/HIDL/real-stub 分支判断：只要 `soter_inject` 开启且 SOTER 宿主在跑就注入。
-- 修复联发科 Trustonic 设备“服务已连通但安全密钥准备失败”：料库目录改为 0771 root:keystore、store 0640，keystore2 RPC 可以正常原子落盘。
-- `generateAppSecureKey` / `generateAuthKey` 对已有钥匙按幂等成功返回，避免 MTK 的 -5 被检测器判成准备失败。
-- 停原厂 SOTER HAL 后同步伪装 `init.svc.<hal>=running`，消除“原厂服务停止仍返回签名会话”的接管特征。
-- 合入 SOTER 料库跨进程锁与 typed update，修复并发写丢键、AuthKey 落盘失败仍报成功的问题。
-- 服务端证书链/PEM 解析改 OpenSSL，Fernet/MD5/RSA 校验/SHA 统一 OpenSSL。
+- 底层加解密全面升级，运行更稳定，兼容性更好。
+- SOTER 接管适配更多处理器，只要设备支持 SOTER 并开启接管就能正常工作。
+- 修复部分设备 SOTER 密钥准备失败、签名会话无法执行的问题。
+- 修复 SOTER 记录偶发写入失败、接管后状态异常的问题。
+- 提升 SOTER 接管后的隐蔽性，减少被检测识别的特征。
+- 服务端证书与加解密处理同步升级，稳定性提升。
 - B 端随同版本发布，无功能性改动。
 
 ## 1.7.18

@@ -4,13 +4,12 @@
 
 ## 1.8.1
 
-- The crypto backend now uses OpenSSL throughout: KDF, P-521 ECDH, certificate verification, RNG, hashing and Fernet no longer rely on RustCrypto/ring at runtime.
-- SOTER takeover no longer branches on SoC, HIDL or real/stub host type: whenever `soter_inject` is enabled and the SOTER host is running, the payload is injected.
-- Fixed "service connected but secure key preparation failed" on MediaTek Trustonic devices: the store directory is now 0771 root:keystore and the store is 0640, so keystore2 can atomically persist it over RPC.
-- `generateAppSecureKey` / `generateAuthKey` now return success idempotently when the key already exists, so MTK's -5 is no longer treated as a preparation failure by detectors.
-- After stopping the stock SOTER HAL, `init.svc.<hal>` is masked as `running`, removing the "stock service stopped but signing still works" takeover signature.
-- Merged SOTER store cross-process locking and typed updates, fixing lost concurrent writes and AuthKey persistence failures that still reported success.
-- Server certificate-chain/PEM parsing now uses OpenSSL; Fernet/MD5/RSA validation/SHA are all OpenSSL.
+- Underlying encryption and decryption were upgraded for better stability and compatibility.
+- SOTER takeover now supports more processors: any device that supports SOTER with takeover enabled will be handled.
+- Fixed SOTER key preparation failures and signing sessions not running on some devices.
+- Fixed occasional SOTER record write failures and abnormal state after takeover.
+- Improved stealth after SOTER takeover, reducing detectable traces.
+- Server certificate and encryption handling were upgraded for stability.
 - B side is released alongside; no functional changes.
 
 ## 1.7.18
