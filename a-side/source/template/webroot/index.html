@@ -466,8 +466,33 @@
       width:max-content;max-width:86vw;opacity:0;transition:.22s;pointer-events:none;z-index:99}
   #toast.show{opacity:1;transform:translateX(-50%)}
   #toast.err{background:#8d2b2b}
-  #boot{color:var(--dim);font-size:13px;width:100%;max-width:var(--content);margin:0 auto;
-      padding:calc(var(--safe-top) + 16px) var(--gutter) 16px}
+  /* 启动骨架：品牌行 + 转圈 + 两张卡片的轮廓。等宽高都按真卡片的观感给，
+     换成真页面时不会跳。 */
+  #boot{width:100%;max-width:var(--content);margin:0 auto;overflow-y:auto;
+      padding:calc(var(--safe-top) + 16px) var(--gutter) 16px;color:var(--dim);font-size:13px}
+  /* 初始化失败：骨架收起，只留一行错误（以前是直接 textContent=，会把骨架冲掉）。 */
+  #boot.boot-fail{color:var(--bad);font-size:13px}
+  #boot.boot-fail .boot-skeleton,
+  #boot.boot-fail .boot-line .spinner{display:none}
+  #boot .boot-brand{display:flex;align-items:center;gap:10px;margin-bottom:18px}
+  #boot .boot-line{display:flex;align-items:center;gap:9px;margin-bottom:20px}
+  .spinner{flex:none;width:16px;height:16px;border-radius:50%;
+      border:2px solid var(--line);border-top-color:var(--accent);
+      animation:spin .7s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .sk{display:block;background:var(--surface);border-radius:7px;opacity:.72}
+  .sk-card{border:1px solid var(--line);border-radius:var(--radius-card);
+      background:var(--card-bg) padding-box;padding:clamp(16px,5.1vw,26px);margin-bottom:16px}
+  .sk-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:16px}
+  /* 第一张是「最近活动」那张大卡，比下面那张高一点，换真页面时不至于缩 */
+  .sk-hero .sk-title{height:26px}
+  .sk-kicker{width:96px;height:11px}
+  .sk-badge{width:58px;height:18px;border-radius:999px}
+  .sk-title{width:62%;height:22px;margin-bottom:12px}
+  .sk-line{width:88%;height:12px;margin-bottom:18px}
+  .sk-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+  .sk-metric{height:34px;border-radius:9px}
+  @media (prefers-reduced-motion:reduce){.spinner{animation-duration:2.4s}}
   :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
   input:focus,select:focus{border-color:var(--accent)}
   input::placeholder{color:var(--dim);opacity:1}
@@ -519,7 +544,32 @@
   <symbol id="icon-moon" viewBox="0 0 24 24"><path d="M20.5 15.1A8.8 8.8 0 0 1 8.9 3.5 8.8 8.8 0 1 0 20.5 15.1Z"/></symbol>
 </svg>
 
-<div id="boot" data-i18n="boot" role="status"></div>
+<!-- 启动骨架：HTML 一解析完就能画出来，不用等脚本跑完。
+     init() 里那几笔 exec 是串行的（每次一个 fork），加起来就是肉眼可见的白屏；
+     先把结构和转圈摆出来，数据到了再换成真页面。 -->
+<div id="boot" role="status" aria-live="polite">
+  <div class="boot-brand">
+    <span class="overview-brand-icon" aria-hidden="true"><svg class="icon"><use href="#icon-shield"/></svg></span>
+    <div class="overview-brand-copy">
+      <span class="overview-brand-name">Ommega A</span>
+      <span class="overview-brand-role" data-i18n="overview.brandRole"></span>
+    </div>
+  </div>
+  <div class="boot-line"><span class="spinner" aria-hidden="true"></span><span data-i18n="boot"></span></div>
+  <div class="boot-skeleton" aria-hidden="true">
+    <div class="sk-card sk-hero">
+      <div class="sk-row"><span class="sk sk-kicker"></span><span class="sk sk-badge"></span></div>
+      <span class="sk sk-title"></span>
+      <span class="sk sk-line"></span>
+      <div class="sk-metrics"><span class="sk sk-metric"></span><span class="sk sk-metric"></span></div>
+    </div>
+    <div class="sk-card">
+      <div class="sk-row"><span class="sk sk-kicker"></span><span class="sk sk-badge"></span></div>
+      <span class="sk sk-title"></span>
+      <div class="sk-metrics"><span class="sk sk-metric"></span><span class="sk sk-metric"></span></div>
+    </div>
+  </div>
+</div>
 
 <main class="pages hidden" id="pages">
   <div class="page-track" id="page-track">
@@ -3425,10 +3475,16 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
       }
     } catch (e){}
 
-    var ver = await readFromDisk();
+    /* 这四笔互不依赖（读配置 / 自己的伪装参数 / 证明属性 / StrongBox 实时状态），
+       各是一次 exec 往返。串行 await 等于把这几次 fork 相加，改成并发只要最慢那次。 */
+    var ver = "";
+    await Promise.all([
+      readFromDisk().then(function(v){ ver = v; }, function(){}),
+      loadOwnPatch().catch(function(){}),
+      loadAttestationProps().catch(function(){}),
+      loadStrongboxLive().catch(function(){})
+    ]);
     A_VER = ver;
-    try { await loadOwnPatch(); } catch (e){}
-    try { await loadAttestationProps(); } catch (e){}
 
     var langBtn = document.getElementById("lang");
     langBtn.onclick = openLangMenu;
@@ -3442,7 +3498,6 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
     setT(document.getElementById("toggle-system"), showSystem ? "apps.hideSys" : "apps.showSys");
     document.getElementById("about-ver").textContent = ver;
 
-    await loadStrongboxLive();
     renderRemote(parseKV(curConfText, true));
 
     propsToPatchFields();
@@ -3627,7 +3682,9 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
     refreshAttk().catch(function(){});
     loadApps().catch(function(){});
   } catch (e){
-    document.getElementById("boot").textContent = t("toast.initFail", {msg: e.message});
+    var boot = document.getElementById("boot");
+    boot.className = "boot-fail";
+    boot.textContent = t("toast.initFail", {msg: e.message});
   }
 })();
 
