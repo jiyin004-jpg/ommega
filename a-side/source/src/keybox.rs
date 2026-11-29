@@ -714,7 +714,9 @@ pub fn initialize() -> Result<()> {
             ("keybox-sb-watch", STRONGBOX_KEYBOX_PATH),
         ] {
             // watcher 把回调活到进程结束：move 进去的 'static 引用才算数。
-            match kmr_common::runtime::file_watch::spawn_path_watcher(
+            // 用 including_removal 那个：WebUI 和用户都可能直接删/移走 keybox 文件，
+            // 不监听删除就会一直拿内存里那份旧的，直到进程重启。
+            match kmr_common::runtime::file_watch::spawn_path_watcher_including_removal(
                 label,
                 PathBuf::from(path),
                 move |_trigger| {
