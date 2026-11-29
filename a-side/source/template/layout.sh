@@ -27,7 +27,7 @@ fi
 mkdir -p "$DATA_ROOT/logs" 2>/dev/null
 chown root:keystore "$DATA_ROOT" 2>/dev/null
 chown keystore:keystore "$DATA_ROOT/logs" 2>/dev/null
-chmod 0770 "$DATA_ROOT" 2>/dev/null
+chmod 0771 "$DATA_ROOT" 2>/dev/null
 # logs 用 sticky：owner 是 keystore，root 侧靠属主写；app 域一律走 RPC 落日志，
 # 不靠这个目录的 other 位（父目录 0770，它根本到不了这层）。
 chmod 1777 "$DATA_ROOT/logs" 2>/dev/null
@@ -39,9 +39,10 @@ chcon u:object_r:system_app_data_file:s0 "$DATA_ROOT/logs" 2>/dev/null
 # SOTER 料库（ASK / AuthKey / 墓碑）是几个域一起写的：keystore 域的 payload、
 # hal_soter、system_app 宿主。这个文件一旦被写成 0644，不属同一 uid 的那几家就
 # 只能读不能写，ASK/AuthKey 于是只活在内存里、重启即丢（导出 AuthKey 恒 -6）。
-# 开机正一次，写的那一侧（soter_store）也已经统一落盘 0666。
+# 开机正一次，写的那一侧（soter_store）也已经统一落盘 0640。
 if [ -f "$DATA_ROOT/soter_asks.json" ]; then
-  chmod 0666 "$DATA_ROOT/soter_asks.json" 2>/dev/null
+  chown 1017:1017 "$DATA_ROOT/soter_asks.json" 2>/dev/null
+  chmod 0640 "$DATA_ROOT/soter_asks.json" 2>/dev/null
 fi
 # remote_identity 由 keystore 域（TA）写。主目录的组/other 都不给写，
 # 所以这里预建好文件、属主给 keystore（1017），TA 只改内容不需要目录写权限。

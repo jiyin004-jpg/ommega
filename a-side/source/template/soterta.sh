@@ -358,6 +358,18 @@ launch_daemon() {
   mv -f "$PIDFILE.tmp" "$PIDFILE" 2>/dev/null
 }
 
+# 原厂 HAL 被我们停掉后，`init.svc.<hal>` 会变成 stopped。有的检测器把它当成
+# 「原厂安全服务已停止却还能签名」的接管特征。服务名已经由我们的 TA 占住时，把
+# 这个只读状态伪装成 running；真正的 init 服务生命周期由上面的 ctl.stop/start 管。
+mask_stock_hal_state() {
+  local rp
+  rp=$MODDIR/libs/$(device_abi)/resetprop
+  [ -x "$rp" ] || rp=$(command -v resetprop 2>/dev/null)
+  [ -n "$rp" ] && [ -n "$HAL" ] || return 0
+  "$rp" "init.svc.$HAL" running 2>/dev/null
+  return 0
+}
+
 stop_daemon() {
   pid=$(daemon_pid)
   if [ -n "$pid" ]; then
@@ -396,6 +408,8 @@ take_over() {
     log "stopping stock SOTER HAL"
     setprop ctl.stop "$HAL" 2>/dev/null
     sleep 1
+    # 服务名由我们的 TA 接管后，把 stopped 伪装成 running（见 mask_stock_hal_state）。
+    mask_stock_hal_state
   fi
   if [ -z "$(daemon_pid)" ]; then
     start_daemon
@@ -490,6 +504,9 @@ hold() {
     # 重启 TA）—— 注册稍慢一点就变成每 30 秒重建一次 TA，内存里的 ASK / 签名会话
     # 全丢。现在只认服务名；原厂 running 只记一行，方便以后查。
     log "stock SOTER HAL is running again but our name is intact; leaving it"
+  else
+    # 停了原厂但状态被 init 刷回 stopped：服务名仍是我们的，补一次伪装。
+    mask_stock_hal_state
   fi
   # 服务名和守护都正常，但 TA 实例可能已经换过了（被重新拉起）：那也得重踢。
   kick_host

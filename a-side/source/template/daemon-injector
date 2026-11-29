@@ -243,11 +243,11 @@ sync_log_flag() {
     # 这个目录里可能放着用户自己替换的 soter_attk.pem（本地兜底的签名根），
     # 所以不能让 other 进得来读：属主给 system(1000) 是因为 app 域的 payload
     # 要进来读开关和钥匙。
-    chown 0:1000 "$LOG_FLAG_DIR" 2>/dev/null
-    # 0711：other 只给穿越权，不给列目录权 —— 上面那个 soter_attk.pem（本地兜底
-    # 私钥，0640）还在别的权限保护着，列不出来也读不到；但宿主得能穿过这一层去
-    # 写 logs/，所以 x 必须给。
-    chmod 0711 "$LOG_FLAG_DIR" 2>/dev/null
+    # 组给 keystore：soter_asks.json 的读-改-写由 keystore2 的 maintenance RPC
+    # 执行，它需要在这层目录里建 temp 再 rename。other 仍只给穿越权（x），SOTER
+    # 宿主能进 logs/，但列不了目录、碰不到 store。
+    chown 0:1017 "$LOG_FLAG_DIR" 2>/dev/null
+    chmod 0771 "$LOG_FLAG_DIR" 2>/dev/null
     PERM_SIG=$fix_sig
   fi
   sog_size=$(stat -c %s "$SIGN_OK_FILE" 2>/dev/null)

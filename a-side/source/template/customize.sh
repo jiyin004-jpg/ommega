@@ -283,9 +283,9 @@ fi
 # 装/升级都不能动用户已经配好的东西。
 DATA_ROOT=/data/misc/keystore/ommega
 mkdir -p "$DATA_ROOT/logs" 2>/dev/null
-# 目录 0770：owner（keystore）可读写建文件，别人进不来。app 域不直接读这条路径，
+# 目录 0771：group（keystore）可读写建文件，other 只能穿越。app 域不直接读这条路径，
 # 它要的开关和状态全走 maintenance RPC。
-chmod 0770 "$DATA_ROOT" 2>/dev/null
+chmod 0771 "$DATA_ROOT" 2>/dev/null
 # owner 必须是 keystore：TA 要在这里落 remote_identity、keymint 要 atomic replace
 # config.toml，都得目录可写（main.rs 降权后改不动 owner，只能在 root 这边做）。
 chown root:keystore "$DATA_ROOT" 2>/dev/null
@@ -319,10 +319,15 @@ chmod 0644 "$DATA_ROOT/config" 2>/dev/null
 if [ -f "$DATA_ROOT/injector.toml" ]; then
   chmod 0644 "$DATA_ROOT/injector.toml" 2>/dev/null
 fi
-# 同理：ATTK、ASK、cpu_id、包名表都是 app 域要读的。
-for f in soter_attk.pem soter_asks.json soter_cpu_id uid_packages foreground target.txt log_flag; do
+# ATTK、cpu_id、包名表是 app 域要读的。ASK 料库不走直读：host 里的 payload
+# 通过 maintenance RPC 读，文件只给 keystore 写。
+for f in soter_attk.pem soter_cpu_id uid_packages foreground target.txt log_flag; do
   [ -f "$DATA_ROOT/$f" ] && chmod 0644 "$DATA_ROOT/$f" 2>/dev/null
 done
+if [ -f "$DATA_ROOT/soter_asks.json" ]; then
+  chown 1017:1017 "$DATA_ROOT/soter_asks.json" 2>/dev/null
+  chmod 0640 "$DATA_ROOT/soter_asks.json" 2>/dev/null
+fi
 #
 # keybox 的解压落在模块目录，这里把它们种到数据根 —— 跟面板（webroot）写的是同一份。
 # 以前放 keystore 目录，面板没有那里的写权限，导致面板里换 keybox 永远不生效。

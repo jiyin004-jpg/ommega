@@ -183,7 +183,7 @@ fn replace_store(path: &Path, contents: &[u8]) -> io::Result<()> {
         .open(&temp)?;
     let result = (|| {
         file.write_all(contents)?;
-        file.set_permissions(fs::Permissions::from_mode(0o666))?;
+        file.set_permissions(fs::Permissions::from_mode(0o640))?;
         file.sync_all()?;
         fs::rename(&temp, path)
     })();

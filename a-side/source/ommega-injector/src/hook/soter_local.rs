@@ -909,9 +909,9 @@ fn answer_inner(call: &soter::SoterCall) -> Option<Answer> {
                 None => None,
             }
         }
-        // generateAskKeyPair(uid)：高通每次重铸回 0；MTK 已有则回 -5。
-        // MTK 只在本会话建过/碰过（`ask_built`）后才回 -5，否则应用会「问→没有→建→-5→删」锁死。
-        // counter 不能重置 —— 回退会被 App 当重放。
+        // generateAskKeyPair(uid)：已有 ASK 按幂等成功返回。
+        // 有的 App/检测器把 MTK 的 -5 当成准备失败；本地后端已经能导出同一把 ASK，
+        // 继续回 -5 只会让它删掉重建。counter 不能重置 —— 回退会被 App 当重放。
         5 => {
             let uid = call.uid?;
             if platform().generate_rotates {
@@ -930,7 +930,7 @@ fn answer_inner(call: &soter::SoterCall) -> Option<Answer> {
                 .map(|set| set.contains(&uid))
                 .unwrap_or(false);
             if built && ask_exists(state, uid) {
-                return Some(Answer::Code(NOT_FOUND));
+                return Some(Answer::Code(OK));
             }
             ask_for(state, uid)?;
             if let Ok(mut set) = state.ask_built.lock() {
@@ -938,12 +938,13 @@ fn answer_inner(call: &soter::SoterCall) -> Option<Answer> {
             }
             Some(Answer::Code(OK))
         }
-        // generateAuthKeyPair(uid, alias) —— 高通重铸回 0；MTK 已存在时回 -5。
+        // generateAuthKeyPair(uid, alias) —— 已有 AuthKey 也按幂等成功返回。
+        // 同 ASK：检测器把 -5 当准备失败，而本地已经能导出/签名，不应再报错。
         7 => {
             let (uid, alias) = (call.uid?, call.alias.as_deref()?);
             let replace = platform().generate_rotates;
             if !replace && auth_key(uid, alias).is_some() {
-                return Some(Answer::Code(NOT_FOUND));
+                return Some(Answer::Code(OK));
             }
             let pem = Key::generate()
                 .and_then(|key| key.private.private_key_to_pem_pkcs8().ok())
@@ -958,8 +959,7 @@ fn answer_inner(call: &soter::SoterCall) -> Option<Answer> {
                 replace,
             };
             let code = match update_ask_store(&change) {
-                Some(true) => OK,
-                Some(false) => NOT_FOUND,
+                Some(true) | Some(false) => OK,
                 None => AUTH_KEY_NOT_READY,
             };
             Some(Answer::Code(code))
