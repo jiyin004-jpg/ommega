@@ -79,11 +79,11 @@ fn binder_fd_close_and_replacement_serialize_with_ioctl() {
     assert!(!binder_fd_token_is_current(original));
 
     let after_close = binder_fd_token(fd);
-    unsafe { *libc::__errno() = libc::EIO };
+    crate::errno::set(libc::EIO);
     assert_eq!(
         unsafe {
             duplicate_binder_fd_with_lifecycle(fd + 1, Some(fd), || {
-                *libc::__errno() = libc::EPERM;
+                crate::errno::set(libc::EPERM);
                 -1
             })
         },

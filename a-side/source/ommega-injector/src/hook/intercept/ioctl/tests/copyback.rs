@@ -58,7 +58,7 @@ unsafe extern "C" fn write_error_resets_accumulated_read_ioctl(
     assert!(bwr.read_consumed > 0);
     bwr.write_consumed = 0;
     bwr.read_consumed = 0;
-    *libc::__errno() = libc::EINTR;
+    crate::errno::set(libc::EINTR);
     -1
 }
 
@@ -143,7 +143,7 @@ fn read_buffer_copyback_efault_does_not_replay_ioctl() {
     OLD_IOCTL.store(previous, Ordering::SeqCst);
     unsafe { libc::munmap(read_page, page_size) };
     reset_binder_fd_for_test(fd);
-    unsafe { *libc::__errno() = 0 };
+    crate::errno::set(0);
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn binder_write_read_copyback_efault_does_not_replay_ioctl() {
     OLD_IOCTL.store(previous, Ordering::SeqCst);
     unsafe { libc::munmap(bwr_page, page_size) };
     reset_binder_fd_for_test(fd);
-    unsafe { *libc::__errno() = 0 };
+    crate::errno::set(0);
 }
 
 #[test]
@@ -282,7 +282,7 @@ fn invalid_driver_consumption_poison_connection_without_replaying_ioctl() {
     );
 
     OLD_IOCTL.store(previous, Ordering::SeqCst);
-    unsafe { *libc::__errno() = 0 };
+    crate::errno::set(0);
 }
 
 #[test]
@@ -325,5 +325,5 @@ fn write_error_preserves_kernel_read_consumed_reset() {
 
     OLD_IOCTL.store(previous, Ordering::SeqCst);
     reset_binder_fd_for_test(fd);
-    unsafe { *libc::__errno() = 0 };
+    crate::errno::set(0);
 }

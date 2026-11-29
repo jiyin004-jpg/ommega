@@ -7,7 +7,7 @@ static INTERLEAVED_REPLY_IOCTL_CALLS: AtomicUsize = AtomicUsize::new(0);
 unsafe extern "C" fn fail_reply_ioctl(_fd: c_int, _request: c_int, arg: *mut c_void) -> c_int {
     let bwr = &mut *(arg as *mut binder_write_read);
     bwr.write_consumed = 0;
-    *libc::__errno() = libc::EIO;
+    crate::errno::set(libc::EIO);
     -1
 }
 
@@ -21,7 +21,7 @@ unsafe extern "C" fn retry_host_reply_ioctl(_fd: c_int, request: c_int, arg: *mu
         }
         1 => {
             bwr.write_consumed = size_of::<u32>() + size_of::<binder_transaction_data>();
-            *libc::__errno() = libc::EIO;
+            crate::errno::set(libc::EIO);
             -1
         }
         _ => {
@@ -42,7 +42,7 @@ unsafe extern "C" fn partial_eintr_host_write_ioctl(
     if HOST_IOCTL_CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
         assert_eq!(bwr.write_consumed, 0);
         bwr.write_consumed = command_size;
-        *libc::__errno() = libc::EINTR;
+        crate::errno::set(libc::EINTR);
         -1
     } else {
         assert_eq!(bwr.write_consumed, 0);
@@ -156,7 +156,7 @@ fn fatal_zero_progress_host_reply_aborts_its_prepared_frame() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
-    unsafe { *libc::__errno() = 0 };
+    crate::errno::set(0);
 }
 
 #[test]
@@ -233,7 +233,7 @@ fn fatal_partial_host_reply_commits_prefix_and_aborts_suffix() {
     OLD_IOCTL.store(previous, Ordering::SeqCst);
     reset_pending_reply_frames_for_test(connection, 0);
     drain_transaction_completions(fd);
-    unsafe { *libc::__errno() = 0 };
+    crate::errno::set(0);
 }
 
 #[test]
@@ -408,7 +408,7 @@ fn fatal_partial_write_retains_unconsumed_operation_acquire() {
     drain_transaction_completions(fd);
     OLD_IOCTL.store(previous, Ordering::SeqCst);
     reset_binder_fd_for_test(fd);
-    unsafe { *libc::__errno() = 0 };
+    crate::errno::set(0);
 }
 
 #[test]
@@ -471,5 +471,5 @@ fn partial_eintr_retry_registers_each_host_transaction_once() {
 
     OLD_IOCTL.store(previous, Ordering::SeqCst);
     drain_transaction_completions(fd);
-    unsafe { *libc::__errno() = 0 };
+    crate::errno::set(0);
 }

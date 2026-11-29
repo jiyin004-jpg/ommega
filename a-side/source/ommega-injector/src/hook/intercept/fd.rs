@@ -17,15 +17,13 @@ pub(super) struct BinderFdLifecycle {
 
 impl Drop for BinderFdLifecycle {
     fn drop(&mut self) {
-        let error = unsafe { *libc::__errno() };
+        let error = crate::errno::get();
         if let Some(&fd) = self.pinned_fd.get() {
             unsafe {
                 libc::syscall(libc::SYS_close, fd);
             }
         }
-        unsafe {
-            *libc::__errno() = error;
-        }
+        crate::errno::set(error);
     }
 }
 
@@ -302,7 +300,7 @@ where
     let mut registry = binder_fd_registry();
     let lifecycle = registry.by_fd.get(&fd).cloned();
     let result = close();
-    let error = *libc::__errno();
+    let error = crate::errno::get();
     let retired = lifecycle.and_then(|lifecycle| {
         registry.by_fd.remove(&fd);
         retire_unaliased_lifecycle(&mut registry, &lifecycle).then_some(lifecycle.connection)
@@ -310,7 +308,7 @@ where
     let signals = registry.unlock();
     forget_current_thread_binder_fd(fd, retired);
     drop(signals);
-    *libc::__errno() = error;
+    crate::errno::set(error);
     result
 }
 
@@ -323,7 +321,7 @@ where
     F: FnOnce() -> c_int,
 {
     unsafe fn is_binder_driver_fd(fd: c_int) -> bool {
-        let saved_errno = *libc::__errno();
+        let saved_errno = crate::errno::get();
         let mut stat: libc::stat = std::mem::zeroed();
         // st_mode/S_IFMT/S_IFCHR are u16 on some ABIs and u32 on others; go
         // through mode_t so this compiles for every Android target.  fstat runs
@@ -339,7 +337,7 @@ where
                 BINDER_VERSION as libc::c_ulong,
                 &mut version,
             ) == 0;
-        *libc::__errno() = saved_errno;
+        crate::errno::set(saved_errno);
         is_binder
     }
 
@@ -351,7 +349,7 @@ where
         is_binder_driver_fd(old_fd).then(|| ensure_binder_fd_lifecycle(&mut registry, old_fd))
     });
     let result = duplicate();
-    let error = *libc::__errno();
+    let error = crate::errno::get();
     let destination = new_fd.unwrap_or(result);
     let retired = (result >= 0)
         .then(|| {
@@ -369,7 +367,7 @@ where
         forget_current_thread_binder_fd(destination, retired);
     }
     drop(signals);
-    *libc::__errno() = error;
+    crate::errno::set(error);
     result
 }
 
@@ -403,7 +401,7 @@ impl BinderIoctlGuard {
             };
             #[cfg(not(test))]
             if raw_pin < 0 {
-                return Err(unsafe { *libc::__errno() });
+                return Err(crate::errno::get());
             }
             // Mock-ioctl tests use synthetic fd numbers; real-fd tests still exercise the pin.
             if raw_pin < 0 {
@@ -432,7 +430,7 @@ impl BinderIoctlGuard {
 
 impl Drop for BinderIoctlGuard {
     fn drop(&mut self) {
-        let error = unsafe { *libc::__errno() };
+        let error = crate::errno::get();
         let mut registry = binder_fd_registry();
         let mut state = self
             .lifecycle
@@ -449,9 +447,7 @@ impl Drop for BinderIoctlGuard {
         if let Some(connection) = retired {
             retire_binder_connection_publications(connection);
         }
-        unsafe {
-            *libc::__errno() = error;
-        }
+        crate::errno::set(error);
     }
 }
 

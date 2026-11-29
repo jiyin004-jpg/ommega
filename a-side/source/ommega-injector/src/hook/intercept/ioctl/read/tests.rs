@@ -21,7 +21,7 @@ unsafe extern "C" fn node_query_ioctl(_fd: c_int, request: c_int, arg: *mut c_vo
             0
         }
         Err(error) => {
-            *libc::__errno() = error;
+            crate::errno::set(error);
             -1
         }
     }

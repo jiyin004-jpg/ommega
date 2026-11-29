@@ -47,7 +47,7 @@ pub(in crate::hook) unsafe fn new_ioctl(fd: c_int, request: c_int, arg: *mut c_v
         Ok(token) => token,
         Err(_) => {
             cleanup_retired_current_thread_connections();
-            *libc::__errno() = libc::EBADF;
+            crate::errno::set(libc::EBADF);
             return -1;
         }
     };
@@ -56,7 +56,7 @@ pub(in crate::hook) unsafe fn new_ioctl(fd: c_int, request: c_int, arg: *mut c_v
         Ok(guard) => guard,
         Err(error) => {
             forget_current_thread_binder_fd(fd, None);
-            *libc::__errno() = error;
+            crate::errno::set(error);
             return -1;
         }
     };
@@ -69,7 +69,7 @@ pub(in crate::hook) unsafe fn new_ioctl(fd: c_int, request: c_int, arg: *mut c_v
         return old_ioctl_fn(binder_ioctl_guard.fd(), request, arg);
     };
     let fail_before_ioctl = |error| {
-        *libc::__errno() = error;
+        crate::errno::set(error);
         -1
     };
     let original_write_buffer = bwr.write_buffer;
@@ -151,7 +151,7 @@ pub(in crate::hook) unsafe fn new_ioctl(fd: c_int, request: c_int, arg: *mut c_v
         request,
         (&mut bwr as *mut binder_write_read).cast(),
     );
-    let ioctl_errno = *libc::__errno();
+    let ioctl_errno = crate::errno::get();
     let ioctl_error = (ret < 0).then_some(ioctl_errno);
     let driver_write_consumed = bwr.write_consumed;
     let driver_read_consumed = bwr.read_consumed;
@@ -181,7 +181,7 @@ pub(in crate::hook) unsafe fn new_ioctl(fd: c_int, request: c_int, arg: *mut c_v
             .lock()
             .expect("binder fd lifecycle poisoned")
             .protocol_error = true;
-        *libc::__errno() = libc::EPROTO;
+        crate::errno::set(libc::EPROTO);
         return -1;
     }
     bwr.write_size = original_write_size;
@@ -317,12 +317,12 @@ pub(in crate::hook) unsafe fn new_ioctl(fd: c_int, request: c_int, arg: *mut c_v
                 },
             );
         });
-        *libc::__errno() = libc::EFAULT;
+        crate::errno::set(libc::EFAULT);
         return -1;
     }
     read_effects.commit();
     complete_inbound_free_buffers(connection, &freed_inbound_shadows, driver_consumed);
-    *libc::__errno() = ioctl_errno;
+    crate::errno::set(ioctl_errno);
     ret
 }
 

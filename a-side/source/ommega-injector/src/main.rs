@@ -4,6 +4,7 @@ use log::{debug, error, info, warn, LevelFilter};
 use nix::unistd::Pid;
 
 pub mod config;
+pub mod errno;
 pub mod filter;
 pub mod forward;
 pub mod hide;

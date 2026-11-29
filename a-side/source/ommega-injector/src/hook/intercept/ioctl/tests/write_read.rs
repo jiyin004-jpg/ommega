@@ -5,7 +5,7 @@ static EFAULT_IOCTL_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "C" fn efault_ioctl(_fd: c_int, _request: c_int, _arg: *mut c_void) -> c_int {
     EFAULT_IOCTL_CALLS.fetch_add(1, Ordering::SeqCst);
-    *libc::__errno() = libc::EFAULT;
+    crate::errno::set(libc::EFAULT);
     -1
 }
 
@@ -74,7 +74,7 @@ fn invalid_binder_write_read_input_returns_efault_without_crashing() {
 
     OLD_IOCTL.store(previous, Ordering::SeqCst);
     reset_binder_fd_for_test(91);
-    unsafe { *libc::__errno() = 0 };
+    crate::errno::set(0);
 }
 
 #[test]
@@ -136,7 +136,7 @@ fn unsafe_reply_parcels_and_partial_commands_are_not_claimed() {
     OLD_IOCTL.store(previous, Ordering::SeqCst);
     reset_pending_reply_frames_for_test(connection, 0);
     reset_binder_fd_for_test(fd);
-    unsafe { *libc::__errno() = 0 };
+    crate::errno::set(0);
 }
 
 static DRIVER_SEEN_WRITE_SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -212,5 +212,5 @@ fn dropped_free_buffer_bytes_are_acknowledged_to_the_host() {
 
     OLD_IOCTL.store(previous, Ordering::SeqCst);
     reset_binder_fd_for_test(fd);
-    unsafe { *libc::__errno() = 0 };
+    crate::errno::set(0);
 }

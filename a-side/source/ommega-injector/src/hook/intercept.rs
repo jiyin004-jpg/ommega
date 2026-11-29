@@ -268,7 +268,7 @@ fn retry_pending_ioctl_copyback(
         PENDING_IOCTL_COPYBACKS.with(|slot| {
             slot.borrow_mut().insert(connection, pending);
         });
-        unsafe { *libc::__errno() = libc::EBUSY };
+        crate::errno::set(libc::EBUSY);
         return Some(-1);
     }
 
@@ -283,7 +283,7 @@ fn retry_pending_ioctl_copyback(
         PENDING_IOCTL_COPYBACKS.with(|slot| {
             slot.borrow_mut().insert(connection, pending);
         });
-        unsafe { *libc::__errno() = libc::EFAULT };
+        crate::errno::set(libc::EFAULT);
         return Some(-1);
     }
 
@@ -323,12 +323,12 @@ fn retry_pending_ioctl_copyback(
         PENDING_IOCTL_COPYBACKS.with(|slot| {
             slot.borrow_mut().insert(connection, pending);
         });
-        unsafe { *libc::__errno() = libc::EFAULT };
+        crate::errno::set(libc::EFAULT);
         return Some(-1);
     }
 
     pending.read_effects.commit();
-    unsafe { *libc::__errno() = pending.errno };
+    crate::errno::set(pending.errno);
     Some(pending.ret)
 }
 
