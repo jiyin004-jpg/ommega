@@ -7,6 +7,15 @@ static MIRROR_RECOVERY_WORKER: OnceLock<Result<std::sync::mpsc::SyncSender<()>, 
 
 const MAX_PENDING_MIRROR_REPLAYS: usize = 64;
 const MIRROR_RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// 走 ommega 的那笔调用等正在进行的 mirror 补发最多等多久，等不到再退回 fail-closed。
+///
+/// 补发是一次本地 RPC，通常几毫秒就完；可只要赶在 worker 正补发那一刻，旧的判据会
+/// 立刻把整笔调用拒掉，于是一笔例行的 `addAuthToken` / 锁屏状态通知就变成某个 App
+/// 眼前实打实的 `SYSTEM_ERROR`（指纹门控的解密最容易中招）。等着既保住了“补发先于
+/// 服务这通调用”的顺序，又挪掉了这笔假失败。
+const MIRROR_RECOVERY_WAIT_LIMIT: Duration = Duration::from_secs(2);
+/// 等待期间轮询补发队列的间隔。
+const MIRROR_RECOVERY_WAIT_STEP: Duration = Duration::from_millis(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MirrorStateKind {
@@ -191,6 +200,25 @@ pub(super) fn reset_mirror_state_for_tests() {
     *state = MirrorRecoveryState::default();
 }
 
+#[cfg(test)]
+pub(super) fn set_lane_draining(kind: MirrorStateKind, draining: bool) {
+    let mut state = MIRROR_RECOVERY_STATE
+        .lock()
+        .expect("mirror recovery state poisoned");
+    state.lane_mut(kind).draining = draining;
+}
+
+/// 替身 worker 的“补发完成”：把一条车道上的在途标记和排队都清掉。
+#[cfg(test)]
+pub(super) fn drain_lane_for_tests(kind: MirrorStateKind) {
+    let mut state = MIRROR_RECOVERY_STATE
+        .lock()
+        .expect("mirror recovery state poisoned");
+    let lane = state.lane_mut(kind);
+    lane.draining = false;
+    lane.pending.clear();
+}
+
 fn remove_reserved_mirror_update(
     state: &mut MirrorRecoveryState,
     kind: MirrorStateKind,
@@ -315,21 +343,52 @@ impl Drop for MirrorUpdateReservation {
 }
 
 pub(super) fn ensure_mirror_state_recovered() -> anyhow::Result<()> {
-    let state = MIRROR_RECOVERY_STATE
-        .lock()
-        .expect("mirror recovery state poisoned");
-    if state.authorization.poisoned || state.maintenance.poisoned {
-        anyhow::bail!("ommega mirror recovery is poisoned by a non-retryable failure");
+    ensure_mirror_state_recovered_with(MIRROR_RECOVERY_WAIT_LIMIT)
+}
+
+/// 等到没有在途或排队的 mirror 补发为止，最多等 `wait_limit`。
+///
+/// `poisoned` 的车道保持原来的 fail-closed：一条 FailClosed 事件丢了 System 的答复，
+/// 在进程重启之前任何重试都不可信。`draining` 和 pending 是瞬态的，所以这里叫醒补发
+/// worker 等它，而不是当场把调用拒掉。`wait_limit` 到点后仍然返回旧的 busy / pending
+/// 错误，卡住的 worker 就退化成原来那种行为，不会把调用方永远挂住。
+fn ensure_mirror_state_recovered_with(wait_limit: Duration) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let deadline = started + wait_limit;
+    let mut waited = false;
+    loop {
+        let draining = {
+            let state = MIRROR_RECOVERY_STATE
+                .lock()
+                .expect("mirror recovery state poisoned");
+            if state.authorization.poisoned || state.maintenance.poisoned {
+                anyhow::bail!("ommega mirror recovery is poisoned by a non-retryable failure");
+            }
+            if !state.authorization.draining
+                && !state.maintenance.draining
+                && state.pending_len() == 0
+            {
+                if waited {
+                    debug!(
+                        "event=mirror recovery drained after {}ms; serving the ommega call",
+                        started.elapsed().as_millis()
+                    );
+                }
+                return Ok(());
+            }
+            state.authorization.draining || state.maintenance.draining
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            if draining {
+                anyhow::bail!("ommega mirror recovery is busy");
+            }
+            anyhow::bail!("ommega mirror recovery is pending");
+        }
+        waited = true;
+        wake_mirror_recovery_worker();
+        std::thread::sleep(MIRROR_RECOVERY_WAIT_STEP.min(deadline - now));
     }
-    if state.authorization.draining || state.maintenance.draining {
-        anyhow::bail!("ommega mirror recovery is busy");
-    }
-    if state.pending_len() == 0 {
-        return Ok(());
-    }
-    drop(state);
-    wake_mirror_recovery_worker();
-    anyhow::bail!("ommega mirror recovery is pending")
 }
 
 fn recover_mirror_state_with(

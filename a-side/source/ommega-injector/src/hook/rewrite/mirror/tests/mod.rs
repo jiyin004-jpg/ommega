@@ -281,3 +281,88 @@ fn mirror_business_error_drops_event_and_keeps_routes_open() {
     assert!(!mirror_state_dirty(MirrorStateKind::Maintenance));
     assert!(ensure_mirror_state_recovered().is_ok());
 }
+
+/// 有 worker 正在补发时，调用要等它排空再放行，而不是立刻报 busy。
+#[test]
+fn a_busy_recovery_is_waited_out_then_served() {
+    let _guard = route_state_test_guard();
+    let caller = CallerInfo {
+        uid: 1000,
+        sid: "u:r:keystore:s0".into(),
+        pid: 2000,
+    };
+    reserve_mirror_update(MirrorStateKind::Authorization)
+        .expect("authorization update should reserve")
+        .enqueue(MirrorReplayEvent::Authorization {
+            request: ParsedAuthorizationRequest::OnUserStorageLocked { user_id: 10 },
+            caller,
+        })
+        .expect("queued event should publish");
+    set_lane_draining(MirrorStateKind::Authorization, true);
+
+    let drainer = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(50));
+        drain_lane_for_tests(MirrorStateKind::Authorization);
+    });
+
+    let started = Instant::now();
+    assert!(
+        ensure_mirror_state_recovered_with(Duration::from_secs(2)).is_ok(),
+        "补发排空之后这笔调用应被放行"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(40),
+        "放行前确实等过补发，而不是一看到 draining 就拒"
+    );
+    drainer.join().expect("drainer thread should finish");
+}
+
+/// 补发一直没进展时，等满上限后退回旧的 busy，不能把调用方永远挂住。
+#[test]
+fn a_stuck_busy_recovery_still_reports_busy_after_the_wait_limit() {
+    let _guard = route_state_test_guard();
+    set_lane_draining(MirrorStateKind::Maintenance, true);
+    let error = ensure_mirror_state_recovered_with(Duration::from_millis(20))
+        .expect_err("等满上限仍忙就得报错");
+    assert!(
+        error.to_string().contains("busy"),
+        "超时后的错误要还是原来那句 busy: {error}"
+    );
+}
+
+/// 队列里有待补发事件、worker 一直不动：等满上限后报 pending。
+#[test]
+fn a_pending_recovery_without_progress_reports_pending_after_the_wait_limit() {
+    let _guard = route_state_test_guard();
+    // 只留下“已预约但还没拿到 System 答复”的占位：worker 拿它没办法，排队也不会消失。
+    let _reservation = reserve_mirror_update(MirrorStateKind::Authorization)
+        .expect("authorization update should reserve");
+
+    let error = ensure_mirror_state_recovered_with(Duration::from_millis(20))
+        .expect_err("没有进展时等满上限要报错");
+    assert!(
+        error.to_string().contains("pending"),
+        "这条应报 pending 而不是 busy: {error}"
+    );
+}
+
+/// poisoned 是终态：不等待，立刻按 fail-closed 拒绝。
+#[test]
+fn a_poisoned_recovery_fails_closed_without_waiting() {
+    let _guard = route_state_test_guard();
+    drop(
+        reserve_mirror_update(MirrorStateKind::Authorization)
+            .expect("lost authorization update should reserve"),
+    );
+    let started = Instant::now();
+    let error =
+        ensure_mirror_state_recovered_with(Duration::from_secs(2)).expect_err("poisoned 必须拒绝");
+    assert!(
+        error.to_string().contains("poisoned"),
+        "错误要指明是 poisoned: {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "poisoned 不该等满整个上限"
+    );
+}
