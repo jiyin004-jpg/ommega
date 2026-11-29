@@ -908,8 +908,11 @@ trap 'release_lock' EXIT INT TERM HUP
 # getprop 没问题）落成文件，包那侧只 stat。post-fs-data 每次开机先删掉。
 BOOT_DONE_OUT=/data/misc/keystore/ommega/boot_done
 boot_done_written=0
-# StrongBox HAL 收敛的拍数（首拍必跑，见主循环开头）。
+# StrongBox HAL 收敛：首拍必跑，之后平时每 150 秒一次；卡在等解锁时每拍
+# 只看一次 getprop，解锁瞬间就收敛（见主循环开头）。
 shbal_tick=0
+sbhal_waiting=0
+sbhal_last_at=0
 
 sync_soter_host_state
 while true; do
@@ -917,7 +920,47 @@ while true; do
   # (/data/misc/keystore/ommega/); the webroot UI writes them through the
   # ommegadata symlink, so no copy/sync is needed here.
 
-  # 先确保 keymint 守护在（它挂了的话，下面所有注入都白做）。
+  # StrongBox HAL 隔离放在整个循环的第一件事：以前排在靠后，前面任何一条
+  # continue（prepare_injector 失败、重新注入等等）都会把它跳过，表现就是
+  # 「开了开关、重启了也不停」。
+  #
+  # 分两种状态，别用定时轮询去猜解锁时机：
+  #
+  #  1) 平时（没在等解锁）：首拍跑一次，之后每 150 秒一次 —— 这个函数常态只是
+  #     stat 一个状态文件，没必要勤跑。
+  #  2) 卡在 waiting_unlock：每拍只做一次 `getprop`（一个 fork，微秒级），
+  #     一变成 true 立刻跑完整收敛。这样「解锁 → 停机」最多差一拍。
+  #     以前按固定间隔重试，解锁那一刻若刚好错过相位就要多等一整个周期
+  #     —— 实测解锁在 t=26s、拖到 t=50s 才停，中间白等 24 秒。
+  #
+  # 时间用 /proc/uptime 的整数部分（内核单调时钟，read 是内建命令，零 fork）；
+  # 不用 `date`，这台机器的系统时间会跳。
+  if [ "$sbhal_waiting" = "1" ]; then
+    if [ "$(getprop sys.user.0.ce_available 2>/dev/null)" = "true" ]; then
+      sbhal_converge
+      case "$(sbhal_state_get status)" in
+        waiting_unlock) sbhal_waiting=1 ;;
+        *) sbhal_waiting=0 ;;
+      esac
+    fi
+  else
+    read -r sbhal_up _ _ 2>/dev/null < /proc/uptime
+    sbhal_now=${sbhal_up%%.*}
+    case "$sbhal_now" in ''|*[!0-9]*) sbhal_now=0 ;; esac
+    if [ "$shbal_tick" -eq 0 ] \
+       || [ "$sbhal_now" -le 0 ] \
+       || [ $((sbhal_now - sbhal_last_at)) -ge 150 ]; then
+      sbhal_last_at=$sbhal_now
+      sbhal_converge
+      case "$(sbhal_state_get status)" in
+        waiting_unlock) sbhal_waiting=1; sbhal_last_at=0 ;;
+        *) sbhal_waiting=0 ;;
+      esac
+    fi
+  fi
+  shbal_tick=$((shbal_tick + 1))
+
+  # 再确保 keymint 守护在（它挂了的话，下面所有注入都白做）。
   ensure_keymint_daemon
 
   if [ "$boot_done_written" != "1" ] && [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
@@ -926,15 +969,6 @@ while true; do
 
   LOG_ON=0
   debug_logging_enabled && LOG_ON=1
-
-  # StrongBox HAL 隔离放在循环最前面：它以前排在靠后，前面任何一条 continue
-  # （prepare_injector 失败、重新注入等等）都会把它跳过，表现就是「开了开关、
-  # 重启了也不停」。首拍无条件跑一次，之后每 30 拍（约 2.5 分钟）一次 ——
-  # 这个函数的常态是 stat 一个状态文件就返回，节流只为别每拍 fork getprop。
-  if [ "$shbal_tick" -eq 0 ] || [ $((shbal_tick % 30)) -eq 0 ]; then
-    sbhal_converge
-  fi
-  shbal_tick=$((shbal_tick + 1))
 
   # 开关每拍只读一次。开/关切换时立刻做完整动作，之后按这个意图维持：
   # 开着就一直维持 HAL 接管 + 宿主注入；关掉就归还原厂 HAL，并把已注入的宿主换掉。
