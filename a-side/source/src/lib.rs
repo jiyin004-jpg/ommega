@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{ffi::CString, os::unix::fs::PermissionsExt, path::Path};
 
-use kmr_common::consts::{KEYSTORE_GID, KEYSTORE_UID};
+use kmr_common::consts::{AID_INET, KEYSTORE_GID, KEYSTORE_UID};
 use kmr_common::rpc;
 use kmr_common::selinux::{clear_sockcreate_con, set_sockcreate_con};
 use log::{debug, error, info, warn, LevelFilter};
@@ -399,10 +399,21 @@ fn create_rpc_server(bind: RpcBind) -> Result<Arc<RpcServer>> {
     Ok(server)
 }
 
+/// 降权之后要保留的补充组。netd 的 DNS 只放行 inet 组成员，降权后中继客户端建连
+/// 拿不到解析结果（IP 直连能通、域名全挂）就是少了这一个。
+fn keystore_supplementary_groups() -> [libc::gid_t; 1] {
+    [AID_INET as libc::gid_t]
+}
+
 /// 降到 keystore uid 跑。
 /// 不能改用 system(1000)：那样 HAL 打不开数据库，载荷也连不上 rpc.sock。
 fn set_keystore_identity() -> Result<()> {
-    let failed = unsafe { libc::setgid(KEYSTORE_GID) != 0 || libc::setuid(KEYSTORE_UID) != 0 };
+    let supplementary_groups = keystore_supplementary_groups();
+    let failed = unsafe {
+        libc::setgroups(supplementary_groups.len(), supplementary_groups.as_ptr()) != 0
+            || libc::setgid(KEYSTORE_GID) != 0
+            || libc::setuid(KEYSTORE_UID) != 0
+    };
     if failed {
         return Err(std::io::Error::last_os_error()).context("failed to enter keystore uid/gid");
     }

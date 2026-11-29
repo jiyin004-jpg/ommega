@@ -10,6 +10,8 @@ pub const AIDL_GET_INTERFACE_VERSION_TRANSACTION: u32 = 0x00ff_ffff;
 pub const AID_ROOT: u32 = 0;
 pub const AID_SYSTEM: u32 = 1000;
 pub const AID_KEYSTORE: u32 = 1017;
+/// netd 的 DNS 解析只认 inet 组成员：降权到 keystore 之后中继那几笔网络请求要靠它。
+pub const AID_INET: u32 = 3003;
 pub const AID_APP_START: u32 = 10_000;
 pub const AID_USER_OFFSET: u32 = 100_000;
 pub const KEYSTORE_UID: libc::uid_t = AID_KEYSTORE as libc::uid_t;
