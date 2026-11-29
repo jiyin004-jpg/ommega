@@ -211,16 +211,25 @@ jobs:
           restore-keys: |
             cargo-rel-${{ runner.os }}-server-
 
-      - name: 编服务端
+      - name: 编服务端（Linux musl）
+        if: matrix.triple != ''
         working-directory: server/source
         shell: bash
         run: |
           set -euo pipefail
-          if [ -n "${{ matrix.triple }}" ]; then
-            cargo build --release --target "${{ matrix.triple }}"
-          else
-            cargo build --release
-          fi
+          cargo build --release --target "${{ matrix.triple }}"
+
+      # Windows 默认的 Git Bash 里，`perl` 是 MSYS2 那份，缺
+      # Locale::Maketext::Simple，openssl-src 的 Configure 会直接报
+      # `Can't locate Locale/Maketext/Simple.pm`。显式改用 runner 自带的
+      # Strawberry Perl；nasm 不存在时 openssl-src 会自己加 no-asm。
+      - name: 编服务端（Windows）
+        if: matrix.triple == ''
+        working-directory: server/source
+        shell: pwsh
+        env:
+          OPENSSL_SRC_PERL: 'C:\Strawberry\perl\bin\perl.exe'
+        run: cargo build --release
 
       - uses: actions/upload-artifact@v4
         with:

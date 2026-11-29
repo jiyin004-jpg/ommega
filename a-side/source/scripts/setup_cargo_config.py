@@ -91,6 +91,13 @@ def render_config(ndk_root: Path, host_tag: str, api_level: int) -> str:
     llvm_ar = bin_dir / ar_name
     if not llvm_ar.is_file():
         raise FileNotFoundError(f"Required NDK tool not found: {llvm_ar}")
+    # OpenSSL 的 install 目标会调 `$(RANLIB)`：不显式给就会用
+    # `aarch64-linux-android-ranlib` 这种不存在的交叉工具名，CI 的 Makefile
+    # 直接 `Error 127`。NDK 里对应的工具叫 `llvm-ranlib`。
+    ranlib_name = "llvm-ranlib.exe" if host_tag.startswith("windows-") else "llvm-ranlib"
+    llvm_ranlib = bin_dir / ranlib_name
+    if not llvm_ranlib.is_file():
+        raise FileNotFoundError(f"Required NDK tool not found: {llvm_ranlib}")
 
     # (cargo target, NDK clang prefix, sysroot include dir).  The clang prefix
     # and the include dir do not always match the cargo triple: 32-bit ARM is
@@ -133,6 +140,7 @@ def render_config(ndk_root: Path, host_tag: str, api_level: int) -> str:
             f"CC_{underscored} = {toml_string(str(clang))}",
             f"CXX_{underscored} = {toml_string(str(clangxx))}",
             f"AR_{underscored} = {toml_string(str(llvm_ar))}",
+            f"RANLIB_{underscored} = {toml_string(str(llvm_ranlib))}",
             f"BINDGEN_EXTRA_CLANG_ARGS_{underscored} = {toml_string(bindgen)}",
             "",
         ]
