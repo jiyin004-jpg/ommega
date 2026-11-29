@@ -22,15 +22,6 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rsa::pkcs1::DecodeRsaPrivateKey;
-use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding};
-use rsa::pss::SigningKey as PssSigningKey;
-use rsa::pss::VerifyingKey as PssVerifyingKey;
-use rsa::rand_core::OsRng;
-use rsa::sha2::Sha256 as PssSha256;
-use rsa::signature::{RandomizedSigner, SignatureEncoding, Verifier};
-use rsa::RsaPrivateKey;
-
 use crate::hook::soter;
 
 /// SOTER 的成功码。
@@ -78,7 +69,7 @@ fn pem_block(pem: &str) -> String {
 /// 一对 RSA，加它的公钥 PEM（SOTER 里的"证书"就是拿这个验的）。
 #[derive(Clone)]
 struct Key {
-    private: RsaPrivateKey,
+    private: openssl::pkey::PKey<openssl::pkey::Private>,
     /// 公钥 PEM，`exportXxxPublicKey` 吐出去的就是它。
     pem: String,
 }
@@ -87,31 +78,31 @@ impl Key {
     fn from_pem(pem: &str) -> Option<Self> {
         // 文件里允许带 `cpu_id: …` 这类注释行（daemon 靠它设 force），先只取 BEGIN…END 那段。
         let block = pem_block(pem);
-        // PKCS#8 和 PKCS#1 都认。
-        let private = RsaPrivateKey::from_pkcs8_pem(block.trim())
-            .or_else(|_| RsaPrivateKey::from_pkcs1_pem(block.trim()))
-            .ok()?;
-        let pem = rsa::RsaPublicKey::from(&private)
-            .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
-            .ok()?;
+        // PKCS#8 和 PKCS#1 都认；OpenSSL 的 `private_key_from_pem` 两者都吃。
+        let private = openssl::pkey::PKey::private_key_from_pem(block.trim().as_bytes()).ok()?;
+        let pem = String::from_utf8(private.public_key_to_pem().ok()?).ok()?;
         Some(Self { private, pem })
     }
 
     fn generate() -> Option<Self> {
-        let mut rng = OsRng;
-        let private = RsaPrivateKey::new(&mut rng, 2048).ok()?;
-        let pem = rsa::RsaPublicKey::from(&private)
-            .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
-            .ok()?;
+        // 走 OpenSSL 的 `RSA_generate_key_ex`：2048 位约 40ms，纯 Rust 的素数搜索要 260ms。
+        let rsa = openssl::rsa::Rsa::generate(2048).ok()?;
+        let private = openssl::pkey::PKey::from_rsa(rsa).ok()?;
+        let pem = String::from_utf8(private.public_key_to_pem().ok()?).ok()?;
         Some(Self { private, pem })
     }
 
     /// RSA-PSS-SHA256，盐长 = `SALT_LEN`（JSON 里那个字段也是它）。
     fn sign(&self, message: &[u8]) -> Option<Vec<u8>> {
-        let signing =
-            PssSigningKey::<PssSha256>::new_with_salt_len(self.private.clone(), SALT_LEN as usize);
-        let mut rng = OsRng;
-        Some(signing.sign_with_rng(&mut rng, message).to_bytes().to_vec())
+        let md = openssl::hash::MessageDigest::sha256();
+        let mut signer = openssl::sign::Signer::new(md, &self.private).ok()?;
+        signer
+            .set_rsa_padding(openssl::rsa::Padding::PKCS1_PSS)
+            .ok()?;
+        signer
+            .set_rsa_pss_saltlen(openssl::sign::RsaPssSaltlen::custom(SALT_LEN))
+            .ok()?;
+        signer.sign_oneshot_to_vec(message).ok()
     }
 }
 
@@ -123,12 +114,26 @@ pub(crate) fn selftest() -> anyhow::Result<()> {
     let raw = attk
         .sign(message)
         .ok_or_else(|| anyhow::anyhow!("the local ATTK could not sign"))?;
-    let signature = rsa::pss::Signature::try_from(raw.as_slice())
-        .map_err(|error| anyhow::anyhow!("malformed signature: {error}"))?;
-    let public = rsa::RsaPublicKey::from(&attk.private);
-    PssVerifyingKey::<PssSha256>::new_with_salt_len(public, SALT_LEN as usize)
-        .verify(message, &signature)
-        .map_err(|error| anyhow::anyhow!("the signature did not verify: {error}"))
+    // 验签也走 OpenSSL，与签名同一条路径。
+    let md = openssl::hash::MessageDigest::sha256();
+    let mut verifier = openssl::sign::Verifier::new(md, &attk.private)
+        .map_err(|e| anyhow::anyhow!("verifier: {e}"))?;
+    verifier
+        .set_rsa_padding(openssl::rsa::Padding::PKCS1_PSS)
+        .map_err(|e| anyhow::anyhow!("pss padding: {e}"))?;
+    verifier
+        .set_rsa_pss_saltlen(openssl::sign::RsaPssSaltlen::custom(SALT_LEN))
+        .map_err(|e| anyhow::anyhow!("pss saltlen: {e}"))?;
+    verifier
+        .verify_oneshot(&raw, message)
+        .map_err(|e| anyhow::anyhow!("the signature did not verify: {e}"))
+        .and_then(|ok| {
+            if ok {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("the signature did not verify"))
+            }
+        })
 }
 
 /// 一次 initSign 挂起来的会话。
@@ -272,11 +277,10 @@ const ATTK_FIELD: &str = "attk";
 
 /// 当前 ATTK 公钥的指纹（sha256 hex）。
 fn attk_fingerprint() -> Option<String> {
-    use rsa::sha2::{Digest, Sha256};
     let attk = current_attk()?;
-    let mut hasher = Sha256::new();
-    hasher.update(attk.pem.as_bytes());
-    Some(format!("{:x}", hasher.finalize()))
+    let digest =
+        openssl::hash::hash(openssl::hash::MessageDigest::sha256(), attk.pem.as_bytes()).ok()?;
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// 落盘那一瞬间的互斥：读改写不是原子操作，两个 uid 同时进来会互相盖掉。
@@ -635,7 +639,7 @@ fn load_or_generate_ask(uid: i32) -> Option<(Key, String)> {
 /// 给某个 uid 现生成一把 ASK 并写进 store；落盘失败就只留内存里，并告警。
 fn generate_ask_for(uid: i32) -> Option<(Key, String)> {
     let key = Key::generate()?;
-    let private_pem = key.private.to_pkcs8_pem(LineEnding::LF).ok()?;
+    let private_pem = String::from_utf8(key.private.private_key_to_pem_pkcs8().ok()?).ok()?;
 
     if let Some(store) = store_pem(ASK_SECTION, &uid.to_string(), &private_pem) {
         log::info!("soter local generated a new ASK for uid {uid} in {store}");
@@ -1129,8 +1133,10 @@ fn answer_inner(call: &soter::SoterCall) -> Option<Answer> {
             }
             let key = Key::generate()?;
             // 落盘：真机的 AuthKey 重启还在。
-            if let Ok(private_pem) = key.private.to_pkcs8_pem(LineEnding::LF) {
-                store_pem(AUTH_SECTION, &auth_id(uid, alias), &private_pem);
+            if let Ok(pem) = key.private.private_key_to_pem_pkcs8() {
+                if let Ok(private_pem) = String::from_utf8(pem) {
+                    store_pem(AUTH_SECTION, &auth_id(uid, alias), &private_pem);
+                }
             }
             state.auth.lock().ok()?.insert(auth_id(uid, alias), key);
             Some(Answer::Code(OK))
@@ -1514,6 +1520,34 @@ fn json_string(text: &str) -> String {
 mod tests {
     use super::*;
 
+    /// RSA-PSS-SHA256 验签（盐长 `SALT_LEN`），测试里共用。
+    fn verify_pss<T>(
+        key: &openssl::pkey::PKey<T>,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), anyhow::Error>
+    where
+        T: openssl::pkey::HasPublic,
+    {
+        let md = openssl::hash::MessageDigest::sha256();
+        let mut verifier =
+            openssl::sign::Verifier::new(md, key).map_err(|e| anyhow::anyhow!("verifier: {e}"))?;
+        verifier
+            .set_rsa_padding(openssl::rsa::Padding::PKCS1_PSS)
+            .map_err(|e| anyhow::anyhow!("pss padding: {e}"))?;
+        verifier
+            .set_rsa_pss_saltlen(openssl::sign::RsaPssSaltlen::custom(SALT_LEN))
+            .map_err(|e| anyhow::anyhow!("pss saltlen: {e}"))?;
+        let ok = verifier
+            .verify_oneshot(signature, message)
+            .map_err(|e| anyhow::anyhow!("verify: {e}"))?;
+        if ok {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("signature did not verify"))
+        }
+    }
+
     /// 测试一律把 store 指到临时文件：默认位置在 /data/misc/keystore/ommega，
     /// 属主是 keystore，测试进程写不进去（删了也白删，删完还能导出）。
     /// 已经由外部指定就不覆盖。
@@ -1619,17 +1653,7 @@ mod tests {
         }
 
         // 文档是 ASK 的自描述，签名那把是 ATTK（ATTK 签 ASK 的认证）
-        use rsa::pss::{Signature as PssSignature, VerifyingKey as PssVerifyingKey};
-        use rsa::signature::Verifier;
-        let verifying = PssVerifyingKey::<PssSha256>::new_with_salt_len(
-            rsa::RsaPublicKey::from(&current_attk().unwrap().private),
-            SALT_LEN as usize,
-        );
-        verifying
-            .verify(
-                document,
-                &PssSignature::try_from(signature).expect("signature parses"),
-            )
+        verify_pss(&current_attk().unwrap().private, document, signature)
             .expect("the ASK document must verify");
     }
 
@@ -1844,18 +1868,10 @@ mod tests {
 
     /// 拿一把 PEM 公钥验一段签名（RSA-PSS-SHA256）。
     fn verifies(pem: &str, message: &[u8], signature: &[u8]) -> bool {
-        use rsa::pkcs8::DecodePublicKey;
-        use rsa::pss::{Signature as PssSignature, VerifyingKey as PssVerifyingKey};
-        use rsa::signature::Verifier;
-        let Ok(public) = rsa::RsaPublicKey::from_public_key_pem(pem) else {
+        let Ok(public) = openssl::pkey::PKey::public_key_from_pem(pem.as_bytes()) else {
             return false;
         };
-        let Ok(signature) = PssSignature::try_from(signature) else {
-            return false;
-        };
-        PssVerifyingKey::<PssSha256>::new_with_salt_len(public, SALT_LEN as usize)
-            .verify(message, &signature)
-            .is_ok()
+        verify_pss(&public, message, signature).is_ok()
     }
 
     /// 某个 uid 的 ASK 公钥 PEM。
@@ -2137,13 +2153,9 @@ mod tests {
 
     /// 一把随机 RSA 的私钥 PEM（PKCS#8）。
     fn fresh_pem() -> String {
-        use rsa::pkcs8::EncodePrivateKey;
-        let mut rng = OsRng;
-        let private = RsaPrivateKey::new(&mut rng, 2048).unwrap();
-        private
-            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
-            .unwrap()
-            .to_string()
+        let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+        let pkey = openssl::pkey::PKey::from_rsa(rsa).unwrap();
+        String::from_utf8(pkey.private_key_to_pem_pkcs8().unwrap()).unwrap()
     }
 
     /// 编进 binary 的那把 ATTK（不经 `state()`，免得受 OnceLock 初始化顺序影响）。

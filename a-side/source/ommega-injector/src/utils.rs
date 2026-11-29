@@ -9,7 +9,6 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use log::debug;
 use lsplt_rs::MapInfo;
-use sha2::{Digest, Sha256};
 
 const ELF_CLASS_32: u8 = 1;
 const ELF_CLASS_64: u8 = 2;
@@ -144,7 +143,8 @@ pub fn executable_identity(path: &Path) -> Result<ExecutableIdentity> {
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)
         .with_context(|| format!("Failed to open {} for hashing", path.display()))?;
-    let mut sha256 = Sha256::new();
+    let mut hasher = openssl::hash::Hasher::new(openssl::hash::MessageDigest::sha256())
+        .context("Failed to start the SHA-256 hasher")?;
     let mut buffer = [0u8; 8192];
 
     loop {
@@ -154,10 +154,14 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         if read == 0 {
             break;
         }
-        sha256.update(&buffer[..read]);
+        hasher
+            .update(&buffer[..read])
+            .context("Failed to hash a chunk")?;
     }
 
-    Ok(hex_encode(&sha256.finalize()))
+    Ok(hex_encode(
+        &hasher.finish().context("Failed to finish hashing")?,
+    ))
 }
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
