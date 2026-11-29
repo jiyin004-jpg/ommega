@@ -1914,10 +1914,11 @@ async fn resolve_soter_plan(
     //
     // 回什么见 `soter_off_target_reply`：写操作回 -5（去原地重建），要签名的回 -204
     // （`OPERATEID_NULL`，App 自己也会算出这个）。
-    let substituted = if b_target.as_deref() != Some(requested) && !requested.is_empty() {
-        state.store.soter_substitute_of(requested).await.as_deref() == b_target.as_deref()
-    } else {
-        false
+    let substitute = match b_target.as_deref() {
+        Some(target) if target != requested && !requested.is_empty() => {
+            state.store.soter_substitute_of(requested).await
+        }
+        _ => None,
     };
     if !server_key_mode
         && soter_mutation_cross_served(
@@ -1925,7 +1926,7 @@ async fn resolve_soter_plan(
             requested,
             b_target.as_deref(),
             session_present,
-            substituted,
+            substitute.as_deref(),
         )
     {
         tracing::warn!(
@@ -2635,13 +2636,13 @@ fn soter_mutation_cross_served(
     requested: &str,
     b_target: Option<&str>,
     session_routed: bool,
-    substituted: bool,
+    substitute: Option<&str>,
 ) -> bool {
     !requested.is_empty()
         && !session_routed
         && soter_op_is_mutation(op)
         && b_target != Some(requested)
-        && !substituted
+        && b_target.is_none_or(|target| Some(target) != substitute)
 }
 
 /// 保留在线点名设备以及已知会话的原设备；不能接活时由原回退层处理，不能换身份。
@@ -3771,14 +3772,14 @@ mod soter_device_layer_tests {
             "device-b-a",
             Some("device-b-b"),
             false,
-            false
+            None
         ));
         assert!(soter_mutation_cross_served(
             "init_sign",
             "device-b-a",
             Some("device-b-b"),
             false,
-            false
+            None
         ));
         // 派给点名那台才算数：别的设备、乃至一台都没派出去（点名那台离线 / 服务端
         // 刚重启还没学到谁在线），都不算「在这台上做过」。
@@ -3787,14 +3788,21 @@ mod soter_device_layer_tests {
             "device-b-a",
             Some("device-b-a"),
             false,
-            false
+            None
         ));
         assert!(soter_mutation_cross_served(
             "remove_auth_key",
             "device-b-a",
             None,
             false,
-            false
+            None
+        ));
+        assert!(!soter_mutation_cross_served(
+            "generate_auth_key_pair",
+            "device-b-a",
+            Some("device-b-b"),
+            false,
+            Some("device-b-b"),
         ));
         // 读操作照旧可以换设备（ASK 身份类另有 `soter_identity_op` 那条）。
         assert!(!soter_mutation_cross_served(
@@ -3802,7 +3810,7 @@ mod soter_device_layer_tests {
             "device-b-a",
             Some("device-b-b"),
             false,
-            false
+            None
         ));
         // `finish_sign` 带会话时按会话记的设备走，那不算顶替。
         assert!(!soter_mutation_cross_served(
@@ -3810,7 +3818,7 @@ mod soter_device_layer_tests {
             "device-b-a",
             Some("device-b-b"),
             true,
-            false
+            None
         ));
         // 配置里根本没写设备 id 的老客户端：没法点名，按原样放行。
         assert!(!soter_mutation_cross_served(
@@ -3818,7 +3826,7 @@ mod soter_device_layer_tests {
             "",
             Some("device-b-b"),
             false,
-            false
+            None
         ));
     }
 
