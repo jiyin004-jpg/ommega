@@ -2822,30 +2822,97 @@ async function refreshSoter(){
 function refreshOverview(){
   return Promise.all([refreshStatus(), refreshSoter(), refreshCount(), refreshKeyboxStatus()]);
 }
-/* 面板要 GET 一小段文本（状态接口、同步 B 端等）。设备上不一定有 curl：有的 ROM
-   只带 toybox，没有 curl applet（NX809J 实测），而 KernelSU / Magisk / APatch 都自带
-   busybox，`wget` 一定有。所以挨个试，并把成功那一个记下来下次直接用。 */
+/* 面板要 GET 一小段文本（状态接口、同步 B 端等）。设备上不一定有可用的 HTTP 工具：
+   有的 ROM 只带 toybox（连 curl 都没有），而 KernelSU / Magisk / APatch 都自带
+   busybox，`wget` 一定有。
+
+   以前在 JS 里逐个 `await exec` 试，一次没命中就是一次完整往返（实测 ~48ms 一次）。
+   更糟的是 curl 排在第一位：它「装了但连不通」时要卡满 --max-time 才轮到别人，
+   实测（OnePlus A16）每笔请求先白等 2 秒。现在：
+
+   - 一次 exec 里按顺序试完所有候选，谁先拿到内容谁输出，并把工具名回传；
+   - 记住能用的（HTTP_TOOL）和用不成的（HTTP_DEAD），前者下次直接单跑，
+     后者不再浪费时间；
+   - 先 `command -v` 把根本没装的剔掉，避免白等超时。 */
 var HTTP_TOOL = null;
+/* 用不成的工具记在这儿，下次跳过。实测（OnePlus A16）：机器上有 /system/bin/curl
+   但连不通时每次都卡满 --max-time（2 秒），白等；而 busybox wget 能用。不记住这件事，
+   每笔请求都要先付这 2 秒。 */
+var HTTP_DEAD = {};
+/* 「有没有装」只探一次，探完就把结果并进 HTTP_DEAD。 */
+var HTTP_SCANNED = false;
+/* 每个候选：标签 + 命令前缀（URL 单独作为最后一个参数追加）。 */
+var HTTP_CANDS = [
+  ["curl", 'curl -s --connect-timeout 2 --max-time'],
+  ["bb-ksu", "/data/adb/ksu/bin/busybox wget -q -T"],
+  ["bb-magisk", "/data/adb/magisk/busybox wget -q -T"],
+  ["bb-ap", "/data/adb/ap/bin/busybox wget -q -T"],
+  ["bb", "busybox wget -q -T"],
+  ["wget", "wget -q -T"]
+];
+function httpCmd(tag, url, per){
+  var c = HTTP_CANDS.filter(function(x){ return x[0] === tag; })[0];
+  if (!c) return "";
+  /* curl 用 --max-time，wget 用 -T，两者都是「秒」这个位置参数。 */
+  return c[1] + " " + per + (tag === "curl" ? " '" : " -O - '") + url + "' 2>/dev/null";
+}
+/* 「这个工具在不在」是一次 stat，很便宜；用它先把根本没装的剔掉，免得白等超时。
+   注意：装了不等于连得通（本机 curl 装了但连不通），所以只当作初筛。 */
+async function httpDropMissing(){
+  var flat = "";
+  for (var i = 0; i < HTTP_CANDS.length; i++){
+    var cmd = HTTP_CANDS[i][1].split(" ").filter(Boolean)[0].replace(/^'|'$/g, "");
+    flat += "command -v '" + cmd + "' >/dev/null 2>&1 || echo '" + HTTP_CANDS[i][0] + "'; ";
+  }
+  var r = await exec(flat);
+  String(r.stdout || "").split("\n").forEach(function(line){
+    var t = line.trim();
+    if (t) HTTP_DEAD[t] = true;
+  });
+}
+function httpUsable(){
+  return HTTP_CANDS.map(function(c){ return c[0]; })
+    .filter(function(t){ return !HTTP_DEAD[t]; });
+}
 async function httpGetText(url, budget){
   var u = String(url).replace(/'/g, "'\\''");
   var per = Math.max(2, Math.min(budget || 4, 6));
-  var tries = [
-    ["curl", "curl -s --connect-timeout 2 --max-time 3 '" + u + "' 2>/dev/null"],
-    ["bb-ksu", "'/data/adb/ksu/bin/busybox' wget -q -T 3 -O - '" + u + "' 2>/dev/null"],
-    ["bb-magisk", "'/data/adb/magisk/busybox' wget -q -T 3 -O - '" + u + "' 2>/dev/null"],
-    ["bb-ap", "'/data/adb/ap/bin/busybox' wget -q -T 3 -O - '" + u + "' 2>/dev/null"],
-    ["bb", "busybox wget -q -T 3 -O - '" + u + "' 2>/dev/null"],
-    ["wget", "wget -q -T 3 -O - '" + u + "' 2>/dev/null"]
-  ];
+  /* 已经知道谁能用：只跑它，一笔往返。 */
   if (HTTP_TOOL){
-    var known = tries.filter(function(x){ return x[0] === HTTP_TOOL; })[0];
-    if (known) tries = [known];
+    var r1 = await exec("timeout " + (per * 2) + " " + httpCmd(HTTP_TOOL, u, per));
+    if (r1.errno === 0 && (r1.stdout || "").trim()) return r1.stdout;
+    /* 曾经能用现在不行（换网/工具被删）：记死，重新找。 */
+    HTTP_DEAD[HTTP_TOOL] = true;
+    HTTP_TOOL = null;
   }
-  for (var i = 0; i < tries.length; i++){
-    var r = await exec("timeout " + per + " " + tries[i][1]);
-    if (r.errno === 0 && (r.stdout || "").trim()){ HTTP_TOOL = tries[i][0]; return r.stdout; }
+  /* 还不知道：先把根本没装的剔掉（一次 command -v，很便宜），再把剩下的串进
+     一条命令，一次往返试完。 */
+  if (!HTTP_TOOL && !HTTP_SCANNED){
+    HTTP_SCANNED = true;
+    try { await httpDropMissing(); } catch (e){}
   }
-  throw new Error("unreachable");
+  var order = httpUsable();
+  if (!order.length) throw new Error("unreachable");
+  /* 一次 exec，命令里依次试、谁先成功谁输出，并把「是谁」写到 stderr 最后一行。
+     这样不用回头逐个单测（那是好几趟往返），一次就能定下工具名。 */
+  var cmd = "";
+  for (var i = 0; i < order.length; i++){
+    var one = httpCmd(order[i], u, per);
+    if (one){
+      cmd += (cmd ? "; " : "") + "{ o=$(" + one + "); [ -n \"$o\" ] && " +
+             "{ printf '%s' \"$o\"; printf '%s\\n' '" + order[i] + "' >&2; exit 0; }; }";
+    }
+  }
+  var r = await exec("timeout " + (per * 2) + " sh -c " + shQuote(cmd));
+  var out = r.stdout || "";
+  if (r.errno !== 0 || !out.trim()) throw new Error("unreachable");
+  var who = String(r.stderr || "").trim().split("\n").pop();
+  if (who && order.indexOf(who) >= 0) HTTP_TOOL = who;
+  return out;
+}
+/* 单引号安全包裹（URL 里可能有 '）。 */
+function shQuote(s){
+  return "'" + String(s).replace(/'/g, "'\\''") + "'";
 }
 async function fetchStatus(){
   var base = serverBase();
