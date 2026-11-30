@@ -1694,6 +1694,16 @@ function paintTab(position){
   tabPill.style.setProperty("--tab-position", tabPosition);
 }
 
+function stopPillMotion(){
+  if (!pageMotion || !pageMotion.pill) return;
+  var motion = pageMotion;
+  var time = motion.pill.currentTime;
+  motion.pill.cancel();
+  motion.pill = null;
+  if (time !== null) paintTab(motion.sample(time).marker);
+  if (motion.track.playState === "finished") pageMotion = null;
+}
+
 function paintPage(position, marker){
   pagePosition = position;
   pageTrack.style.transform = "translate3d(" + (-position * 100) + "%,0,0)";
@@ -1701,15 +1711,15 @@ function paintPage(position, marker){
 }
 
 function stopPageMotion(){
+  stopPillMotion();
   if (!pageMotion) return 0;
   var motion = pageMotion;
   pageMotion = null;
   var time = motion.track.currentTime;
   motion.track.cancel();
-  if (motion.pill) motion.pill.cancel();
   if (time === null) return 0;
   var current = motion.sample(time);
-  paintPage(current.position, motion.pill ? current.marker : tabPosition);
+  paintPage(current.position, tabPosition);
   return current.velocity;
 }
 
@@ -1967,26 +1977,24 @@ function wireTabs(){
 function wireTabDrag(tabs, settleContentDrag, selectTab){
   var drag = null;
   var ignoreClick = false;
-  function stopPillMotion(){
-    if (!pageMotion || !pageMotion.pill) return;
-    pageMotion.pill.cancel();
-    pageMotion.pill = null;
-    if (pageMotion.track.playState === "finished") pageMotion = null;
-  }
   tabs.addEventListener("pointerdown", function(e){
     if (!e.isPrimary || e.button !== 0 || drag) return;
     ignoreClick = false;
     var button = e.target.closest(".tab");
     if (!button) return;
     var index = Number(button.dataset.tab);
-    drag = {id:e.pointerId, x:e.clientX, y:e.clientY, index:index, step:0, frame:0, provisional:index !== activeTab};
-    /* 立即接管胶囊，上一段内容横滑可以继续播到这次抬手。 */
-    stopPillMotion();
-    paintTab(index);
+    var gesture = {id:e.pointerId, x:e.clientX, y:e.clientY, index:index, step:0, frame:0, provisional:false};
+    drag = gesture;
+    /* 短按在抬手后滑动；长按成立时才直接把胶囊放到手指下方。 */
+    gesture.hold = setTimeout(function(){
+      stopPillMotion();
+      paintTab(index);
+      gesture.provisional = index !== activeTab;
+    }, 350);
   });
   /* 预画之后又没真选中（竖向滚动、手势被系统接管、取消）：把胶囊退回当前页。 */
   function dropProvisional(gesture){
-    if (gesture && gesture.provisional && !tabDragging) paintTab(activeTab);
+    if (gesture.provisional) paintTab(activeTab);
   }
   tabs.addEventListener("pointermove", function(e){
     if (!drag || drag.id !== e.pointerId) return;
@@ -1994,6 +2002,7 @@ function wireTabDrag(tabs, settleContentDrag, selectTab){
     if (!tabDragging){
       var dy = e.clientY - drag.y;
       if (Math.max(Math.abs(dx), Math.abs(dy)) < 6) return;
+      clearTimeout(drag.hold);
       ignoreClick = true;
       if (Math.abs(dx) <= Math.abs(dy)){ dropProvisional(drag); drag = null; return; }
       var last = tabButtons.length - 1;
@@ -2018,6 +2027,7 @@ function wireTabDrag(tabs, settleContentDrag, selectTab){
     if (!drag || drag.id !== e.pointerId) return;
     var gesture = drag;
     drag = null;
+    clearTimeout(gesture.hold);
     if (!tabDragging){
       /* 没进入拖动：取消时把预画的胶囊退回去；单击直接处理（惯性滚动结束时
          WebView 可能抑制合成 click），若 click 仍补发就忽略它。 */
@@ -2025,7 +2035,7 @@ function wireTabDrag(tabs, settleContentDrag, selectTab){
         dropProvisional(gesture);
       } else {
         ignoreClick = true;
-        selectTab(gesture.index);
+        selectTab(gesture.index, gesture.provisional ? 0 : undefined);
       }
       return;
     }
@@ -2041,6 +2051,7 @@ function wireTabDrag(tabs, settleContentDrag, selectTab){
   tabs.addEventListener("lostpointercapture", function(e){
     if (e.target === tabs) finish(e, false);
   });
+  tabs.addEventListener("contextmenu", function(e){ if (drag) e.preventDefault(); });
   tabs.addEventListener("click", function(e){
     if (!ignoreClick || e.detail === 0) return;
     ignoreClick = false;
