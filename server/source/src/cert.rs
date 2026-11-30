@@ -843,11 +843,18 @@ pub fn validate_identity_pem(private_key_pem: &str, chain_pem: &str) -> Option<S
 ///
 /// 只查配对不够：自造的假 keybox 本身自洽，配对和链结构都能过，得把「像不像
 /// 造出来的」一起看。管理员手动上传不走这里。
+///
+/// 三道关口，从便宜到贵：私钥配对 → 链形状 → 公开池锚定（Google 根 / 有效期 /
+/// 密钥强度）。
 pub fn identity_problem(private_key_pem: &str, chain_pem: &str) -> Option<String> {
     if let Some(why) = validate_identity_pem(private_key_pem, chain_pem) {
         return Some(why);
     }
-    chain_problem(chain_pem)
+    if let Some(why) = chain_problem(chain_pem) {
+        return Some(why);
+    }
+    // 形状对了还要看来源：自动采集只收 Google 正式根下的材料。
+    public_pool_problem(chain_pem)
 }
 
 /// 链的形态：一张张得接得上（前一张的 issuer 是后一张的 subject）、根要自签、
@@ -890,6 +897,134 @@ fn chain_problem(chain_pem: &str) -> Option<String> {
     }
     // 通过的根记一笔，便于核对池子里的材料都挂在谁下面。
     tracing::debug!("cert chain ok root={name} certs={}", certs.len());
+    None
+}
+
+/// 公开池专属门槛：链必须挂在 Google 正式根下、没有过期证书、密钥够强。
+///
+/// 和 `chain_problem` 分开是有意的：`chain_problem` 只回答「这条链的形状对不对」，
+/// 手动上传的身份走的是那条路（管理员自己保证材料来源）；这里回答的是「自动
+/// 抓来的东西能不能进池子」——GitHub 上搜到的大多是 AOSP 测试样例、自造 mock
+/// 和过期旧料，形状完全合法但用不了。
+fn public_pool_problem(chain_pem: &str) -> Option<String> {
+    let ders = match parse_chain_pem(chain_pem) {
+        Ok(d) => d,
+        Err(e) => return Some(format!("cannot parse certificate chain: {e}")),
+    };
+    if ders.is_empty() {
+        return Some("certificate chain is empty".to_string());
+    }
+    let mut certs = Vec::with_capacity(ders.len());
+    for der in &ders {
+        match X509::from_der(der) {
+            Ok(c) => certs.push(c),
+            Err(e) => return Some(format!("cannot parse certificate: {e}")),
+        }
+    }
+    anchor_problem(&certs)
+}
+
+/// Google 正式证明根的 SHA-256 指纹（DER 的散列，与 `openssl x509 -fingerprint
+/// -sha256` 一致）。
+///
+/// 两条来源都要认：
+///   - `f92009e853b6b045`：厂商出厂 keybox 的根，DN 里只有一个 serialNumber。
+///     真机 TEE 链和老公开 keybox 都挂在它下面。
+///   - `CN=Key Attestation CA1`：Google 新版 RKP 的根，StrongBox / RKP 链走这条。
+///
+/// 只认这两个：AOSP 仓库里那份 `Android Keystore Software Attestation Root`
+/// 是公开测试材料（私钥在 git 里），根指纹不在这里面，会被挡掉。
+const GOOGLE_ROOT_FINGERPRINTS: [&str; 2] = [
+    // serialNumber=f92009e853b6b045
+    "CEDB1CB6DC896AE5EC797348BCE9286753C2B38EE71CE0FBE34A9A1248800DFC",
+    // CN=Key Attestation CA1, OU=Android, O=Google LLC, C=US
+    "6D9DB4CE6C5C0B293166D08986E05774A8776CEB525D9E4329520DE12BA4BCC0",
+];
+
+/// 根是不是 Google 正式根；是就返回它的指纹（大写十六进制，无冒号）。
+fn google_root_fingerprint(cert: &X509) -> Option<String> {
+    let digest = cert.digest(openssl::hash::MessageDigest::sha256()).ok()?;
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest.iter() {
+        hex.push_str(&format!("{b:02X}"));
+    }
+    GOOGLE_ROOT_FINGERPRINTS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(&hex))
+        .then_some(hex)
+}
+
+/// 公开池的收料门槛：根必须是 Google 正式根，链上没有过期证书，密钥够强。
+///
+/// 采集是从 GitHub 搜 `keybox` 抓的，命中的多半是 AOSP 测试样例、自造 mock
+/// 和早就吊销/过期的旧材料。这些进池子后，A 端拿到手也换不来一次成功的证明，
+/// 只会让用户以为「ommega 源坏了」——所以宁可少收，也不收不能用的。
+fn anchor_problem(certs: &[X509]) -> Option<String> {
+    let root = certs.last()?;
+    let fingerprint = match google_root_fingerprint(root) {
+        Some(fp) => fp,
+        None => {
+            let sha = root
+                .digest(openssl::hash::MessageDigest::sha256())
+                .map(|d| d.iter().map(|b| format!("{b:02X}")).collect::<String>())
+                .unwrap_or_else(|_| "?".to_string());
+            return Some(format!(
+                "chain root is not a Google attestation root (subject: {}, sha256: {sha})",
+                name_text(root.subject_name()),
+            ));
+        }
+    };
+    // 任何一级过期都不行：验证方会一路验到根。
+    let now = match openssl::asn1::Asn1Time::days_from_now(0) {
+        Ok(t) => t,
+        Err(e) => return Some(format!("cannot build current time: {e}")),
+    };
+    let now: &openssl::asn1::Asn1TimeRef = now.as_ref();
+    for (idx, cert) in certs.iter().enumerate() {
+        if cert
+            .not_before()
+            .compare(now)
+            .map(|o| o.is_gt())
+            .unwrap_or(false)
+        {
+            return Some(format!(
+                "cert {idx} is not valid yet ({})",
+                cert.not_before()
+            ));
+        }
+        if cert
+            .not_after()
+            .compare(now)
+            .map(|o| o.is_lt())
+            .unwrap_or(false)
+        {
+            return Some(format!("cert {idx} expired on {}", cert.not_after()));
+        }
+    }
+    // 叶子钥匙的强度：RSA 至少 2048，EC 至少 P-256。
+    let leaf = &certs[0];
+    if let Ok(pubkey) = leaf.public_key() {
+        if pubkey.id() == openssl::pkey::Id::RSA {
+            match pubkey.rsa() {
+                Ok(rsa) if rsa.size() * 8 < 2048 => {
+                    return Some(format!(
+                        "leaf RSA key is {} bits, need >= 2048",
+                        rsa.size() * 8
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => return Some(format!("cannot read leaf RSA key: {e}")),
+            }
+        } else if pubkey.id() == openssl::pkey::Id::EC {
+            if let Ok(ec) = pubkey.ec_key() {
+                let bits = ec.group().degree();
+                if bits < 256 {
+                    return Some(format!("leaf EC key is {bits} bits, need >= 256"));
+                }
+            }
+        }
+    }
+    tracing::debug!("cert chain anchored to Google root {fingerprint}");
     None
 }
 
@@ -2586,6 +2721,33 @@ mod tests {
         openssl::ec::EcKey::from_private_components(&group, &bn, &public).expect("EC key")
     }
 
+    /// 自签链（根和中间证书都是我们自己造的）不是 Google 正式根，公开池必须
+    /// 拒收。这条链结构完全合法，只有锚定检查能识破。
+    #[test]
+    fn self_signed_chain_is_not_accepted_by_public_pool() {
+        let id = generate_self_signed("ec", 1).expect("generate");
+        let why = identity_problem(&id.private_key_pem, &id.certificate_chain_pem)
+            .expect("自签链不该进公开池");
+        assert!(
+            why.contains("not a Google attestation root"),
+            "应因根不是 Google 根被拒，实际: {why}"
+        );
+    }
+
+    /// 两个 Google 正式根（厂商 keybox 的 serialNumber 根、RKP 的 Key
+    /// Attestation CA1）都要认。指纹写死成常量，这里断言常量本身没被改错。
+    #[test]
+    fn google_root_fingerprint_table_is_well_formed() {
+        for fp in GOOGLE_ROOT_FINGERPRINTS {
+            assert_eq!(fp.len(), 64, "SHA-256 指纹应该是 64 个十六进制字符: {fp}");
+            assert!(
+                fp.chars().all(|c| c.is_ascii_hexdigit()),
+                "指纹只能有十六进制字符: {fp}"
+            );
+            assert_eq!(fp, fp.to_ascii_uppercase(), "指纹常量统一大写: {fp}");
+        }
+    }
+
     /// 固定标量的 P-256 钥匙（SEC1 PEM）。
     fn fixed_p256_sec1_pem(scalar: u8) -> String {
         String::from_utf8(
@@ -2800,6 +2962,16 @@ Xt/5rgIhAKcd9MUqGQDOEBWOSMJT91iefsC+ku4SOVF9MDlUHn32
     #[test]
     fn ordinary_chain_passes() {
         assert!(chain_problem(&format!("{OTHER_LEAF}{OTHER_ROOT}")).is_none());
+    }
+
+    /// 形状合法但根不是 Google 的链，不能进公开池 —— 这正是 GitHub 上抓到的
+    /// AOSP 测试样例和自造 keybox 的形状：配对、接得上、根自签，全都合规。
+    #[test]
+    fn shaped_but_foreign_root_is_kept_out_of_the_public_pool() {
+        let chain = format!("{OTHER_LEAF}{OTHER_ROOT}");
+        assert!(chain_problem(&chain).is_none(), "形状检查应该放行这条链");
+        let why = public_pool_problem(&chain).expect("根不对，公开池必须拒");
+        assert!(why.contains("not a Google attestation root"), "{why}");
     }
 
     // AOSP's claim numbers, spelled out again here because the reader keeps
