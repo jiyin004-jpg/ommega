@@ -162,7 +162,7 @@
       width:calc(100% - var(--gutter) * 2 - var(--safe-left) - var(--safe-right));max-width:490px;
       --tab-gap:3px;--tab-inset:4px;
       display:flex;gap:var(--tab-gap);padding:var(--tab-inset);border:1px solid var(--nav-line);border-radius:var(--radius-pill);
-      background:var(--nav-bg);box-shadow:var(--nav-shadow);touch-action:pan-y pinch-zoom;user-select:none}
+      background:var(--nav-bg);box-shadow:var(--nav-shadow);touch-action:none;user-select:none}
   @supports ((backdrop-filter:blur(9px)) or (-webkit-backdrop-filter:blur(9px))){
     .tabs{background:var(--nav-glass);
       -webkit-backdrop-filter:var(--nav-filter);backdrop-filter:var(--nav-filter)}
@@ -188,7 +188,7 @@
       padding:0 var(--gutter) calc(var(--nav-space) + 12px);
       scroll-padding:var(--safe-top) 0 var(--nav-space);scrollbar-width:thin;scrollbar-color:var(--scroll-thumb) transparent;
       contain:layout paint}
-  .page[inert]{pointer-events:none}
+  .page[inert]{pointer-events:none;overflow-y:hidden}
   .page-content{max-width:var(--content);margin:0 auto}
   .page>.page-content{padding-top:var(--safe-top)}
   .overview-top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 0 14px}
@@ -397,6 +397,7 @@
   .apps-scroll{position:relative;flex:1;min-height:0;overflow-y:auto;overscroll-behavior-y:contain;
       padding:0 var(--gutter) calc(var(--nav-space) + 12px);scroll-padding-bottom:var(--nav-space);
       scrollbar-width:thin;scrollbar-color:var(--scroll-thumb) transparent}
+  #page-apps[inert] .apps-scroll{overflow-y:hidden}
   .apps-list-count{display:flex;align-items:baseline;gap:8px;padding:6px 0;color:var(--dim);font-size:13px}
   .apps-list-count strong{color:var(--fg);font-weight:750;font-variant-numeric:tabular-nums}
   /* 行高固定：列表按窗口渲染，靠这个常量算滚动位置；行里两行文字也钉死行高，
@@ -1677,8 +1678,8 @@ function quoteShell(v){ return v === "" ? '""' : '"' + String(v).replace(/(["\\$
 var pageTrack = document.getElementById("page-track");
 var tabPill = document.getElementById("tabPill");
 var tabButtons = document.querySelectorAll(".tab");
-var activeTab = 0, pagePosition = 0, pageVelocity = 0, pageAnimation = 0;
-var tabPosition = 0, tabDragging = false;
+var activeTab = 0, pagePosition = 0, tabPosition = 0, tabDragging = false;
+var pageMotion = null;
 var reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
 /* QQ 音乐项目 TabMotion.PageSpring 的刚度、阻尼比和物理像素收敛阈值。 */
@@ -1700,67 +1701,76 @@ function paintPage(position, marker){
 }
 
 function stopPageMotion(){
-  if (pageAnimation) cancelAnimationFrame(pageAnimation);
-  pageAnimation = 0;
-  pageVelocity = 0;
+  if (!pageMotion) return 0;
+  var motion = pageMotion;
+  pageMotion = null;
+  var time = motion.track.currentTime;
+  motion.track.cancel();
+  if (motion.pill) motion.pill.cancel();
+  if (time === null) return 0;
+  var current = motion.sample(time);
+  paintPage(current.position, motion.pill ? current.marker : tabPosition);
+  return current.velocity;
 }
 
 function selectPage(index, animate, speed){
   var last = pageTrack.childElementCount - 1;
   var next = Math.max(0, Math.min(last, index));
-  if (animate && next === activeTab && speed === undefined) return;
+  if (animate && next === activeTab && pagePosition === next && tabPosition === next && speed === undefined) return;
 
+  var velocity = stopPageMotion();
+  if (speed !== undefined) velocity = speed;
+  var from = pagePosition;
+  var markerFrom = tabPosition;
   closePick();
   setActiveTab(next);
   Array.from(pageTrack.children).forEach(function(page, i){ page.toggleAttribute("inert", i !== next); });
+  /* 先把持久位置提交到目标页，再由 WebView 播放位移，不等 JS 动画帧提交切页。 */
+  paintPage(next);
   if (next === 1) paintAppsWindow(false);
+  if (!animate || reducedMotion.matches || typeof pageTrack.animate !== "function") return;
 
-  /* 连点时保留当前帧的位置和速度，旧动画的剩余帧由新目标接管。 */
-  var velocity = speed === undefined ? pageVelocity : speed;
-  stopPageMotion();
-  if (!animate || reducedMotion.matches){
-    paintPage(next);
-    return;
-  }
-
-  var from = pagePosition;
   var delta = from - next;
   var sineWeight = (velocity + PAGE_DECAY * delta) / PAGE_FREQUENCY;
-  /* 底栏拖动期间只移动胶囊，松手时两者从各自当前位置吸附。 */
-  var tabDelta = tabPosition - next;
+  var tabDelta = markerFrom - next;
   var tabSineWeight = (velocity + PAGE_DECAY * tabDelta) / PAGE_FREQUENCY;
   var pageWidthPx = pageTrack.clientWidth * (window.devicePixelRatio || 1);
   var amplitudePx = Math.max(Math.hypot(delta, sineWeight), Math.hypot(tabDelta, tabSineWeight)) * pageWidthPx;
-  if (amplitudePx <= PAGE_VISIBILITY_PX){
-    paintPage(next);
-    return;
-  }
+  if (amplitudePx <= PAGE_VISIBILITY_PX) return;
 
   /* 用弹簧位移的包络决定停止时间，跨两页自然会多滑一小段时间。 */
-  var duration = Math.log(amplitudePx / PAGE_VISIBILITY_PX) / PAGE_DECAY;
+  var duration = Math.log(amplitudePx / PAGE_VISIBILITY_PX) / PAGE_DECAY * 1000;
   var min = Math.min(0, from), max = Math.max(last, from);
-  var started = performance.now();
-  pageVelocity = velocity;
-  function step(now){
-    var elapsed = Math.max(0, (now - started) / 1000);
-    if (elapsed >= duration){
-      stopPageMotion();
-      paintPage(next);
-      return;
-    }
+  function sample(ms){
+    if (ms >= duration) return {position:next, marker:next, velocity:0};
+    var elapsed = Math.max(0, ms) / 1000;
     var decay = Math.exp(-PAGE_DECAY * elapsed);
     var cos = Math.cos(PAGE_FREQUENCY * elapsed);
     var sin = Math.sin(PAGE_FREQUENCY * elapsed);
     var wave = delta * cos + sineWeight * sin;
     var position = next + decay * wave;
     var clipped = Math.max(min, Math.min(max, position));
-    pageVelocity = position === clipped
+    var currentVelocity = position === clipped
       ? decay * (PAGE_FREQUENCY * (sineWeight * cos - delta * sin) - PAGE_DECAY * wave)
       : 0;
-    paintPage(clipped, next + decay * (tabDelta * cos + tabSineWeight * sin));
-    pageAnimation = requestAnimationFrame(step);
+    var marker = next + decay * (tabDelta * cos + tabSineWeight * sin);
+    return {position:clipped, marker:Math.max(0, Math.min(last, marker)), velocity:currentVelocity};
   }
-  pageAnimation = requestAnimationFrame(step);
+  var trackFrames = [], pillFrames = [];
+  /* 把同一条弹簧曲线采样成关键帧，让页面和胶囊都由 WebView 推进。 */
+  var steps = Math.max(2, Math.ceil(duration / 16));
+  for (var i = 0; i <= steps; i++){
+    var point = sample(i === steps ? duration : duration * i / steps);
+    trackFrames.push({transform:"translate3d(" + (-point.position * 100) + "%,0,0)"});
+    pillFrames.push({transform:"translate3d(calc((100% + var(--tab-gap)) * " + point.marker + "),0,0)"});
+  }
+  var motion = {sample:sample, track:pageTrack.animate(trackFrames, duration),
+    pill:tabDragging ? null : tabPill.animate(pillFrames, duration)};
+  pageMotion = motion;
+  /* 播完后清掉句柄，下一次按下底栏才能重新预画胶囊。 */
+  function clearMotion(){ if (pageMotion === motion) pageMotion = null; }
+  motion.track.onfinish = clearMotion;
+  if (motion.pill) motion.pill.onfinish = clearMotion;
 }
 
 /* 轨道和高亮按容器宽度定位，尺寸变化时只需重算应用列表的可见窗口。 */
@@ -1824,15 +1834,15 @@ function wireKeyboardLayout(){
 
 function wireTabs(){
   var pages = document.getElementById("pages");
-  selectPage(activeTab, false);
+  selectPage(activeTab);
   window.addEventListener("resize", relayoutActivePage);
 
+  function selectTab(index, speed){
+    resetDrag();
+    selectPage(index, true, speed);
+  }
   tabButtons.forEach(function(tb){
-    tb.onclick = function(){
-      var speed = horizontal ? 0 : undefined;
-      resetDrag();
-      selectPage(Number(tb.dataset.tab), true, speed);
-    };
+    tb.onclick = function(){ selectTab(Number(tb.dataset.tab)); };
   });
   document.querySelectorAll("[data-open-settings]").forEach(function(btn){
     btn.onclick = function(){
@@ -1843,8 +1853,7 @@ function wireTabs(){
       });
       document.getElementById("page-settings").scrollTop = 0;
       if (activeTab !== 2){
-        resetDrag();
-        selectPage(2, true);
+        selectTab(2);
         document.querySelector('.settings-tabs button[aria-pressed="true"]').focus({preventScroll:true});
       }
     };
@@ -1859,7 +1868,7 @@ function wireTabs(){
       appWinRAF = requestAnimationFrame(function(){
         appWinRAF = 0;
         scopePage.parentElement.classList.toggle("apps-scrolled", scopePage.scrollTop > 0);
-        paintAppsWindow(false);
+        if (activeTab === 1) paintAppsWindow(false);
       });
     }, {passive: true});
   }
@@ -1915,8 +1924,8 @@ function wireTabs(){
       if (Math.abs(nx) < 8 && Math.abs(ny) < 8) return;
       if (Math.abs(nx) <= Math.abs(ny)){ resetDrag(); return; }
       horizontal = true;
-      dragFrom = pagePosition;
       stopPageMotion();
+      dragFrom = pagePosition;
     }
     dx = nx;
     lastMove = Date.now();
@@ -1949,10 +1958,10 @@ function wireTabs(){
   }
   pages.addEventListener("touchend", endDrag, {passive: true});
   pages.addEventListener("touchcancel", settleDrag, {passive: true});
-  wireTabDrag(document.getElementById("tabs"), settleDrag);
+  wireTabDrag(document.getElementById("tabs"), settleDrag, selectTab);
 }
 
-function wireTabDrag(tabs, settleContentDrag){
+function wireTabDrag(tabs, settleContentDrag, selectTab){
   var drag = null;
   var ignoreClick = false;
   tabs.addEventListener("pointerdown", function(e){
@@ -1964,7 +1973,7 @@ function wireTabDrag(tabs, settleContentDrag){
     drag = {id:e.pointerId, x:e.clientX, y:e.clientY, index:index, step:0, frame:0, provisional:false};
     /* 按下的不是当前项时，让胶囊立刻跟到手指下面，而不是等抬手才滑过去。
        正在跑分页弹簧时不预画（否则逐帧的 paintTab 会和它对冲），抬手交给 click。 */
-    if (!pageAnimation && index !== tabPosition){
+    if (!pageMotion && index !== tabPosition){
       paintTab(index);
       drag.provisional = true;
     }
@@ -1987,6 +1996,10 @@ function wireTabDrag(tabs, settleContentDrag){
       settleContentDrag();
       tabs.setPointerCapture(e.pointerId);
       tabDragging = true;
+      if (pageMotion && pageMotion.pill){
+        pageMotion.pill.cancel();
+        pageMotion.pill = null;
+      }
       tabs.classList.add("dragging");
     }
     var gesture = drag;
@@ -2003,15 +2016,21 @@ function wireTabDrag(tabs, settleContentDrag){
     var gesture = drag;
     drag = null;
     if (!tabDragging){
-      /* 没进入拖动：单击走 click 那条，取消则把预画的胶囊退回去。 */
-      if (!commit) dropProvisional(gesture);
+      /* 没进入拖动：取消时把预画的胶囊退回去；单击直接处理（惯性滚动结束时
+         WebView 可能抑制合成 click），若 click 仍补发就忽略它。 */
+      if (!commit){
+        dropProvisional(gesture);
+      } else {
+        ignoreClick = true;
+        selectTab(gesture.index);
+      }
       return;
     }
     if (gesture.frame) cancelAnimationFrame(gesture.frame);
     if (commit) paintTab(gesture.index + (e.clientX - gesture.x) / gesture.step);
     tabDragging = false;
     tabs.classList.remove("dragging");
-    selectPage(commit ? Math.round(tabPosition) : activeTab, true, 0);
+    selectTab(commit ? Math.round(tabPosition) : activeTab, 0);
   }
   tabs.addEventListener("pointerup", function(e){ finish(e, true); });
   tabs.addEventListener("pointercancel", function(e){ finish(e, false); });
