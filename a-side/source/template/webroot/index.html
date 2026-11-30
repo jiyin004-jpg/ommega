@@ -1767,8 +1767,11 @@ function selectPage(index, animate, speed){
   var motion = {sample:sample, track:pageTrack.animate(trackFrames, duration),
     pill:tabDragging ? null : tabPill.animate(pillFrames, duration)};
   pageMotion = motion;
-  /* 播完后清掉句柄，下一次按下底栏才能重新预画胶囊。 */
-  function clearMotion(){ if (pageMotion === motion) pageMotion = null; }
+  /* 两条动画都结束后再释放句柄，按下标签时仍能接管尚未结束的胶囊。 */
+  function clearMotion(){
+    if (pageMotion === motion && motion.track.playState === "finished" &&
+        (!motion.pill || motion.pill.playState === "finished")) pageMotion = null;
+  }
   motion.track.onfinish = clearMotion;
   if (motion.pill) motion.pill.onfinish = clearMotion;
 }
@@ -1964,19 +1967,22 @@ function wireTabs(){
 function wireTabDrag(tabs, settleContentDrag, selectTab){
   var drag = null;
   var ignoreClick = false;
+  function stopPillMotion(){
+    if (!pageMotion || !pageMotion.pill) return;
+    pageMotion.pill.cancel();
+    pageMotion.pill = null;
+    if (pageMotion.track.playState === "finished") pageMotion = null;
+  }
   tabs.addEventListener("pointerdown", function(e){
     if (!e.isPrimary || e.button !== 0 || drag) return;
     ignoreClick = false;
     var button = e.target.closest(".tab");
     if (!button) return;
     var index = Number(button.dataset.tab);
-    drag = {id:e.pointerId, x:e.clientX, y:e.clientY, index:index, step:0, frame:0, provisional:false};
-    /* 按下的不是当前项时，让胶囊立刻跟到手指下面，而不是等抬手才滑过去。
-       正在跑分页弹簧时不预画（否则逐帧的 paintTab 会和它对冲），抬手交给 click。 */
-    if (!pageMotion && index !== tabPosition){
-      paintTab(index);
-      drag.provisional = true;
-    }
+    drag = {id:e.pointerId, x:e.clientX, y:e.clientY, index:index, step:0, frame:0, provisional:index !== activeTab};
+    /* 立即接管胶囊，上一段内容横滑可以继续播到这次抬手。 */
+    stopPillMotion();
+    paintTab(index);
   });
   /* 预画之后又没真选中（竖向滚动、手势被系统接管、取消）：把胶囊退回当前页。 */
   function dropProvisional(gesture){
@@ -1992,14 +1998,11 @@ function wireTabDrag(tabs, settleContentDrag, selectTab){
       if (Math.abs(dx) <= Math.abs(dy)){ dropProvisional(drag); drag = null; return; }
       var last = tabButtons.length - 1;
       drag.step = (tabButtons[last].getBoundingClientRect().left - tabButtons[0].getBoundingClientRect().left) / last;
-      if (!(drag.step > 0)){ drag = null; return; }
+      if (!(drag.step > 0)){ dropProvisional(drag); drag = null; return; }
       settleContentDrag();
       tabs.setPointerCapture(e.pointerId);
       tabDragging = true;
-      if (pageMotion && pageMotion.pill){
-        pageMotion.pill.cancel();
-        pageMotion.pill = null;
-      }
+      stopPillMotion();
       tabs.classList.add("dragging");
     }
     var gesture = drag;
