@@ -1695,12 +1695,16 @@ function paintTab(position){
 }
 
 function stopPillMotion(){
-  if (!pageMotion || !pageMotion.pill) return;
+  if (!pageMotion) return;
   var motion = pageMotion;
-  var time = motion.pill.currentTime;
-  motion.pill.cancel();
-  motion.pill = null;
-  if (time !== null) paintTab(motion.sample(time).marker);
+  /* 拖动期间没有胶囊动画（pill 为 null），但轨道可能已经播完 —— 这时也要把
+     句柄释放掉，否则接下来的长按/拖动会拿着一个结束了的 motion 去采样。 */
+  if (motion.pill){
+    var time = motion.pill.currentTime;
+    motion.pill.cancel();
+    motion.pill = null;
+    if (time !== null) paintTab(motion.sample(time).marker);
+  }
   if (motion.track.playState === "finished") pageMotion = null;
 }
 
