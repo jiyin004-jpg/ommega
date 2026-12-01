@@ -1090,19 +1090,20 @@ impl KeyMintWrapper {
         Self::new_inner(security_level, true)
     }
 
-    /// 在 boot_done 之后第一次出证前，懒加载 APEX 模块摘要并下发给 TA。
+    /// 出证/导入前确保 APEX 模块摘要已经下发给 TA；成功一次就置位，之后只剩一次
+    /// 原子读。
     ///
-    /// 开机早期 `/apex/apex-info-list.xml` 里很多模块还没激活（实测只 4 个），
-    /// 此时取到的会和真实 framework 的 44 个模块对不上。等 boot_done 再取，
-    /// 证书里的 [724] 和 `getSupplementaryAttestationInfo` 才会同源且完整。
+    /// 不再等 boot_done：开机早期列表还没备齐时解析会失败并直接返回，下一次再试。
+    /// 早期那份残缺列表（实测只 4 个模块）在 inproc 下不会被采用，见
+    /// `apex::resolve_module_info_bundle`。证书里的 [724] 和
+    /// `getSupplementaryAttestationInfo` 因此始终同源。
     fn ensure_module_hash(&self, ta: &mut KeyMintTa, version_number: i32) {
         if version_number < 400 || self.inner.module_hash_ready.load(Ordering::Relaxed) {
             return;
         }
-        if !crate::global::boot_done_present() {
-            return;
-        }
-        // boot_done 后解析最终 APEX 列表并装进本进程；inproc 不会落进早期副本。
+        // 不再等 boot_done：开机早期 APEX 还没备齐时 resolve 会失败并直接返回，
+        // 下一次出证再试。之前的 boot_done 闸一旦这个标记缺失/时基不对，就会出现
+        // “重启后永远不装 724”的回归。
         if crate::global::module_info_bundle().is_none() {
             if let Err(error) = crate::resolve_and_install_module_info_bundle() {
                 warn!("failed to initialize moduleHash input lazily: {error:#}");
@@ -1126,7 +1127,7 @@ impl KeyMintWrapper {
         }
         self.inner.module_hash_ready.store(true, Ordering::Relaxed);
         info!(
-            "moduleHash lazily applied after boot_done ({} active modules, sha256 {} bytes)",
+            "moduleHash lazily applied ({} active modules, sha256 {} bytes)",
             bundle.modules.len(),
             bundle.sha256.len()
         );
@@ -1609,9 +1610,9 @@ fn init_keymint_ta(security_level: SecurityLevel, config: &Config) -> Result<Key
         return Err(Error::Km(ErrorCode::UNKNOWN_ERROR)).context(err!("Failed to set HAL version"));
     }
 
-    // MODULE_HASH（724）不再在开机时下发：此时 APEX 往往还没全部激活，先读到的
-    // 列表是残缺的（实测只 4 个）。改由 `KeyMintWrapper::ensure_module_hash` 在
-    // boot_done 之后第一次出证时懒加载并下发给 TA；V3 设备在那里按版本跳过。
+    // MODULE_HASH（724）不在这里下发：开机早期 APEX 往往还没全部激活，读到的列表
+    // 是残缺的（实测只 4 个）。改由 `KeyMintWrapper::ensure_module_hash` 在出证/导入
+    // 前懒加载并下发给 TA（解析失败就下次再试）；V3 设备在那里按版本跳过。
 
     // 早期启动已经结束：这个进程里一确认过就补发一次，不管当时包装器建没建。
     if EARLY_BOOT_ENDED.load(Ordering::Acquire)

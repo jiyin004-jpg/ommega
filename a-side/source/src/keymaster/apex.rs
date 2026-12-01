@@ -98,14 +98,27 @@ struct ApexInfoXml {
 pub fn resolve_module_info_bundle() -> Result<ModuleInfoBundle> {
     // 1) daemon 从 init 命名空间同步过来的最终列表。keystore2 自己的
     //    `/apex/apex-info-list.xml` 是开机早期副本（实测只有 4 条），不能用。
-    match load_apex_info_list(FINAL_APEX_INFO_LIST_PATH) {
-        Ok(modules) => {
-            return ModuleInfoBundle::from_modules(modules, ModuleInfoSource::ApexInfoList);
-        }
-        Err(error) => log::debug!(
-            "failed to read {}: {error:#}; trying init namespace",
+    //
+    //    这份文件在 /data 里跨开机保留，daemon 只在 boot_done 之后才覆盖。开机早期
+    //    直接读可能拿到上一次开机那份（OTA 之后版本码就过期了），而 bundle 装上就
+    //    不再刷新。所以先确认它确实是本次开机写的。
+    let final_list_is_stale = std::fs::metadata(FINAL_APEX_INFO_LIST_PATH)
+        .is_ok_and(|meta| !crate::global::modified_during_current_boot(&meta));
+    if final_list_is_stale {
+        log::debug!(
+            "ignoring {} left by a previous boot; trying init namespace",
             FINAL_APEX_INFO_LIST_PATH
-        ),
+        );
+    } else {
+        match load_apex_info_list(FINAL_APEX_INFO_LIST_PATH) {
+            Ok(modules) => {
+                return ModuleInfoBundle::from_modules(modules, ModuleInfoSource::ApexInfoList);
+            }
+            Err(error) => log::debug!(
+                "failed to read {}: {error:#}; trying init namespace",
+                FINAL_APEX_INFO_LIST_PATH
+            ),
+        }
     }
     // 2) 直接读 init 命名空间（root / 有 ptrace 权限的调用方可用）。
     match load_apex_info_list(GLOBAL_APEX_INFO_LIST_PATH) {
