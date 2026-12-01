@@ -586,10 +586,21 @@ impl KeystoreService {
 
     fn get_supplementary_attestation_info(&self, tag: Tag) -> Result<Vec<u8>> {
         match tag {
-            Tag::MODULE_HASH => crate::global::module_info_bundle()
-                .map(|bundle| bundle.encoded_der.clone())
-                .ok_or(Error::Rc(ResponseCode::INFO_NOT_AVAILABLE))
-                .context(err!("MODULE_HASH supplementary info is unavailable")),
+            Tag::MODULE_HASH => {
+                // 开机早期 APEX 还没全部激活；boot_done 后从 daemon 同步的最终
+                // 列表（或 init 命名空间）解析，inproc 也不会落进早期副本。
+                if crate::global::module_info_bundle().is_none()
+                    && crate::global::boot_done_present()
+                {
+                    if let Err(error) = crate::resolve_and_install_module_info_bundle() {
+                        log::warn!("MODULE_HASH resolve failed: {error:#}");
+                    }
+                }
+                crate::global::module_info_bundle()
+                    .map(|bundle| bundle.encoded_der.clone())
+                    .ok_or(Error::Rc(ResponseCode::INFO_NOT_AVAILABLE))
+                    .context(err!("MODULE_HASH supplementary info is unavailable"))
+            }
             _ => Err(Error::Rc(ResponseCode::INVALID_ARGUMENT)).context(err!(
                 "Tag {tag:?} not supported for getSupplementaryAttestationInfo."
             )),

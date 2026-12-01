@@ -222,6 +222,11 @@ fn key_description_der(p: &AttestationParams) -> Vec<u8> {
                 if p.usage_expire_ms.is_some() {
                     sw_tags.push(402);
                 }
+                // MODULE_HASH (724) 是 software-enforced 标签（AOSP KeyCreationResult.aidl），
+                // 必须和真机一样出现在这一侧，不能写进 teeEnforced。
+                if matches!(p.module_hash.as_deref(), Some(hash) if !hash.is_empty()) {
+                    sw_tags.push(724);
+                }
                 sw_tags.sort();
                 for &tag in &sw_tags {
                     match tag {
@@ -252,6 +257,15 @@ fn key_description_der(p: &AttestationParams) -> Vec<u8> {
                             if let Some(app_id) = &p.app_id {
                                 w.next().write_tagged(yasna::Tag::context(709), |w| {
                                     w.write_bytes(app_id);
+                                });
+                            }
+                        }
+                        724 => {
+                            // [724] EXPLICIT OCTET STRING, matching AOSP KeyMint's
+                            // `KM_TAG_MODULE_HASH` encoding.
+                            if let Some(hash) = p.module_hash.as_deref().filter(|h| !h.is_empty()) {
+                                w.next().write_tagged(yasna::Tag::context(724), |w| {
+                                    w.write_bytes(hash);
                                 });
                             }
                         }
@@ -344,11 +358,6 @@ fn write_auth_list(w: yasna::DERWriter<'_>, p: &AttestationParams) {
         if ((710..=717).contains(tag) || *tag == 723) && !tags.contains(tag) {
             tags.push(*tag);
         }
-    }
-    // MODULE_HASH (724): only when the A-side forwarded a non-empty digest, so
-    // older A-side builds keep producing byte-identical leaves.
-    if matches!(p.module_hash.as_deref(), Some(hash) if !hash.is_empty()) {
-        tags.push(724);
     }
     tags.sort();
 
@@ -500,15 +509,6 @@ fn write_auth_list(w: yasna::DERWriter<'_>, p: &AttestationParams) {
                     if let Some(v) = p.boot_patch_level {
                         w.next()
                             .write_tagged(yasna::Tag::context(719), |w| w.write_i64(v));
-                    }
-                }
-                724 => {
-                    // [724] EXPLICIT OCTET STRING, matching AOSP KeyMint's
-                    // `KM_TAG_MODULE_HASH` encoding.
-                    if let Some(hash) = p.module_hash.as_deref().filter(|h| !h.is_empty()) {
-                        w.next().write_tagged(yasna::Tag::context(724), |w| {
-                            w.write_bytes(hash);
-                        });
                     }
                 }
                 _ => {}

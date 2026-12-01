@@ -576,6 +576,9 @@ struct KeyMintWrapperInner {
     /// 只在包装层生效的 `MIN_SECONDS_BETWEEN_OPS`：软件 TA 没有这个字段，
     /// 但真实 KeyMint 会按 key blob 限制操作频率。
     rate_limits: Mutex<HashMap<Vec<u8>, RateLimitEntry>>,
+    /// MODULE_HASH 是否已经下发给 TA。开机早期 APEX 还没全部激活，等
+    /// `boot_done` 之后第一次出证再取，保证拿到最终模块列表。
+    module_hash_ready: AtomicBool,
 }
 
 impl Interface for KeyMintWrapper {}
@@ -754,7 +757,9 @@ impl IKeyMintDevice for KeyMintWrapper {
             key_params: key_parameters,
             attestation_key,
         });
-        let result = self.inner.keymint.lock().unwrap().process_req(req);
+        let mut ta = self.inner.keymint.lock().unwrap();
+        self.ensure_module_hash(&mut ta, version_number);
+        let result = ta.process_req(req);
         let result = match result.rsp {
             Some(PerformOpRsp::DeviceGenerateKey(rsp)) => rsp.ret,
             Some(_) => unreachable!("Unexpected response type"),
@@ -815,7 +820,9 @@ impl IKeyMintDevice for KeyMintWrapper {
             key_data: key_data.to_vec(),
             attestation_key,
         });
-        let result = self.inner.keymint.lock().unwrap().process_req(req);
+        let mut ta = self.inner.keymint.lock().unwrap();
+        self.ensure_module_hash(&mut ta, version_number);
+        let result = ta.process_req(req);
         let result = match result.rsp {
             Some(PerformOpRsp::DeviceImportKey(rsp)) => rsp.ret,
             Some(_) => unreachable!("Unexpected response type"),
@@ -864,7 +871,9 @@ impl IKeyMintDevice for KeyMintWrapper {
             biometric_sid,
         });
 
-        let result = self.inner.keymint.lock().unwrap().process_req(req);
+        let mut ta = self.inner.keymint.lock().unwrap();
+        self.ensure_module_hash(&mut ta, version_number);
+        let result = ta.process_req(req);
         let result = match result.rsp {
             Some(PerformOpRsp::DeviceImportWrappedKey(rsp)) => rsp.ret,
             Some(_) => {
@@ -1079,6 +1088,48 @@ impl IKeyMintDevice for KeyMintWrapper {
 impl KeyMintWrapper {
     pub fn new(security_level: SecurityLevel) -> Result<Self> {
         Self::new_inner(security_level, true)
+    }
+
+    /// 在 boot_done 之后第一次出证前，懒加载 APEX 模块摘要并下发给 TA。
+    ///
+    /// 开机早期 `/apex/apex-info-list.xml` 里很多模块还没激活（实测只 4 个），
+    /// 此时取到的会和真实 framework 的 44 个模块对不上。等 boot_done 再取，
+    /// 证书里的 [724] 和 `getSupplementaryAttestationInfo` 才会同源且完整。
+    fn ensure_module_hash(&self, ta: &mut KeyMintTa, version_number: i32) {
+        if version_number < 400 || self.inner.module_hash_ready.load(Ordering::Relaxed) {
+            return;
+        }
+        if !crate::global::boot_done_present() {
+            return;
+        }
+        // boot_done 后解析最终 APEX 列表并装进本进程；inproc 不会落进早期副本。
+        if crate::global::module_info_bundle().is_none() {
+            if let Err(error) = crate::resolve_and_install_module_info_bundle() {
+                warn!("failed to initialize moduleHash input lazily: {error:#}");
+                return;
+            }
+        }
+        let Some(bundle) = crate::global::module_info_bundle() else {
+            return;
+        };
+        let resp = ta.process_req(PerformOpReq::SetAdditionalAttestationInfo(
+            kmr_wire::SetAdditionalAttestationInfoRequest {
+                info: vec![KeyParam::ModuleHash(bundle.sha256.clone())],
+            },
+        ));
+        if resp.error_code != 0 {
+            warn!(
+                "lazy SetAdditionalAttestationInfo failed: error_code={}",
+                resp.error_code
+            );
+            return;
+        }
+        self.inner.module_hash_ready.store(true, Ordering::Relaxed);
+        info!(
+            "moduleHash lazily applied after boot_done ({} active modules, sha256 {} bytes)",
+            bundle.modules.len(),
+            bundle.sha256.len()
+        );
     }
 
     /// respect_hide 为 false 时跳过 hide_strongbox 判断，只看 HAL 是不是真的在。
@@ -1558,30 +1609,9 @@ fn init_keymint_ta(security_level: SecurityLevel, config: &Config) -> Result<Key
         return Err(Error::Km(ErrorCode::UNKNOWN_ERROR)).context(err!("Failed to set HAL version"));
     }
 
-    // MODULE_HASH（724）与 `getSupplementaryAttestationInfo` 都是 KeyMint 4 才有，
-    // 按本机 VINTF 声明的版本走：V4+ 才写，V3 不写。
-    if profile.version_number < 400 {
-        info!(
-            "moduleHash attestation skipped: KeyMint version {} is below 4",
-            profile.version_number
-        );
-    } else if let Some(bundle) = crate::global::module_info_bundle() {
-        let resp = ta.process_req(PerformOpReq::SetAdditionalAttestationInfo(
-            kmr_wire::SetAdditionalAttestationInfoRequest {
-                info: vec![KeyParam::ModuleHash(bundle.sha256.clone())],
-            },
-        ));
-        if resp.error_code != 0 {
-            return Err(Error::Km(ErrorCode::UNKNOWN_ERROR))
-                .context(err!("Failed to set additional attestation info"));
-        }
-        info!(
-            "moduleHash attestation bootstrap done for KeyMint version {}",
-            profile.version_number
-        );
-    } else {
-        warn!("moduleHash attestation bootstrap skipped because APEX module info bundle is unavailable");
-    }
+    // MODULE_HASH（724）不再在开机时下发：此时 APEX 往往还没全部激活，先读到的
+    // 列表是残缺的（实测只 4 个）。改由 `KeyMintWrapper::ensure_module_hash` 在
+    // boot_done 之后第一次出证时懒加载并下发给 TA；V3 设备在那里按版本跳过。
 
     // 早期启动已经结束：这个进程里一确认过就补发一次，不管当时包装器建没建。
     if EARLY_BOOT_ENDED.load(Ordering::Acquire)
@@ -1722,6 +1752,7 @@ fn shared_keymint_wrapper_inner(security_level: SecurityLevel) -> Result<Arc<Key
         Ok(Arc::new(KeyMintWrapperInner {
             keymint: Mutex::new(init_keymint_ta(security_level, &snapshot)?),
             rate_limits: Mutex::new(HashMap::new()),
+            module_hash_ready: AtomicBool::new(false),
         }))
     })
     .map(Arc::clone)
