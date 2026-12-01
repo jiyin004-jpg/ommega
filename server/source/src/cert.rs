@@ -3689,6 +3689,63 @@ Xt/5rgIhAKcd9MUqGQDOEBWOSMJT91iefsC+ku4SOVF9MDlUHn32
         }
     }
 
+    /// 时间授权 400/401/402 必须落在 softwareEnforced 一侧——AOSP 把它们算作
+    /// KeystoreEnforced，写进 teeEnforced 会和真机形态不一致，检测器据此判
+    /// 「授权组归属错误」。
+    #[test]
+    fn time_authorization_stays_in_software_enforced() {
+        /// Whether the region holds a context-specific tag `n` (long form).
+        fn has_context_tag(region: &[u8], n: u64) -> bool {
+            assert!(n >= 31, "low tag numbers are not covered by this helper");
+            let hi = (((n >> 7) & 0x7f) | 0x80) as u8;
+            let lo = (n & 0x7f) as u8;
+            [0x9fu8, 0xbfu8].iter().any(|first| {
+                region
+                    .windows(3)
+                    .any(|w| w[0] == *first && w[1] == hi && w[2] == lo)
+            })
+        }
+
+        let params = AttestationParams {
+            active_datetime_ms: Some(1_800_000_000_000),
+            origination_expire_ms: Some(1_800_000_001_000),
+            usage_expire_ms: Some(1_800_000_002_000),
+            ..Default::default()
+        };
+        let der = build_attestation_extension_der(&params);
+
+        // KeyDescription ::= SEQUENCE { 6 fixed fields, softwareEnforced, teeEnforced }
+        let mut pos = 0;
+        let outer = take_tlv(&der, &mut pos).expect("KeyDescription SEQUENCE");
+        let mut p = 0;
+        let mut fields = Vec::new();
+        while let Some(tlv) = take_tlv(outer.value, &mut p) {
+            fields.push(tlv);
+        }
+        assert_eq!(fields.len(), 8, "KeyDescription must carry 8 fields");
+        let (software, tee) = (fields[6].value, fields[7].value);
+
+        for tag in [400u64, 401, 402] {
+            assert!(
+                has_context_tag(software, tag),
+                "time authorization {tag} missing from softwareEnforced"
+            );
+            assert!(
+                !has_context_tag(tee, tag),
+                "time authorization {tag} leaked into teeEnforced"
+            );
+        }
+
+        // 不请求时这三个标签都不该凭空出现。
+        let der = build_attestation_extension_der(&AttestationParams::default());
+        for tag in [400u64, 401, 402] {
+            assert!(
+                !has_context_tag(&der, tag),
+                "default params must not emit {tag}"
+            );
+        }
+    }
+
     #[test]
     fn asn1_chain_exposes_the_attestation_application_id() {
         let identity = generate_self_signed("ec", 1).unwrap();

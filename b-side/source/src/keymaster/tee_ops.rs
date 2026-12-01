@@ -98,6 +98,11 @@ pub struct KeySpec {
     /// Certificate validity bounds; default to now / now+10y.
     pub cert_not_before: Option<DateTime>,
     pub cert_not_after: Option<DateTime>,
+    /// KeyMint time authorization (tags 400/401/402); forwarded so the real TEE
+    /// stamps them into the leaf's authorization list.
+    pub active_datetime: Option<DateTime>,
+    pub origination_expire: Option<DateTime>,
+    pub usage_expire: Option<DateTime>,
     /// Certificate serial (A-side CERTIFICATE_SERIAL tag); optional.
     pub cert_serial: Option<Vec<u8>>,
     /// Device-property / ID-attestation tags requested by the app, as `(KeyMint
@@ -991,6 +996,19 @@ fn build_attestation_params(
         spec.cert_not_after.unwrap_or_else(after_date_time),
     ));
 
+    // KeyMint 时间授权（400/401/402）：A 侧 device_attest_context 原样带过来的
+    // active_datetime_ms / origination_expire_ms / usage_expire_ms。不下发的话
+    // 本地 TEE 铸出的链里没有这三个标签，检测器会判「密钥生效时间授权缺失」。
+    if let Some(v) = spec.active_datetime {
+        params.push(KeyParam::ActiveDatetime(v));
+    }
+    if let Some(v) = spec.origination_expire {
+        params.push(KeyParam::OriginationExpireDatetime(v));
+    }
+    if let Some(v) = spec.usage_expire {
+        params.push(KeyParam::UsageExpireDatetime(v));
+    }
+
     // Certificate subject (DER X500Name), when the app requested one.
     if let Some(subject) = &spec.cert_subject_der {
         params.push(KeyParam::CertificateSubject(subject.clone()));
@@ -1794,5 +1812,58 @@ mod tests {
             KeyParam::UnlockedDeviceRequired
         ));
         assert!(user_auth_param(510, 1).is_err());
+    }
+
+    /// 时间授权 400/401/402 必须原样下发给真 TEE：缺了它们，铸出的叶子授权列表里
+    /// 就没有「密钥什么时候生效 / 过期」，检测器判「密钥生效时间授权缺失」。
+    #[test]
+    fn build_attestation_params_forwards_time_authorization() {
+        use crate::android::hardware::security::keymint::KeyParameterValue::KeyParameterValue as KmKeyParameterValue;
+        use crate::android::hardware::security::keymint::Tag::Tag;
+
+        let spec = KeySpec {
+            algorithm: KeyAlgorithm::EcP256,
+            active_datetime: Some(DateTime {
+                ms_since_epoch: 1_800_000_000_000,
+            }),
+            origination_expire: Some(DateTime {
+                ms_since_epoch: 1_800_000_001_000,
+            }),
+            usage_expire: Some(DateTime {
+                ms_since_epoch: 1_800_000_002_000,
+            }),
+            ..Default::default()
+        };
+        let params = build_attestation_params(&[0x30, 0x00], b"challenge", &spec, 300).unwrap();
+
+        for (tag, want) in [
+            (Tag::ACTIVE_DATETIME, 1_800_000_000_000),
+            (Tag::ORIGINATION_EXPIRE_DATETIME, 1_800_000_001_000),
+            (Tag::USAGE_EXPIRE_DATETIME, 1_800_000_002_000),
+        ] {
+            let got = params.iter().find(|p| p.tag == tag).unwrap_or_else(|| {
+                panic!("time authorization tag {tag:?} not forwarded to the TEE")
+            });
+            assert_eq!(
+                got.value,
+                KmKeyParameterValue::DateTime(want),
+                "wrong value for {tag:?}"
+            );
+        }
+
+        // 请求没带这三项时不能凭空补，否则授权列表和 A 端请求对不上。
+        let params =
+            build_attestation_params(&[0x30, 0x00], b"challenge", &KeySpec::default(), 300)
+                .unwrap();
+        for tag in [
+            Tag::ACTIVE_DATETIME,
+            Tag::ORIGINATION_EXPIRE_DATETIME,
+            Tag::USAGE_EXPIRE_DATETIME,
+        ] {
+            assert!(
+                !params.iter().any(|p| p.tag == tag),
+                "default spec must not forward {tag:?}"
+            );
+        }
     }
 }
