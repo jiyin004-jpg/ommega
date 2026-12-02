@@ -557,6 +557,8 @@ pub async fn card_config(State(state): State<AppState>) -> Response {
         .collect();
     Json(json!({
         "status": "ok",
+        "title": cfg.card_shop_title,
+        "extra_shop_base": cfg.card_extra_shop_base,
         "roles": roles,
         "month_price_cents": cfg.pay_price_month_cents,
         "year_price_cents": cfg.pay_price_year_cents,

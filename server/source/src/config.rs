@@ -109,6 +109,10 @@ pub struct Config {
     pub card_allow_custom_pair: bool,
     /// 不允许自定义时使用的默认配对组；留空表示不限制（与任意私卡互通）。
     pub card_default_pair_id: String,
+    /// 本实例卡店的产品名（统一页面上显示）。
+    pub card_shop_title: String,
+    /// 统一页面上的第二个商品入口（API 前缀），例如 `/s8080`；空 = 只有一个商品。
+    pub card_extra_shop_base: String,
     /// 虎皮椒微信商户号（appid / appsecret）。
     pub pay_wx_appid: String,
     pub pay_wx_secret: String,
@@ -176,6 +180,8 @@ impl Default for Config {
             card_sell_roles: "a,b".to_string(),
             card_allow_custom_pair: true,
             card_default_pair_id: String::new(),
+            card_shop_title: "官方转发（A/B 私卡）".to_string(),
+            card_extra_shop_base: String::new(),
             pay_wx_appid: String::new(),
             pay_wx_secret: String::new(),
             pay_ali_appid: String::new(),
@@ -381,6 +387,12 @@ impl Config {
         }
         if let Some(v) = env_or_dotenv(&dotenv, "CARD_DEFAULT_PAIR_ID") {
             cfg.card_default_pair_id = v.trim().to_string();
+        }
+        if let Some(v) = env_or_dotenv(&dotenv, "CARD_SHOP_TITLE") {
+            cfg.card_shop_title = v.trim().to_string();
+        }
+        if let Some(v) = env_or_dotenv(&dotenv, "CARD_EXTRA_SHOP_BASE") {
+            cfg.card_extra_shop_base = v.trim().trim_end_matches('/').to_string();
         }
         for (env, dst) in [
             ("PAY_WX_APPID", &mut cfg.pay_wx_appid),
