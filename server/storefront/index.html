@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OMMEGA 官方购卡</title>
+<title>OMMEGA 购卡</title>
 <style>
   :root {
     --bg: #0b0f14; --panel: #111823; --panel2: #0f1620;
@@ -60,16 +60,16 @@
 </head>
 <body>
 <div class="wrap">
-  <h1>OMMEGA 官方购卡</h1>
-  <div class="sub">官方转发服务，质量可靠；支付宝扫码支付，支付成功后自动发卡。</div>
+  <h1>OMMEGA 购卡</h1>
+  <div class="sub">我们提供服务器中转；转发由你自己的 A/B 设备完成。支付宝扫码支付，成功后自动发卡。</div>
 
   <div class="panel">
     <h2>购买说明</h2>
     <div class="body">
       <ol class="steps">
-        <li><b>官方转发（A/B 私卡）</b>：使用我们提供的转发服务，稳定可靠，无需自备另一端的设备；A/B 端都可买。</li>
-        <li><b>官方证书 Token（仅 A 端）</b>：证书由我们的服务器提供，只卖 A 端，没有 B 端选项；配对组固定、同组互通。</li>
-        <li><b>自建转发</b>：需要你自己或对方提供另一端设备；只有一张卡通常无法使用，除非有人愿意提供 B 端。</li>
+        <li><b>服务器中转</b>：我们只提供中转服务器，A/B 两端需要你自己的设备（自己转发）。</li>
+        <li><b>仅 A 端 Token（证书服务）</b>：证书由我们服务器提供，只卖 A 端，没有 B 端选项。</li>
+        <li><b>只有一张卡通常无法使用</b>，除非另一端有人愿意提供设备。</li>
         <li><b>配对规则</b>：同一配对组的 A/B 卡互通；配对组留空表示不限制，可与任意私卡配对。</li>
         <li><b>有效期</b>：首次使用时开始计时；月卡 30 天，年卡 365 天。</li>
       </ol>
@@ -121,8 +121,8 @@
   <div class="panel">
     <h2>已购卡查询 / 解绑</h2>
     <div class="body">
-      <div class="kv"><span>官方转发</span><a href="https://jiyin004.dedyn.io/card" target="_blank" rel="noopener">https://jiyin004.dedyn.io/card</a></div>
-      <div class="kv"><span>证书 Token</span><a href="https://jiyin004.dedyn.io/s8080/card" target="_blank" rel="noopener">https://jiyin004.dedyn.io/s8080/card</a></div>
+      <div class="kv"><span>A/B 私卡</span><a href="https://jiyin004.dedyn.io/card" target="_blank" rel="noopener">https://jiyin004.dedyn.io/card</a></div>
+      <div class="kv"><span>仅 A 端 Token</span><a href="https://jiyin004.dedyn.io/s8080/card" target="_blank" rel="noopener">https://jiyin004.dedyn.io/s8080/card</a></div>
       <div class="hint">在对应服务的页面输入卡密即可查询、解绑设备。</div>
     </div>
   </div>
@@ -132,8 +132,8 @@
 (function () {
   var $ = function (id) { return document.getElementById(id); };
   var PRODUCTS = [
-    { key: 'relay', base: '', fallback: '官方转发（A/B 私卡）', desc: '我们提供转发服务，A/B 端都可买，可自定义配对组' },
-    { key: 'serverbox', base: '/s8080', fallback: '官方证书 Token（仅 A 端）', desc: '服务器证书，只卖 A 端，无 B 端，固定配对组互通' }
+    { key: 'relay', base: '', fallback: 'A/B 私卡（自己转发）', desc: '服务器中转，A/B 两端需自备设备，可自定义配对组' },
+    { key: 'serverbox', base: '/s8080', fallback: '仅 A 端 Token（证书服务）', desc: '证书由服务器提供，无 B 端，固定配对组互通' }
   ];
   var loaded = [];       // [{p, cfg, ok}]
   var current = null;    // selected entry

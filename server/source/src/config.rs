@@ -180,7 +180,7 @@ impl Default for Config {
             card_sell_roles: "a,b".to_string(),
             card_allow_custom_pair: true,
             card_default_pair_id: String::new(),
-            card_shop_title: "官方转发（A/B 私卡）".to_string(),
+            card_shop_title: "A/B 私卡（自己转发）".to_string(),
             card_extra_shop_base: String::new(),
             pay_wx_appid: String::new(),
             pay_wx_secret: String::new(),
