@@ -11,6 +11,7 @@
 - 提升 SOTER 接管后的隐蔽性，减少被检测识别的特征。
 - 服务端证书与加解密处理同步升级，稳定性提升。
 - B 端随同版本发布，无功能性改动。
+- 购卡页和 A / B 端「关于」面板补上 Telegram 频道 @OMMEGA6 的入口。
 
 ### English
 
@@ -21,3 +22,4 @@
 - Improved stealth after SOTER takeover, reducing detectable traces.
 - Server certificate and encryption handling were upgraded for stability.
 - B side is released alongside; no functional changes.
+- The card store page and the A / B side About panels now link to the Telegram channel @OMMEGA6.

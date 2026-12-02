@@ -49,6 +49,7 @@
   .kv span { color: var(--muted); min-width: 64px; }
   .kv code { color: #9ecbff; word-break: break-all; }
   .hint { color: var(--muted); font-size: 12.5px; margin-top: 10px; }
+  .foot { color: var(--muted); font-size: 12.5px; text-align: center; margin-top: 14px; }
   a { color: #7aa2ff; }
   .products { display: flex; gap: 10px; flex-wrap: wrap; }
   .products label {
@@ -63,7 +64,8 @@
 <body>
 <div class="wrap">
   <h1>OMMEGA 购卡</h1>
-  <div class="sub">服务器中转；支付宝扫码支付，成功后自动发卡。</div>
+  <div class="sub">服务器中转；支付宝扫码支付，成功后自动发卡。<br>
+    有问题到 Telegram 频道 <b>@OMMEGA6</b> 找我们。</div>
 
   <div class="panel">
     <h2>购买说明</h2>
@@ -115,7 +117,7 @@
         <div class="kv"><span>配对组</span><b id="outPair"></b></div>
         <div class="kv"><span>卡密</span><code id="outToken"></code></div>
       </div>
-      <div class="hint">支付成功后页面会自动显示卡密。未到账请勿重复下单。</div>
+      <div class="hint">支付成功后页面会自动显示卡密。未到账请勿重复下单；支付出了异常、或者卡密没收到，到 Telegram 频道 <a href="https://t.me/OMMEGA6" target="_blank" rel="noopener">@OMMEGA6</a> 找我们处理。</div>
     </div>
   </div>
 
@@ -134,9 +136,12 @@
         <div class="kv"><span>有效期至</span><b id="lkExp"></b></div>
         <div class="kv"><span>绑定设备</span><b id="lkBound"></b></div>
         <button id="btnUnbind" class="danger">解绑设备</button>
+        <div class="hint">解绑只清设备绑定，激活时间和有效期不变，下次使用重新绑定。自助解绑不成功时，到 Telegram 频道 <a href="https://t.me/OMMEGA6" target="_blank" rel="noopener">@OMMEGA6</a> 找管理员处理。</div>
       </div>
     </div>
   </div>
+
+  <div class="foot">Telegram 频道：<a href="https://t.me/OMMEGA6" target="_blank" rel="noopener">@OMMEGA6</a></div>
 </div>
 
 <script>
