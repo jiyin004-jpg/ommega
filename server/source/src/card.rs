@@ -18,8 +18,6 @@ use std::sync::Arc;
 
 use crate::handlers::AppState;
 
-const YEAR_PRICE_CENTS: i64 = 2000; // 20.00 CNY（仅作缺省，实际读 cfg.pay_price_cents）
-
 fn json_err(status: StatusCode, msg: &str) -> Response {
     (status, Json(json!({ "error": msg }))).into_response()
 }
@@ -63,54 +61,86 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 #[derive(serde::Deserialize)]
 pub struct OrderBody {
-    pub card_type: String, // "year"
+    pub card_type: String, // "month" | "year"
     pub role: String,      // "a" | "b"
     #[serde(default)]
     pub contact: String, // buyer contact (used to query the card later)
     #[serde(default)]
     pub pay_type: String, // "alipay" | "wxpay"
+    /// 可选配对组；只在允许自定义的实例（8443 卡店）生效。
+    #[serde(default)]
+    pub pair_id: String,
 }
 
-/// POST /api/card/order/ — create a pending year-card order.
+/// 这个实例是否出售该端。
+fn role_allowed(roles: &str, role: &str) -> bool {
+    roles
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|s| s == role)
+}
+
+/// POST /api/card/order/ — create a pending month/year card order.
 pub async fn card_order(State(state): State<AppState>, Json(body): Json<OrderBody>) -> Response {
-    if body.card_type != "year" {
-        return json_err(StatusCode::BAD_REQUEST, "only yearly cards are sold");
+    let cfg = &state.cfg;
+    let card_type = body.card_type.trim().to_ascii_lowercase();
+    if card_type != "month" && card_type != "year" {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "card_type must be 'month' or 'year'",
+        );
     }
-    if body.role != "a" && body.role != "b" {
+    let role = body.role.trim().to_ascii_lowercase();
+    if role != "a" && role != "b" {
         return json_err(StatusCode::BAD_REQUEST, "role must be 'a' or 'b'");
+    }
+    if !role_allowed(&cfg.card_sell_roles, &role) {
+        return json_err(StatusCode::BAD_REQUEST, "this role is not sold here");
     }
     if body.contact.trim().is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "contact is required");
     }
-    let pay_type = if body.pay_type == "wxpay" {
-        "wxpay"
+    let is_xunhupay = cfg.pay_provider.eq_ignore_ascii_case("xunhupay");
+    let want_wx = body.pay_type.trim().eq_ignore_ascii_case("wxpay");
+    if want_wx && is_xunhupay && (cfg.pay_wx_appid.is_empty() || cfg.pay_wx_secret.is_empty()) {
+        return json_err(StatusCode::BAD_REQUEST, "wechat pay is not available");
+    }
+    let pay_type = if want_wx { "wxpay" } else { "alipay" };
+    let (price_cents, label) = if card_type == "year" {
+        (cfg.pay_price_year_cents.max(1), "年卡")
     } else {
-        "alipay"
+        (cfg.pay_price_month_cents.max(1), "月卡")
     };
+    let pair_id = if cfg.card_allow_custom_pair {
+        body.pair_id.trim().to_string()
+    } else {
+        cfg.card_default_pair_id.trim().to_string()
+    };
+    if pair_id.len() > 64 {
+        return json_err(StatusCode::BAD_REQUEST, "pair_id too long (<= 64)");
+    }
     let Some(db) = &state.db else {
         return json_err(StatusCode::NOT_FOUND, "no db");
     };
-    // 价格只有一个来源：配置。`YEAR_PRICE_CENTS` 只是没有配置时的缺省。
-    let price_cents = if state.cfg.pay_price_cents > 0 {
-        state.cfg.pay_price_cents
-    } else {
-        YEAR_PRICE_CENTS
-    };
     let order_id = generate_order_id();
-    // Buying a year card grants 1 bonus lottery draw.
+    // Buying a card grants 1 bonus lottery draw.
     {
         let oid = order_id.clone();
-        let role = body.role.clone();
+        let role = role.clone();
+        let card_type = card_type.clone();
+        let pair_id = pair_id.clone();
         let contact = body.contact.trim().to_string();
         let created = db_call(db.clone(), move |db| {
             db.create_card_order(crate::db::NewCardOrder {
                 order_id: &oid,
-                card_type: "year",
+                card_type: &card_type,
                 role: &role,
                 price_cents,
                 bonus_draws: 1,
                 contact: &contact,
                 pay_type,
+                pair_id: &pair_id,
             })
         })
         .await;
@@ -122,18 +152,17 @@ pub async fn card_order(State(state): State<AppState>, Json(body): Json<OrderBod
     let mut resp = json!({
         "status": "ok",
         "order_id": order_id,
-        "card_type": "year",
-        "role": body.role,
+        "card_type": card_type,
+        "role": role,
         "price_cents": price_cents,
         "pay_type": pay_type,
+        "pair_id": pair_id,
         "contact": body.contact.trim(),
         "message": "order created; awaiting payment",
     });
 
     // 配了支付渠道就下单并把二维码/跳转地址直接返回给前端。
     // `epay`：`PAY_PID`/`PAY_KEY` 一套；`xunhupay`：微信/支付宝各一套商户号。
-    let cfg = &state.cfg;
-    let is_xunhupay = cfg.pay_provider.eq_ignore_ascii_case("xunhupay");
     let gateway_url = if cfg.pay_gateway.is_empty() && is_xunhupay {
         "https://api.xunhupay.com/payment/do.html"
     } else {
@@ -154,14 +183,12 @@ pub async fn card_order(State(state): State<AppState>, Json(body): Json<OrderBod
     }
 
     let money = format!("{:.2}", price_cents as f64 / 100.0);
-    let name = if cfg.pay_product_name.is_empty() {
-        format!(
-            "OMMEGA 年卡({}端)",
-            if body.role == "a" { "A" } else { "B" }
-        )
+    let base = if cfg.pay_product_name.is_empty() {
+        "OMMEGA".to_string()
     } else {
         cfg.pay_product_name.clone()
     };
+    let name = format!("{base} {label}({}端)", if role == "a" { "A" } else { "B" });
     let gw = crate::pay::Gateway {
         url: gateway_url,
         pid: appid,
@@ -519,11 +546,34 @@ async fn xunhupay_notify(
     }
 }
 
-/// GET /api/card/price/ — 年卡价格，页面与下单共用同一个来源。
+/// GET /api/card/config/ — 卡店配置：可售端、价格、支付方式、配对组规则。
+pub async fn card_config(State(state): State<AppState>) -> Response {
+    let cfg = &state.cfg;
+    let roles: Vec<&str> = cfg
+        .card_sell_roles
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    Json(json!({
+        "status": "ok",
+        "roles": roles,
+        "month_price_cents": cfg.pay_price_month_cents,
+        "year_price_cents": cfg.pay_price_year_cents,
+        "currency": "CNY",
+        "show_wechat": !cfg.pay_wx_appid.is_empty() && !cfg.pay_wx_secret.is_empty(),
+        "allow_custom_pair": cfg.card_allow_custom_pair,
+        "default_pair_id": cfg.card_default_pair_id,
+    }))
+    .into_response()
+}
+
+/// GET /api/card/price/ — 价格（兼容旧页面）。
 pub async fn card_price(State(state): State<AppState>) -> Response {
     Json(json!({
         "status": "ok",
-        "year_price_cents": state.cfg.pay_price_cents,
+        "month_price_cents": state.cfg.pay_price_month_cents,
+        "year_price_cents": state.cfg.pay_price_year_cents,
         "currency": "CNY",
     }))
     .into_response()

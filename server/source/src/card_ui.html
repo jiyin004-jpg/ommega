@@ -79,35 +79,32 @@
 <div class="wrap">
   <h1>卡密购买</h1>
   <div class="sub">
-    A / B 端年卡 <b id="subPrice">¥--</b> / 年，支持支付宝、微信扫码，支付成功后自动发卡。
+    官方转发服务，质量可靠；支付宝扫码支付，成功后自动发卡。
   </div>
 
   <div class="panel">
-    <h2>选择卡密</h2>
+    <h2>购买说明</h2>
     <div class="body">
-      <div class="cards">
-        <div class="card">
-          <div class="name">A 端年卡</div>
-          <div class="price"><span id="priceA">¥--</span> / 年</div>
-          <div class="desc">A 端设备接入 · 有效期 1 年</div>
-        </div>
-        <div class="card">
-          <div class="name">B 端年卡</div>
-          <div class="price"><span id="priceB">¥--</span> / 年</div>
-          <div class="desc">B 端设备接入 · 有效期 1 年</div>
-        </div>
-      </div>
+      <ol class="steps">
+        <li><b>官方转发（推荐）</b>：使用我们提供的转发服务，稳定可靠，无需自备另一端的设备。</li>
+        <li><b>自建转发</b>：需要你自己或对方提供另一端设备；只有一张卡通常无法使用，除非有人愿意提供 B 端。</li>
+        <li><b>配对规则</b>：同一配对组的 A/B 卡互通；配对组留空表示不限制，可与任意私卡配对。</li>
+        <li><b>有效期</b>：首次使用时开始计时；月卡 30 天，年卡 365 天。</li>
+      </ol>
     </div>
   </div>
 
   <div class="panel">
-    <h2>在线购买（支付宝 / 微信）</h2>
+    <h2>在线购买</h2>
     <div class="body">
       <div class="row">
-        <select id="buyRole">
-          <option value="a">A 端年卡</option>
-          <option value="b">B 端年卡</option>
+        <select id="buyRole"></select>
+        <select id="buyTerm">
+          <option value="month">月卡</option>
+          <option value="year">年卡</option>
         </select>
+      </div>
+      <div class="row">
         <select id="buyType">
           <option value="alipay">支付宝</option>
           <option value="wxpay">微信支付</option>
@@ -116,10 +113,14 @@
       <div class="row">
         <input id="buyContact" placeholder="联系方式（QQ / 微信 / 邮箱，用于找回卡密）" autocomplete="off">
       </div>
+      <div class="row" id="pairRow" hidden>
+        <input id="buyPair" placeholder="配对组（选填；留空=不限制，可与任意私卡配对）" autocomplete="off">
+      </div>
       <div class="row">
         <button id="btnBuy">购买</button>
       </div>
       <div id="buyMsg" class="msg"></div>
+      <div id="pairNote" class="hint" hidden></div>
       <div id="buyQrWrap" class="qr" hidden>
         <img id="buyQr" alt="支付二维码">
         <a id="buyLink" class="tip" href="#" target="_blank" rel="noopener">在手机上打开支付</a>
@@ -127,6 +128,7 @@
       </div>
       <div id="buyResult" class="info" hidden>
         <div class="kv"><span>类型</span><b id="buyRoleOut"></b></div>
+        <div class="kv"><span>配对组</span><b id="buyPairOut"></b></div>
         <div class="kv"><span>卡密</span><code id="buyToken"></code></div>
       </div>
       <div class="hint">支付成功后页面会自动显示卡密。未到账请勿重复下单；有问题进群 1093994527。</div>
@@ -271,12 +273,14 @@
     if (e.key === "Enter") btnLookup.click();
   });
 
-  // ---- 在线购买：下单 -> 扫码 -> 轮询自动出卡 ----
-  var buyRole = $("buyRole"), buyType = $("buyType"), buyContact = $("buyContact");
-  var btnBuy = $("btnBuy"), buyMsg = $("buyMsg"), buyQr = $("buyQr"),
-      buyQrWrap = $("buyQrWrap"), buyLink = $("buyLink"), buyResult = $("buyResult"),
-      buyToken = $("buyToken"), buyRoleOut = $("buyRoleOut");
-  var pollTimer = null;
+  // ---- 在线购买：配置 -> 下单 -> 扫码 -> 轮询自动出卡 ----
+  var buyRole = $("buyRole"), buyTerm = $("buyTerm"), buyType = $("buyType"),
+      buyContact = $("buyContact"), buyPair = $("buyPair"), pairRow = $("pairRow"),
+      pairNote = $("pairNote"), btnBuy = $("btnBuy"), buyMsg = $("buyMsg"),
+      buyQr = $("buyQr"), buyQrWrap = $("buyQrWrap"), buyLink = $("buyLink"),
+      buyResult = $("buyResult"), buyToken = $("buyToken"),
+      buyRoleOut = $("buyRoleOut"), buyPairOut = $("buyPairOut");
+  var pollTimer = null, priceMonth = 0, priceYear = 0;
 
   function setBuyMsg(text, kind) {
     buyMsg.textContent = text || "";
@@ -284,16 +288,49 @@
   }
   function fmtMoney(cents) { return "¥" + (cents / 100).toFixed(2); }
   function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+  function termLabel(t) { return t === "year" ? "年卡" : "月卡"; }
+  function updateBuyBtn() {
+    var c = buyTerm.value === "year" ? priceYear : priceMonth;
+    btnBuy.textContent = "购买 " + termLabel(buyTerm.value) + " " + fmtMoney(c);
+  }
 
-  fetch("/api/card/price/").then(function (r) { return r.json(); }).then(function (d) {
-    var txt = fmtMoney(d.year_price_cents || 0);
-    $("subPrice").textContent = txt;
-    $("priceA").textContent = txt;
-    $("priceB").textContent = txt;
-    btnBuy.textContent = "购买 " + txt;
-  }).catch(function () {});
+  fetch("/api/card/config/").then(function (r) { return r.json(); }).then(function (d) {
+    priceMonth = d.month_price_cents || 0;
+    priceYear = d.year_price_cents || 0;
 
-  function startPoll(orderId) {
+    buyRole.innerHTML = "";
+    (d.roles && d.roles.length ? d.roles : ["a", "b"]).forEach(function (r) {
+      var o = document.createElement("option");
+      o.value = r;
+      o.textContent = r === "a" ? "A 端" : "B 端";
+      buyRole.appendChild(o);
+    });
+
+    // 微信通道没配就隐藏。
+    if (!d.show_wechat) {
+      var wx = Array.prototype.slice.call(buyType.options).filter(function (o) {
+        return o.value === "wxpay";
+      })[0];
+      if (wx) buyType.removeChild(wx);
+    }
+    // 配对组：只有允许自定义的实例才显示输入框。
+    if (d.allow_custom_pair) {
+      pairRow.hidden = false;
+    } else {
+      pairRow.hidden = true;
+      pairNote.hidden = false;
+      pairNote.textContent = d.default_pair_id
+        ? "本店固定配对组：" + d.default_pair_id + "（同组互通）"
+        : "本店使用默认配对组（互通）。";
+    }
+    buyTerm.querySelector('option[value="month"]').textContent = "月卡 " + fmtMoney(priceMonth);
+    buyTerm.querySelector('option[value="year"]').textContent = "年卡 " + fmtMoney(priceYear);
+    updateBuyBtn();
+  }).catch(function () { updateBuyBtn(); });
+
+  buyTerm.addEventListener("change", updateBuyBtn);
+
+  function startPoll(orderId, label, pair) {
     stopPoll();
     var tries = 0;
     pollTimer = setInterval(function () {
@@ -308,7 +345,8 @@
         if (d.order_status === "delivered" && d.token) {
           stopPoll();
           buyToken.textContent = d.token;
-          buyRoleOut.textContent = (d.role === "a" ? "A 端" : "B 端") + "年卡";
+          buyRoleOut.textContent = (d.role === "a" ? "A 端" : "B 端") + label;
+          buyPairOut.textContent = pair || "未设置（不限制）";
           buyResult.hidden = false;
           buyQrWrap.hidden = true;
           setBuyMsg("支付成功，卡密已生成", "ok");
@@ -322,15 +360,18 @@
   btnBuy.addEventListener("click", function () {
     var contact = buyContact.value.trim();
     if (!contact) { setBuyMsg("先填联系方式（QQ/微信/邮箱）", "err"); return; }
+    var pair = pairRow.hidden ? "" : buyPair.value.trim();
+    var term = buyTerm.value;
     stopPoll();
     buyResult.hidden = true;
     btnBuy.disabled = true;
     setBuyMsg("正在创建订单…");
     post("/api/card/order/", {
-      card_type: "year",
+      card_type: term,
       role: buyRole.value,
       pay_type: buyType.value,
-      contact: contact
+      contact: contact,
+      pair_id: pair
     }).then(function (res) {
       btnBuy.disabled = false;
       var d = res.data || {};
@@ -345,7 +386,7 @@
       if (d.pay_url) { buyLink.href = d.pay_url; buyLink.hidden = false; }
       else { buyLink.hidden = true; }
       setBuyMsg("订单已创建，请扫码支付；支付成功后会自动出卡");
-      startPoll(d.order_id);
+      startPoll(d.order_id, termLabel(term), pair);
     }).catch(function (e) {
       btnBuy.disabled = false;
       setBuyMsg("请求失败：" + e.message, "err");

@@ -177,6 +177,7 @@ pub struct NewCardOrder<'a> {
     pub bonus_draws: i64,
     pub contact: &'a str,
     pub pay_type: &'a str, // "alipay" | "wxpay" | ""
+    pub pair_id: &'a str,  // 发卡时写入的配对组，空 = 不限制
 }
 
 #[derive(Debug, Clone)]
@@ -1150,11 +1151,12 @@ impl Db {
             bonus_draws,
             contact,
             pay_type,
+            pair_id,
         } = order;
         let mut conn = self.conn()?;
         conn.exec_drop(
-            "INSERT INTO card_order (order_id, card_type, role, price_cents, bonus_draws, contact, pay_type)
-             VALUES (:order_id, :card_type, :role, :price_cents, :bonus_draws, :contact, :pay_type)",
+            "INSERT INTO card_order (order_id, card_type, role, price_cents, bonus_draws, contact, pay_type, pair_id)
+             VALUES (:order_id, :card_type, :role, :price_cents, :bonus_draws, :contact, :pay_type, :pair_id)",
             params! {
                 "order_id" => order_id,
                 "card_type" => card_type,
@@ -1163,6 +1165,7 @@ impl Db {
                 "bonus_draws" => bonus_draws,
                 "contact" => contact,
                 "pay_type" => pay_type,
+                "pair_id" => pair_id,
             },
         )?;
         Ok(())
@@ -1244,7 +1247,7 @@ impl Db {
         conn.query_drop("BEGIN")?;
         let rows: Vec<mysql::Row> = conn
             .exec(
-                "SELECT id, status, token_id FROM card_order WHERE order_id = :oid FOR UPDATE",
+                "SELECT id, status, token_id, pair_id FROM card_order WHERE order_id = :oid FOR UPDATE",
                 params! { "oid" => order_id },
             )
             .inspect_err(|_| {
@@ -1271,10 +1274,11 @@ impl Db {
             _ => MONTH_SECS,
         };
         let note = format!("card:{card_type}");
+        let pair_id = row_str(row, "pair_id");
         if let Err(e) = conn.exec_drop(
-            "INSERT INTO api_token (token, role, duration_seconds, note, enabled, created_at)
-             VALUES (:t, :r, :d, :n, 1, NOW())",
-            params! { "t" => &token, "r" => role, "d" => duration, "n" => &note },
+            "INSERT INTO api_token (token, role, duration_seconds, note, enabled, created_at, pair_id, kind)
+             VALUES (:t, :r, :d, :n, 1, NOW(), :p, 'pair')",
+            params! { "t" => &token, "r" => role, "d" => duration, "n" => &note, "p" => &pair_id },
         ) {
             let _ = conn.query_drop("ROLLBACK");
             return Err(e.into());

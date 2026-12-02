@@ -100,8 +100,15 @@ pub struct Config {
     pub pay_callback_secret: String,
     /// 支付渠道：`epay`（易支付/码支付，默认）或 `xunhupay`（虎皮椒）。
     pub pay_provider: String,
-    /// 年卡价格（分）。页面与下单共用这一个值。
-    pub pay_price_cents: i64,
+    /// 月卡 / 年卡价格（分）。页面与下单共用。
+    pub pay_price_month_cents: i64,
+    pub pay_price_year_cents: i64,
+    /// 卡店出售的端：逗号分隔的 `a`/`b`，例如 `a` 或 `a,b`。
+    pub card_sell_roles: String,
+    /// 买家能否自定义配对组（8443 卡店开启，8080 关闭）。
+    pub card_allow_custom_pair: bool,
+    /// 不允许自定义时使用的默认配对组；留空表示不限制（与任意私卡互通）。
+    pub card_default_pair_id: String,
     /// 虎皮椒微信商户号（appid / appsecret）。
     pub pay_wx_appid: String,
     pub pay_wx_secret: String,
@@ -164,7 +171,11 @@ impl Default for Config {
             pay_product_name: String::new(),
             pay_callback_secret: String::new(),
             pay_provider: "epay".to_string(),
-            pay_price_cents: 2000,
+            pay_price_month_cents: 1000,
+            pay_price_year_cents: 5000,
+            card_sell_roles: "a,b".to_string(),
+            card_allow_custom_pair: true,
+            card_default_pair_id: String::new(),
             pay_wx_appid: String::new(),
             pay_wx_secret: String::new(),
             pay_ali_appid: String::new(),
@@ -345,12 +356,31 @@ impl Config {
         if let Some(v) = env_or_dotenv(&dotenv, "PAY_PROVIDER") {
             cfg.pay_provider = v.trim().to_ascii_lowercase();
         }
-        if let Some(v) = env_or_dotenv(&dotenv, "PAY_PRICE_CENTS") {
-            if let Ok(n) = v.trim().parse::<i64>() {
-                if n > 0 {
-                    cfg.pay_price_cents = n;
+        for (env, key) in [
+            ("PAY_PRICE_MONTH_CENTS", 0usize),
+            ("PAY_PRICE_YEAR_CENTS", 1usize),
+        ] {
+            if let Some(v) = env_or_dotenv(&dotenv, env) {
+                if let Ok(n) = v.trim().parse::<i64>() {
+                    if n > 0 {
+                        if key == 0 {
+                            cfg.pay_price_month_cents = n;
+                        } else {
+                            cfg.pay_price_year_cents = n;
+                        }
+                    }
                 }
             }
+        }
+        if let Some(v) = env_or_dotenv(&dotenv, "CARD_SELL_ROLES") {
+            cfg.card_sell_roles = v.trim().to_ascii_lowercase();
+        }
+        if let Some(v) = env_or_dotenv(&dotenv, "CARD_ALLOW_CUSTOM_PAIR") {
+            cfg.card_allow_custom_pair =
+                matches!(v.trim(), "1" | "true" | "True" | "TRUE" | "yes" | "on");
+        }
+        if let Some(v) = env_or_dotenv(&dotenv, "CARD_DEFAULT_PAIR_ID") {
+            cfg.card_default_pair_id = v.trim().to_string();
         }
         for (env, dst) in [
             ("PAY_WX_APPID", &mut cfg.pay_wx_appid),
