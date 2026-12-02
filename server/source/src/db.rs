@@ -880,23 +880,39 @@ impl Db {
         Ok(conn.affected_rows() > 0)
     }
 
-    /// 自助解绑：一条条件更新把两个额度一起判（累计上限 + 本月只能解一次），
+    /// 自助解绑：一条条件更新把两个额度一起判（累计上限 + 本月上限），
     /// 并发也安全。返回 false = 额度不够，什么都没动。
-    pub fn unbind_token_device_limited(&self, token: &str, max_total: i64) -> anyhow::Result<bool> {
+    ///
+    /// `unbind_month_n` 只在同一个自然月内累加，跨月重计时；
+    /// MySQL 的 SET 是从左到右求值，所以 `unbind_month_n` 那行要写在
+    /// `unbind_month_at = NOW()` 前面，不然拿到的是已经刷新过的月份。
+    pub fn unbind_token_device_limited(
+        &self,
+        token: &str,
+        max_total: i64,
+        max_month: i64,
+    ) -> anyhow::Result<bool> {
         let mut conn = self.conn()?;
         conn.exec_drop(
             "UPDATE api_token
                 SET bound_serial = NULL, bound_sn = NULL, bound_imei = NULL,
                     bound_province = NULL, bound_at = NULL,
-                    unbind_total = unbind_total + 1, unbind_month_at = NOW()
+                    unbind_month_n = IF(unbind_month_at IS NULL
+                                        OR DATE_FORMAT(unbind_month_at, '%Y-%m')
+                                           <> DATE_FORMAT(NOW(), '%Y-%m'),
+                                        1, unbind_month_n + 1),
+                    unbind_month_at = NOW(),
+                    unbind_total = unbind_total + 1
               WHERE token = :token
                 AND unbind_total < :max_total
                 AND (unbind_month_at IS NULL
                      OR DATE_FORMAT(unbind_month_at, '%Y-%m')
-                        <> DATE_FORMAT(NOW(), '%Y-%m'))",
+                        <> DATE_FORMAT(NOW(), '%Y-%m')
+                     OR unbind_month_n < :max_month)",
             params! {
                 "token" => token,
                 "max_total" => max_total,
+                "max_month" => max_month,
             },
         )?;
         Ok(conn.affected_rows() > 0)
@@ -966,6 +982,10 @@ impl Db {
                 "ALTER TABLE api_token ADD COLUMN unbind_month_at DATETIME NULL",
             ),
             (
+                "unbind_month_n",
+                "ALTER TABLE api_token ADD COLUMN unbind_month_n INT NOT NULL DEFAULT 0",
+            ),
+            (
                 "bound_at",
                 "ALTER TABLE api_token ADD COLUMN bound_at DATETIME NULL",
             ),
@@ -975,6 +995,16 @@ impl Db {
             }
             conn.query_drop(ddl)?;
             tracing::info!("api_token: added column {col}");
+            // 新列刚加上时，本月已经解过的那几次要补记一笔，不然老卡会多出额度：
+            // 旧逻辑每月只放 1 次，`unbind_month_at` 落在本月就说明本月解过 1 次。
+            if col == "unbind_month_n" {
+                conn.query_drop(
+                    "UPDATE api_token SET unbind_month_n = 1
+                      WHERE unbind_month_n = 0 AND unbind_month_at IS NOT NULL
+                        AND DATE_FORMAT(unbind_month_at, '%Y-%m')
+                            = DATE_FORMAT(NOW(), '%Y-%m')",
+                )?;
+            }
         }
         Ok(())
     }

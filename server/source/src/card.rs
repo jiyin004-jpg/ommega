@@ -848,14 +848,16 @@ pub async fn card_lookup(
     .into_response()
 }
 
-/// 自助解绑额度：累计 3 次，且本月只能解 1 次。控制台解绑不受限。
-const UNBIND_MAX_TOTAL: i64 = 3;
+/// 自助解绑额度：累计 6 次，且每个自然月最多 3 次。控制台解绑不受限。
+const UNBIND_MAX_TOTAL: i64 = 6;
+/// 每月（自然月）上限，跨月重计。
+const UNBIND_MAX_MONTH: i64 = 3;
 
 /// 不给解绑门槛时统一的回话。
 const UNBIND_REFUSED: &str = "暂时无法自助解绑，请联系管理员或群主处理";
 
 /// POST /api/card/unbind/ — 凭卡密解绑设备。只清指纹，不动激活时间与有效期。
-/// 三道门槛（同省 / 累计 3 次 / 本月 1 次）没过都回同一句话。
+/// 三道门槛（同省 / 累计 6 次 / 每月 3 次）没过都回同一句话。
 pub async fn card_unbind(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -908,7 +910,7 @@ pub async fn card_unbind(
 
     let unbind_token = token.clone();
     match db_call(db.clone(), move |db| {
-        db.unbind_token_device_limited(&unbind_token, UNBIND_MAX_TOTAL)
+        db.unbind_token_device_limited(&unbind_token, UNBIND_MAX_TOTAL, UNBIND_MAX_MONTH)
     })
     .await
     {
