@@ -35,6 +35,8 @@
   }
   button:hover { border-color: var(--blue); }
   button.primary { background: linear-gradient(135deg, #4f7cff, #6a5cff); border: none; font-weight: 650; }
+  button.danger { border-color: rgba(248,81,73,.45); color: #ff9a93; }
+  button.danger:hover { border-color: #f85149; }
   button:disabled { opacity: .55; cursor: default; }
   .msg { min-height: 20px; margin: 8px 0; font-size: 13.5px; color: var(--muted); }
   .msg.ok { color: var(--green); }
@@ -61,17 +63,16 @@
 <body>
 <div class="wrap">
   <h1>OMMEGA 购卡</h1>
-  <div class="sub">我们提供服务器中转；转发由你自己的 A/B 设备完成。支付宝扫码支付，成功后自动发卡。</div>
+  <div class="sub">服务器中转；支付宝扫码支付，成功后自动发卡。</div>
 
   <div class="panel">
     <h2>购买说明</h2>
     <div class="body">
       <ol class="steps">
-        <li><b>服务器中转</b>：我们只提供中转服务器，A/B 两端需要你自己的设备（自己转发）。</li>
-        <li><b>仅 A 端 Token（证书服务）</b>：证书由我们服务器提供，只卖 A 端，没有 B 端选项。</li>
-        <li><b>只有一张卡通常无法使用</b>，除非另一端有人愿意提供设备。</li>
-        <li><b>配对规则</b>：同一配对组的 A/B 卡互通；配对组留空表示不限制，可与任意私卡配对。</li>
-        <li><b>有效期</b>：首次使用时开始计时；月卡 30 天，年卡 365 天。</li>
+        <li><b>A/B 私卡（自己转发）</b>：我们只提供中转服务器，A/B 两端都要你自己的设备；<b>只有一张卡无法使用</b>。</li>
+        <li><b>仅 A 端 Token（证书服务）</b>：证书由我们服务器提供，<b>单卡即可使用</b>，不需要 B 端。</li>
+        <li><b>配对</b>：同一配对组互通；留空表示不限制。</li>
+        <li><b>有效期</b>：首次使用开始计时，月卡 30 天 / 年卡 365 天。</li>
       </ol>
     </div>
   </div>
@@ -119,11 +120,21 @@
   </div>
 
   <div class="panel">
-    <h2>已购卡查询 / 解绑</h2>
+    <h2>查询 / 解绑</h2>
     <div class="body">
-      <div class="kv"><span>A/B 私卡</span><a href="https://jiyin004.dedyn.io/card" target="_blank" rel="noopener">https://jiyin004.dedyn.io/card</a></div>
-      <div class="kv"><span>仅 A 端 Token</span><a href="https://jiyin004.dedyn.io/s8080/card" target="_blank" rel="noopener">https://jiyin004.dedyn.io/s8080/card</a></div>
-      <div class="hint">在对应服务的页面输入卡密即可查询、解绑设备。</div>
+      <div class="row">
+        <select id="lkProduct"></select>
+        <input id="lkToken" placeholder="完整卡密" autocomplete="off" spellcheck="false">
+        <button id="btnLookup">查询</button>
+      </div>
+      <div id="lkMsg" class="msg"></div>
+      <div id="lkInfo" class="info" hidden>
+        <div class="kv"><span>作用域</span><b id="lkScope"></b></div>
+        <div class="kv"><span>激活</span><b id="lkAct"></b></div>
+        <div class="kv"><span>有效期至</span><b id="lkExp"></b></div>
+        <div class="kv"><span>绑定设备</span><b id="lkBound"></b></div>
+        <button id="btnUnbind" class="danger">解绑设备</button>
+      </div>
     </div>
   </div>
 </div>
@@ -132,12 +143,16 @@
 (function () {
   var $ = function (id) { return document.getElementById(id); };
   var PRODUCTS = [
-    { key: 'relay', base: '', fallback: 'A/B 私卡（自己转发）', desc: '服务器中转，A/B 两端需自备设备，可自定义配对组' },
-    { key: 'serverbox', base: '/s8080', fallback: '仅 A 端 Token（证书服务）', desc: '证书由服务器提供，无 B 端，固定配对组互通' }
+    { key: 'relay', base: '', fallback: 'A/B 私卡（自己转发）', desc: '服务器中转，A/B 两端自备设备' },
+    { key: 'serverbox', base: '/s8080', fallback: '仅 A 端 Token（证书服务）', desc: '证书由服务器提供，单卡可用，无 B 端' }
   ];
   var loaded = [];       // [{p, cfg, ok}]
   var current = null;    // selected entry
   var pollTimer = null, apiBase = '';
+  var lkProduct = $('lkProduct'), lkToken = $('lkToken'), btnLookup = $('btnLookup'),
+      lkMsg = $('lkMsg'), lkInfo = $('lkInfo'), lkScope = $('lkScope'),
+      lkAct = $('lkAct'), lkExp = $('lkExp'), lkBound = $('lkBound'), btnUnbind = $('btnUnbind');
+  var lkTokenVal = '';
 
   var buyRole = $('buyRole'), buyTerm = $('buyTerm'), buyContact = $('buyContact'),
       buyPair = $('buyPair'), pairRow = $('pairRow'), btnBuy = $('btnBuy'),
@@ -178,6 +193,7 @@
   function renderProducts() {
     var box = $('productList');
     box.innerHTML = '';
+    lkProduct.innerHTML = '';
     loaded.forEach(function (entry, idx) {
       var id = 'prod-' + idx;
       var label = document.createElement('label');
@@ -189,6 +205,13 @@
       label.querySelector('input').addEventListener('change', function () {
         selectProduct(idx);
       });
+    });
+    loaded.forEach(function (entry) {
+      var o = document.createElement('option');
+      o.value = entry.p.base;
+      o.textContent = entry.p.fallback;
+      o.disabled = !entry.ok;
+      lkProduct.appendChild(o);
     });
     selectProduct(0);
   }
@@ -282,6 +305,63 @@
     }).catch(function (e) {
       btnBuy.disabled = false;
       setMsg('请求失败：' + e.message, 'err');
+    });
+  });
+
+  // ---- 查询 / 解绑 ----
+  function setLkMsg(text, kind) {
+    lkMsg.textContent = text || '';
+    lkMsg.className = 'msg' + (kind ? ' ' + kind : '');
+  }
+  function lkBase() { return lkProduct.value || ''; }
+
+  btnLookup.addEventListener('click', function () {
+    var t = lkToken.value.trim();
+    lkInfo.hidden = true;
+    lkTokenVal = '';
+    if (!t) { setLkMsg('先输入完整卡密', 'err'); return; }
+    btnLookup.disabled = true;
+    setLkMsg('查询中…');
+    post(lkBase(), '/api/card/lookup/', { token: t }).then(function (res) {
+      btnLookup.disabled = false;
+      if (!res.ok) {
+        setLkMsg((res.data && res.data.error) || '卡密不存在', 'err');
+        return;
+      }
+      var d = res.data || {};
+      lkTokenVal = t;
+      lkScope.textContent = d.scope || '—';
+      lkAct.textContent = d.activated_at || '未激活（首次使用开始计时）';
+      lkExp.textContent = d.expires_at || '—';
+      lkBound.textContent = (d.bound_serial || d.bound_sn)
+        ? ((d.bound_serial || '—') + ' / ' + (d.bound_sn || '—'))
+        : '未绑定';
+      btnUnbind.disabled = !(d.bound_serial || d.bound_sn);
+      btnUnbind.textContent = btnUnbind.disabled ? '当前没有绑定' : '解绑设备';
+      lkInfo.hidden = false;
+      setLkMsg('查询成功', 'ok');
+    }).catch(function (e) {
+      btnLookup.disabled = false;
+      setLkMsg('请求失败：' + e.message, 'err');
+    });
+  });
+
+  btnUnbind.addEventListener('click', function () {
+    if (!lkTokenVal) return;
+    if (!confirm('确定解绑这张卡上的设备？')) return;
+    btnUnbind.disabled = true;
+    post(lkBase(), '/api/card/unbind/', { token: lkTokenVal }).then(function (res) {
+      if (!res.ok) {
+        btnUnbind.disabled = false;
+        setLkMsg((res.data && res.data.error) || '解绑失败', 'err');
+        return;
+      }
+      setLkMsg((res.data && res.data.message) || '已解绑', 'ok');
+      lkBound.textContent = '未绑定';
+      btnUnbind.textContent = '当前没有绑定';
+    }).catch(function (e) {
+      btnUnbind.disabled = false;
+      setLkMsg('请求失败：' + e.message, 'err');
     });
   });
 
