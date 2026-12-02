@@ -98,6 +98,16 @@ pub struct Config {
     pub pay_product_name: String,
     /// 回调验签通过后可用的备用校验串（向后兼容 CARD_CALLBACK_SECRET）
     pub pay_callback_secret: String,
+    /// 支付渠道：`epay`（易支付/码支付，默认）或 `xunhupay`（虎皮椒）。
+    pub pay_provider: String,
+    /// 年卡价格（分）。页面与下单共用这一个值。
+    pub pay_price_cents: i64,
+    /// 虎皮椒微信商户号（appid / appsecret）。
+    pub pay_wx_appid: String,
+    pub pay_wx_secret: String,
+    /// 虎皮椒支付宝商户号（appid / appsecret）。
+    pub pay_ali_appid: String,
+    pub pay_ali_secret: String,
     /// 是否要求认证（默认 true）。设为 false 时，若未配置任何 token 则允许匿名访问。
     pub auth_required: bool,
     /// Pending 任务 TTL（秒）。超过此时间未被领取的 pending 任务会标记为失败。
@@ -153,6 +163,12 @@ impl Default for Config {
             pay_return_url: String::new(),
             pay_product_name: String::new(),
             pay_callback_secret: String::new(),
+            pay_provider: "epay".to_string(),
+            pay_price_cents: 2000,
+            pay_wx_appid: String::new(),
+            pay_wx_secret: String::new(),
+            pay_ali_appid: String::new(),
+            pay_ali_secret: String::new(),
             auth_required: true,
             pending_ttl_secs: 300,
             completed_max: 10000,
@@ -325,6 +341,26 @@ impl Config {
         }
         if let Some(v) = env_or_dotenv(&dotenv, "CARD_CALLBACK_SECRET") {
             cfg.pay_callback_secret = v;
+        }
+        if let Some(v) = env_or_dotenv(&dotenv, "PAY_PROVIDER") {
+            cfg.pay_provider = v.trim().to_ascii_lowercase();
+        }
+        if let Some(v) = env_or_dotenv(&dotenv, "PAY_PRICE_CENTS") {
+            if let Ok(n) = v.trim().parse::<i64>() {
+                if n > 0 {
+                    cfg.pay_price_cents = n;
+                }
+            }
+        }
+        for (env, dst) in [
+            ("PAY_WX_APPID", &mut cfg.pay_wx_appid),
+            ("PAY_WX_SECRET", &mut cfg.pay_wx_secret),
+            ("PAY_ALI_APPID", &mut cfg.pay_ali_appid),
+            ("PAY_ALI_SECRET", &mut cfg.pay_ali_secret),
+        ] {
+            if let Some(v) = env_or_dotenv(&dotenv, env) {
+                *dst = v;
+            }
         }
         cfg.auth_required = env_bool("RELAY_AUTH_REQUIRED", cfg.auth_required);
         if let Some(v) = env_or_dotenv(&dotenv, "RELAY_AUTH_REQUIRED") {

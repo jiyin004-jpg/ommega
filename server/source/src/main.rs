@@ -188,6 +188,7 @@ fn build_router(cfg: &Arc<Config>) -> Router {
         .route("/card/", get(card_page))
         .route("/card", get(card_page))
         .route("/api/card/order/", post(card::card_order))
+        .route("/api/card/price/", get(card::card_price))
         .route("/api/card/lottery/", post(card::card_lottery))
         .route(
             "/api/card/pay_callback/",

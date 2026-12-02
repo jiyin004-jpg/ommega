@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crate::handlers::AppState;
 
-const YEAR_PRICE_CENTS: i64 = 500; // 5.00 CNY
+const YEAR_PRICE_CENTS: i64 = 2000; // 20.00 CNY（仅作缺省，实际读 cfg.pay_price_cents）
 
 fn json_err(status: StatusCode, msg: &str) -> Response {
     (status, Json(json!({ "error": msg }))).into_response()
@@ -90,6 +90,12 @@ pub async fn card_order(State(state): State<AppState>, Json(body): Json<OrderBod
     let Some(db) = &state.db else {
         return json_err(StatusCode::NOT_FOUND, "no db");
     };
+    // 价格只有一个来源：配置。`YEAR_PRICE_CENTS` 只是没有配置时的缺省。
+    let price_cents = if state.cfg.pay_price_cents > 0 {
+        state.cfg.pay_price_cents
+    } else {
+        YEAR_PRICE_CENTS
+    };
     let order_id = generate_order_id();
     // Buying a year card grants 1 bonus lottery draw.
     {
@@ -101,7 +107,7 @@ pub async fn card_order(State(state): State<AppState>, Json(body): Json<OrderBod
                 order_id: &oid,
                 card_type: "year",
                 role: &role,
-                price_cents: YEAR_PRICE_CENTS,
+                price_cents,
                 bonus_draws: 1,
                 contact: &contact,
                 pay_type,
@@ -118,38 +124,75 @@ pub async fn card_order(State(state): State<AppState>, Json(body): Json<OrderBod
         "order_id": order_id,
         "card_type": "year",
         "role": body.role,
-        "price_cents": YEAR_PRICE_CENTS,
+        "price_cents": price_cents,
         "pay_type": pay_type,
         "contact": body.contact.trim(),
         "message": "order created; awaiting payment",
     });
 
-    // If an aggregate-payment gateway is configured, submit the order and
-    // return the QR code / cashier URL so the buyer can pay right away.
+    // 配了支付渠道就下单并把二维码/跳转地址直接返回给前端。
+    // `epay`：`PAY_PID`/`PAY_KEY` 一套；`xunhupay`：微信/支付宝各一套商户号。
     let cfg = &state.cfg;
-    if !cfg.pay_gateway.is_empty() && !cfg.pay_pid.is_empty() && !cfg.pay_key.is_empty() {
-        let money = format!("{:.2}", YEAR_PRICE_CENTS as f64 / 100.0);
-        let name = if cfg.pay_product_name.is_empty() {
-            format!(
-                "OMMEGA 年卡({}端)",
-                if body.role == "a" { "A" } else { "B" }
-            )
+    let is_xunhupay = cfg.pay_provider.eq_ignore_ascii_case("xunhupay");
+    let gateway_url = if cfg.pay_gateway.is_empty() && is_xunhupay {
+        "https://api.xunhupay.com/payment/do.html"
+    } else {
+        cfg.pay_gateway.as_str()
+    };
+    let (appid, secret) = if is_xunhupay {
+        if pay_type == "wxpay" {
+            (cfg.pay_wx_appid.as_str(), cfg.pay_wx_secret.as_str())
         } else {
-            cfg.pay_product_name.clone()
-        };
-        let gw = crate::pay::Gateway {
-            url: &cfg.pay_gateway,
-            pid: &cfg.pay_pid,
-            key: &cfg.pay_key,
-            notify_url: &cfg.pay_notify_url,
-            return_url: &cfg.pay_return_url,
-        };
-        let order = crate::pay::OrderReq {
-            pay_type,
-            out_trade_no: &order_id,
-            name: &name,
-            money: &money,
-        };
+            (cfg.pay_ali_appid.as_str(), cfg.pay_ali_secret.as_str())
+        }
+    } else {
+        (cfg.pay_pid.as_str(), cfg.pay_key.as_str())
+    };
+    if gateway_url.is_empty() || appid.is_empty() || secret.is_empty() {
+        resp["message"] = json!("order created; payment gateway not configured");
+        return Json(resp).into_response();
+    }
+
+    let money = format!("{:.2}", price_cents as f64 / 100.0);
+    let name = if cfg.pay_product_name.is_empty() {
+        format!(
+            "OMMEGA 年卡({}端)",
+            if body.role == "a" { "A" } else { "B" }
+        )
+    } else {
+        cfg.pay_product_name.clone()
+    };
+    let gw = crate::pay::Gateway {
+        url: gateway_url,
+        pid: appid,
+        key: secret,
+        notify_url: &cfg.pay_notify_url,
+        return_url: &cfg.pay_return_url,
+    };
+    let order = crate::pay::OrderReq {
+        pay_type,
+        out_trade_no: &order_id,
+        name: &name,
+        money: &money,
+    };
+
+    if is_xunhupay {
+        match crate::pay::submit_xunhupay(gw, order).await {
+            Ok(pay_resp) => {
+                resp["pay_provider"] = json!("xunhupay");
+                resp["pay_trade_no"] = json!(pay_resp.open_order_id);
+                resp["pay_qr_url"] = json!(pay_resp.url_qrcode);
+                resp["pay_url"] = json!(pay_resp.url);
+                resp["message"] = json!("order created; scan the QR code to complete payment");
+            }
+            Err(e) => {
+                tracing::warn!("xunhupay submit failed: {e}");
+                resp["pay_error"] = json!(e);
+                resp["message"] =
+                    json!("order created; payment gateway unavailable, contact admin");
+            }
+        }
+    } else {
         match crate::pay::submit_order(gw, order).await {
             Ok(pay_resp) => {
                 let oid = order_id.clone();
@@ -160,11 +203,11 @@ pub async fn card_order(State(state): State<AppState>, Json(body): Json<OrderBod
                 } else {
                     pay_resp.cashier_url.clone()
                 };
+                resp["pay_provider"] = json!("epay");
                 resp["pay_trade_no"] = json!(pay_resp.trade_no);
                 resp["pay_qrcode"] = json!(pay_resp.qrcode);
                 resp["pay_url"] = json!(pay_url);
                 resp["pay_cashier"] = json!(pay_resp.cashier_url);
-                // Pre-render the QR code as an inline SVG data URI for instant display.
                 if !pay_resp.qrcode.is_empty() {
                     if let Some(svg) = crate::pay::qrcode_svg_data_uri(&pay_resp.qrcode) {
                         resp["pay_qr_svg"] = json!(svg);
@@ -179,8 +222,6 @@ pub async fn card_order(State(state): State<AppState>, Json(body): Json<OrderBod
                     json!("order created; payment gateway unavailable, contact admin");
             }
         }
-    } else {
-        resp["message"] = json!("order created; payment gateway not configured");
     }
 
     Json(resp).into_response()
@@ -334,6 +375,9 @@ async fn aggregate_pay_notify(
     state: AppState,
     params: std::collections::BTreeMap<String, String>,
 ) -> Response {
+    if state.cfg.pay_provider.eq_ignore_ascii_case("xunhupay") {
+        return xunhupay_notify(state, params).await;
+    }
     let Some(db) = &state.db else {
         return "fail".into_response();
     };
@@ -402,6 +446,87 @@ async fn aggregate_pay_notify(
             "fail".into_response()
         }
     }
+}
+
+/// 虎皮椒异步通知：微信/支付宝两套商户号用各自的 AppSecret 验签，
+/// `status == "OD"` 才算支付成功；应答纯文本 `success`。
+async fn xunhupay_notify(
+    state: AppState,
+    params: std::collections::BTreeMap<String, String>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return "fail".into_response();
+    };
+    let cfg = &state.cfg;
+    let wx_ok = !cfg.pay_wx_secret.is_empty()
+        && crate::pay::verify_xunhupay_sign(&params, &cfg.pay_wx_secret);
+    let ali_ok = !cfg.pay_ali_secret.is_empty()
+        && crate::pay::verify_xunhupay_sign(&params, &cfg.pay_ali_secret);
+    if !wx_ok && !ali_ok {
+        tracing::warn!(
+            "xunhupay callback: bad signature {:?}",
+            params.get("trade_order_id")
+        );
+        return "fail".into_response();
+    }
+    match params.get("status").map(String::as_str) {
+        Some("OD") => {}
+        other => {
+            tracing::info!("xunhupay callback: status {other:?}, not paid");
+            return "success".into_response();
+        }
+    }
+    let Some(order_id) = params.get("trade_order_id") else {
+        return "fail".into_response();
+    };
+    if let Some(fee) = params.get("total_fee") {
+        if let Ok(amt) = fee.parse::<f64>() {
+            let cents = (amt * 100.0).round() as i64;
+            let looked_up = db_call(db.clone(), {
+                let oid = order_id.to_string();
+                move |db| db.get_card_order(&oid)
+            })
+            .await;
+            if let Ok(Some(order)) = looked_up {
+                if order.price_cents > 0 && cents != order.price_cents {
+                    tracing::warn!(
+                        "xunhupay callback: amount mismatch order={order_id} expect={} got={cents}",
+                        order.price_cents
+                    );
+                    return "fail".into_response();
+                }
+            }
+        }
+    }
+    if let Some(txn) = params.get("transaction_id") {
+        let oid = order_id.to_string();
+        let tno = txn.clone();
+        let _ = db_call(db.clone(), move |db| db.set_order_trade_no(&oid, &tno)).await;
+    }
+    let oid = order_id.to_string();
+    let delivered = tokio::task::spawn_blocking({
+        let db = db.clone();
+        move || pay_and_deliver(db.as_ref(), &oid)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("join error: {e}")));
+    match delivered {
+        Ok(_) => "success".into_response(),
+        Err(e) => {
+            tracing::error!("xunhupay callback deliver failed: {e}");
+            "fail".into_response()
+        }
+    }
+}
+
+/// GET /api/card/price/ — 年卡价格，页面与下单共用同一个来源。
+pub async fn card_price(State(state): State<AppState>) -> Response {
+    Json(json!({
+        "status": "ok",
+        "year_price_cents": state.cfg.pay_price_cents,
+        "currency": "CNY",
+    }))
+    .into_response()
 }
 
 /// Legacy JSON callback authenticated with `CARD_CALLBACK_SECRET`.

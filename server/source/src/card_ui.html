@@ -48,7 +48,7 @@
 
   /* 卡密查询 / 解绑 */
   .row { display: flex; gap: 10px; }
-  .row input {
+  .row input, .row select {
     flex: 1; min-width: 0; padding: 11px 13px; border-radius: 8px;
     border: 1px solid var(--border); background: #0b0f14; color: var(--text);
     font-family: ui-monospace, Consolas, monospace; font-size: 13px;
@@ -79,8 +79,7 @@
 <div class="wrap">
   <h1>卡密购买</h1>
   <div class="sub">
-    A / B 端年卡都是 20 元，有效期 1 年。<br>
-    扫下面的赞赏码付款后，<b>进群 1093994527 找群主</b>，发付款截图领取对应卡密。
+    A / B 端年卡 <b id="subPrice">¥--</b> / 年，支持支付宝、微信扫码，支付成功后自动发卡。
   </div>
 
   <div class="panel">
@@ -89,12 +88,12 @@
       <div class="cards">
         <div class="card">
           <div class="name">A 端年卡</div>
-          <div class="price">¥20 / 年</div>
+          <div class="price"><span id="priceA">¥--</span> / 年</div>
           <div class="desc">A 端设备接入 · 有效期 1 年</div>
         </div>
         <div class="card">
           <div class="name">B 端年卡</div>
-          <div class="price">¥20 / 年</div>
+          <div class="price"><span id="priceB">¥--</span> / 年</div>
           <div class="desc">B 端设备接入 · 有效期 1 年</div>
         </div>
       </div>
@@ -102,19 +101,35 @@
   </div>
 
   <div class="panel">
-    <h2>怎么买</h2>
+    <h2>在线购买（支付宝 / 微信）</h2>
     <div class="body">
-      <ol class="steps">
-        <li>扫描下面的微信赞赏码，付 <b>20 元</b>（买几张就付几份）</li>
-        <li>付款后 <b>进群 1093994527</b>，找 <b>群主</b></li>
-        <li>把 <b>付款截图</b> 和要买的类型（A 端 / B 端）发过去</li>
-        <li>群主把卡密发给你，在模块面板里填上即可激活</li>
-      </ol>
-      <div class="qr">
-        <img src="/paycode.png" alt="微信赞赏码">
-        <div class="tip">微信赞赏码 · 20 元 / 年</div>
-        <div class="group">Q 群 1093994527 · 找群主领卡</div>
+      <div class="row">
+        <select id="buyRole">
+          <option value="a">A 端年卡</option>
+          <option value="b">B 端年卡</option>
+        </select>
+        <select id="buyType">
+          <option value="alipay">支付宝</option>
+          <option value="wxpay">微信支付</option>
+        </select>
       </div>
+      <div class="row">
+        <input id="buyContact" placeholder="联系方式（QQ / 微信 / 邮箱，用于找回卡密）" autocomplete="off">
+      </div>
+      <div class="row">
+        <button id="btnBuy">购买</button>
+      </div>
+      <div id="buyMsg" class="msg"></div>
+      <div id="buyQrWrap" class="qr" hidden>
+        <img id="buyQr" alt="支付二维码">
+        <a id="buyLink" class="tip" href="#" target="_blank" rel="noopener">在手机上打开支付</a>
+        <div class="tip">扫码付款后会自动发卡，无需进群</div>
+      </div>
+      <div id="buyResult" class="info" hidden>
+        <div class="kv"><span>类型</span><b id="buyRoleOut"></b></div>
+        <div class="kv"><span>卡密</span><code id="buyToken"></code></div>
+      </div>
+      <div class="hint">支付成功后页面会自动显示卡密。未到账请勿重复下单；有问题进群 1093994527。</div>
     </div>
   </div>
 
@@ -254,6 +269,87 @@
 
   tokenInput.addEventListener("keydown", function (e) {
     if (e.key === "Enter") btnLookup.click();
+  });
+
+  // ---- 在线购买：下单 -> 扫码 -> 轮询自动出卡 ----
+  var buyRole = $("buyRole"), buyType = $("buyType"), buyContact = $("buyContact");
+  var btnBuy = $("btnBuy"), buyMsg = $("buyMsg"), buyQr = $("buyQr"),
+      buyQrWrap = $("buyQrWrap"), buyLink = $("buyLink"), buyResult = $("buyResult"),
+      buyToken = $("buyToken"), buyRoleOut = $("buyRoleOut");
+  var pollTimer = null;
+
+  function setBuyMsg(text, kind) {
+    buyMsg.textContent = text || "";
+    buyMsg.className = "msg" + (kind ? " " + kind : "");
+  }
+  function fmtMoney(cents) { return "¥" + (cents / 100).toFixed(2); }
+  function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+
+  fetch("/api/card/price/").then(function (r) { return r.json(); }).then(function (d) {
+    var txt = fmtMoney(d.year_price_cents || 0);
+    $("subPrice").textContent = txt;
+    $("priceA").textContent = txt;
+    $("priceB").textContent = txt;
+    btnBuy.textContent = "购买 " + txt;
+  }).catch(function () {});
+
+  function startPoll(orderId) {
+    stopPoll();
+    var tries = 0;
+    pollTimer = setInterval(function () {
+      if (++tries > 200) {
+        stopPoll();
+        setBuyMsg("等待超时，请用联系方式在下方查询或进群", "err");
+        return;
+      }
+      post("/api/card/order/status/", { order_id: orderId }).then(function (res) {
+        if (!res.ok) return;
+        var d = res.data || {};
+        if (d.order_status === "delivered" && d.token) {
+          stopPoll();
+          buyToken.textContent = d.token;
+          buyRoleOut.textContent = (d.role === "a" ? "A 端" : "B 端") + "年卡";
+          buyResult.hidden = false;
+          buyQrWrap.hidden = true;
+          setBuyMsg("支付成功，卡密已生成", "ok");
+        } else if (d.order_status === "paid") {
+          setBuyMsg("已支付，正在发卡…");
+        }
+      }).catch(function () {});
+    }, 3000);
+  }
+
+  btnBuy.addEventListener("click", function () {
+    var contact = buyContact.value.trim();
+    if (!contact) { setBuyMsg("先填联系方式（QQ/微信/邮箱）", "err"); return; }
+    stopPoll();
+    buyResult.hidden = true;
+    btnBuy.disabled = true;
+    setBuyMsg("正在创建订单…");
+    post("/api/card/order/", {
+      card_type: "year",
+      role: buyRole.value,
+      pay_type: buyType.value,
+      contact: contact
+    }).then(function (res) {
+      btnBuy.disabled = false;
+      var d = res.data || {};
+      if (!res.ok) { setBuyMsg(d.error || "下单失败", "err"); return; }
+      var src = d.pay_qr_url || d.pay_qr_svg || "";
+      if (!src) {
+        setBuyMsg(d.pay_error || d.message || "支付渠道未配置", "err");
+        return;
+      }
+      buyQr.src = src;
+      buyQrWrap.hidden = false;
+      if (d.pay_url) { buyLink.href = d.pay_url; buyLink.hidden = false; }
+      else { buyLink.hidden = true; }
+      setBuyMsg("订单已创建，请扫码支付；支付成功后会自动出卡");
+      startPoll(d.order_id);
+    }).catch(function (e) {
+      btnBuy.disabled = false;
+      setBuyMsg("请求失败：" + e.message, "err");
+    });
   });
 })();
 </script>
