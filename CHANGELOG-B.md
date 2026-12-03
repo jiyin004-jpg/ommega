@@ -1,5 +1,15 @@
 # B 端模块更新日志
 
+## 1.8.2
+
+### 中文
+
+- 随 A 端同版本号发布，无功能性改动。
+
+### English
+
+- Released with the same version number as the A side; no functional changes.
+
 ## 1.8.1
 
 ### 中文
