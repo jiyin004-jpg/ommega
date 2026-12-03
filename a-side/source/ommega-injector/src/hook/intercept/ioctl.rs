@@ -15,6 +15,7 @@ pub(in crate::hook::intercept) use read::{flush_native_binder_lifecycle, parse_r
 use write::{
     abort_prepared_bc_replies, complete_prepared_bc_reply, mark_inbound_free_buffers_consumed,
     parse_write_buffer, rewrite_inbound_free_buffers, write_buffer_is_safe_to_intercept,
+    WriteCompletionKind,
 };
 pub(in crate::hook::intercept) use write::{
     abort_prepared_bc_replies_for_connection, complete_inbound_free_buffers,
@@ -132,8 +133,8 @@ pub(in crate::hook) unsafe fn new_ioctl(fd: c_int, request: c_int, arg: *mut c_v
         }
         if write_buffer_is_safe_to_intercept(&host_write) {
             completion_commands = parse_write_buffer(fd, &mut host_write, &mut app_replies);
-            for (end, _, _, _) in &mut completion_commands {
-                *end += input_write_consumed;
+            for command in &mut completion_commands {
+                command.end += input_write_consumed;
             }
         } else {
             warn!(
@@ -200,21 +201,27 @@ pub(in crate::hook) unsafe fn new_ioctl(fd: c_int, request: c_int, arg: *mut c_v
     bwr.write_buffer = original_write_buffer;
     bwr.read_buffer = original_read_buffer;
 
-    for &(_, reply_data, expects_reply, acquire_target) in completion_commands
+    for command in completion_commands
         .iter()
-        .take_while(|(end, _, _, _)| *end <= driver_consumed)
+        .take_while(|command| command.end <= driver_consumed)
     {
-        if let Some(target) = acquire_target {
-            complete_operation_acquire(target);
-            continue;
+        match command.kind {
+            WriteCompletionKind::AcquireDone(target) => {
+                complete_operation_acquire(target);
+            }
+            WriteCompletionKind::Transaction {
+                reply_data,
+                expects_reply,
+            } => {
+                let is_reply = reply_data.is_some();
+                let operation_target =
+                    reply_data.and_then(|data_ptr| complete_prepared_bc_reply(fd, data_ptr));
+                if let Some(target) = operation_target {
+                    complete_operation_publication(target, fd);
+                }
+                record_transaction_completion(fd, is_reply, expects_reply, operation_target);
+            }
         }
-        let is_reply = reply_data.is_some();
-        let operation_target =
-            reply_data.and_then(|data_ptr| complete_prepared_bc_reply(fd, data_ptr));
-        if let Some(target) = operation_target {
-            complete_operation_publication(target, fd);
-        }
-        record_transaction_completion(fd, is_reply, expects_reply, operation_target);
     }
     if bwr.write_size > 0 && bwr.write_consumed == bwr.write_size {
         abort_prepared_bc_replies(fd);
