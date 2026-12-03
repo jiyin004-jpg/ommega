@@ -178,7 +178,12 @@ ensure_sepolicy() {
   # 现在改成无条件调一次：自带先试，成功就 return（policy 由我们这份规则
   # 完整重写，不依赖管理器）；它不行才落到 ksud / magiskpolicy。重写是把整份
   # policy 重新 load 一遍，语义不变，只在启动时做一次。
-  OMMEGA_POLICY_RUNTIME=1 ommega_apply_sepolicy "$MODDIR/sepolicy.rule" "$SEPOLICY_LOG" >/dev/null 2>&1
+  # 变量前缀赋值在部分 Android sh（mksh）里不会带进被调用函数，之前 service 阶段
+  # 因此根本没走 bundled 分支，规则一直没应用。显式 export 再调。
+  OMMEGA_POLICY_RUNTIME=1
+  export OMMEGA_POLICY_RUNTIME
+  ommega_apply_sepolicy "$MODDIR/sepolicy.rule" "$SEPOLICY_LOG" >/dev/null 2>&1
+  unset OMMEGA_POLICY_RUNTIME
   return 0
 }
 

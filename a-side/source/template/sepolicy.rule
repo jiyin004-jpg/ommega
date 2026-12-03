@@ -56,7 +56,8 @@ allow keystore system_app_data_file file { read open getattr write create append
 # `self`（当成普通类型名发给内核，内核查不到就 -EINVAL），我们的 ommega-policy
 # 两种都支持。写开之后两条路都能应用。
 allow keystore keystore tcp_socket { create connect read write getattr shutdown }
-allow keystore sysfs_net { dir { read open getattr search } file { read open getattr } }
+allow keystore sysfs_net dir { read open getattr search }
+allow keystore sysfs_net file { read open getattr }
 allow keystore permissionmgr_service service_manager find
 
 # 工程模式建 ID attestation 钥匙时检查调用方的 gen_unique_id。
