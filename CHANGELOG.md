@@ -1,6 +1,6 @@
 # A 端模块更新日志
 
-## 1.8.1 热修（2026-12-03）
+## 1.8.1
 
 ### 中文
 
@@ -8,18 +8,6 @@
 - 修复 service 阶段 `OMMEGA_POLICY_RUNTIME` 变量在部分 sh 下没有传进函数、导致规则未应用的问题。
 - 修复 `sepolicy.rule` 里一条 allow 写多个类的写法无法被自带策略工具解析的问题。
 - 补齐 Android 16/17 的 `system_app_36` / `platform_app_36` / `priv_app_36` 域。
-
-### English
-
-- Fixed the bundled sepolicy tool rejecting Android 16/17 kernel policies that use the new policy capabilities (`netif_wildcard` / `genfs_seclabel_wildcard` / `functionfs_seclabel`).
-- Fixed `OMMEGA_POLICY_RUNTIME` not reaching the apply function on some shells, which left the rules unapplied at the service stage.
-- Fixed the multi-class allow syntax in `sepolicy.rule` that the bundled policy tool could not parse.
-- Added the Android 16/17 `system_app_36` / `platform_app_36` / `priv_app_36` domains.
-
-## 1.8.1
-
-### 中文
-
 - 底层加解密全面升级，运行更稳定，兼容性更好。
 - SOTER 接管适配更多处理器，只要设备支持 SOTER 并开启接管就能正常工作。
 - 修复部分设备 SOTER 密钥准备失败、签名会话无法执行的问题。
@@ -31,6 +19,10 @@
 
 ### English
 
+- Fixed the bundled sepolicy tool rejecting Android 16/17 kernel policies that use the new policy capabilities (`netif_wildcard` / `genfs_seclabel_wildcard` / `functionfs_seclabel`).
+- Fixed `OMMEGA_POLICY_RUNTIME` not reaching the apply function on some shells, which left the rules unapplied at the service stage.
+- Fixed the multi-class allow syntax in `sepolicy.rule` that the bundled policy tool could not parse.
+- Added the Android 16/17 `system_app_36` / `platform_app_36` / `priv_app_36` domains.
 - Underlying encryption and decryption were upgraded for better stability and compatibility.
 - SOTER takeover now supports more processors: any device that supports SOTER with takeover enabled will be handled.
 - Fixed SOTER key preparation failures and signing sessions not running on some devices.
