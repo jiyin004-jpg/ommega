@@ -105,6 +105,8 @@ pub struct Config {
     pub pay_price_year_cents: i64,
     /// 卡店出售的端：逗号分隔的 `a`/`b`，例如 `a` 或 `a,b`。
     pub card_sell_roles: String,
+    /// 卡店出售的时长：逗号分隔的 `month`/`year`，例如 `year`。
+    pub card_sell_terms: String,
     /// 买家能否自定义配对组（8443 卡店开启，8080 关闭）。
     pub card_allow_custom_pair: bool,
     /// 不允许自定义时使用的默认配对组；留空表示不限制（与任意私卡互通）。
@@ -178,6 +180,7 @@ impl Default for Config {
             pay_price_month_cents: 1000,
             pay_price_year_cents: 5000,
             card_sell_roles: "a,b".to_string(),
+            card_sell_terms: "month,year".to_string(),
             card_allow_custom_pair: true,
             card_default_pair_id: String::new(),
             card_shop_title: "A/B 私卡（自己转发）".to_string(),
@@ -380,6 +383,9 @@ impl Config {
         }
         if let Some(v) = env_or_dotenv(&dotenv, "CARD_SELL_ROLES") {
             cfg.card_sell_roles = v.trim().to_ascii_lowercase();
+        }
+        if let Some(v) = env_or_dotenv(&dotenv, "CARD_SELL_TERMS") {
+            cfg.card_sell_terms = v.trim().to_ascii_lowercase();
         }
         if let Some(v) = env_or_dotenv(&dotenv, "CARD_ALLOW_CUSTOM_PAIR") {
             cfg.card_allow_custom_pair =

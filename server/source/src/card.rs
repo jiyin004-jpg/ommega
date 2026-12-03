@@ -72,13 +72,12 @@ pub struct OrderBody {
     pub pair_id: String,
 }
 
-/// 这个实例是否出售该端。
-fn role_allowed(roles: &str, role: &str) -> bool {
-    roles
-        .split(',')
+/// 逗号分隔的白名单是否包含该项（端 / 时长）。
+fn list_allowed(list: &str, value: &str) -> bool {
+    list.split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .any(|s| s == role)
+        .any(|s| s == value)
 }
 
 /// POST /api/card/order/ — create a pending month/year card order.
@@ -95,7 +94,10 @@ pub async fn card_order(State(state): State<AppState>, Json(body): Json<OrderBod
     if role != "a" && role != "b" {
         return json_err(StatusCode::BAD_REQUEST, "role must be 'a' or 'b'");
     }
-    if !role_allowed(&cfg.card_sell_roles, &role) {
+    if !list_allowed(&cfg.card_sell_terms, &card_type) {
+        return json_err(StatusCode::BAD_REQUEST, "this card term is not sold here");
+    }
+    if !list_allowed(&cfg.card_sell_roles, &role) {
         return json_err(StatusCode::BAD_REQUEST, "this role is not sold here");
     }
     if body.contact.trim().is_empty() {
@@ -555,11 +557,18 @@ pub async fn card_config(State(state): State<AppState>) -> Response {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
+    let terms: Vec<&str> = cfg
+        .card_sell_terms
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     Json(json!({
         "status": "ok",
         "title": cfg.card_shop_title,
         "extra_shop_base": cfg.card_extra_shop_base,
         "roles": roles,
+        "terms": terms,
         "month_price_cents": cfg.pay_price_month_cents,
         "year_price_cents": cfg.pay_price_year_cents,
         "currency": "CNY",

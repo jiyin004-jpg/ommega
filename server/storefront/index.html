@@ -238,8 +238,14 @@
     pairRow.hidden = !cfg.allow_custom_pair;
     buyPair.value = '';
 
-    buyTerm.querySelector('option[value="month"]').textContent = '月卡 ' + fmtMoney(cfg.month_price_cents || 0);
-    buyTerm.querySelector('option[value="year"]').textContent = '年卡 ' + fmtMoney(cfg.year_price_cents || 0);
+    buyTerm.innerHTML = '';
+    (cfg.terms && cfg.terms.length ? cfg.terms : ['month', 'year']).forEach(function (t) {
+      var o = document.createElement('option');
+      o.value = t;
+      o.textContent = termLabel(t) + ' ' +
+        fmtMoney(t === 'year' ? (cfg.year_price_cents || 0) : (cfg.month_price_cents || 0));
+      buyTerm.appendChild(o);
+    });
     buyResult.hidden = true;
     buyQrWrap.hidden = true;
     setMsg('');
