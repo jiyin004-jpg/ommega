@@ -712,6 +712,13 @@ fn load_clienta_remote_override() -> Option<RemoteConfig> {
         Some("1" | "true" | "yes" | "on")
     );
 
+    let tls_insecure = matches!(
+        get(&["tls_insecure", "tls_skip_verify", "insecure_tls"])
+            .map(|v| v.to_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    );
+
     let device_id = get(&["device_id"]).unwrap_or_default().to_string();
     let token = get(&["token"]).unwrap_or_default().to_string();
     let debug_logging = matches!(
@@ -774,6 +781,7 @@ fn load_clienta_remote_override() -> Option<RemoteConfig> {
         url,
         token,
         device_id,
+        tls_insecure,
         fallback_local,
         debug_logging,
         hide_strongbox,
@@ -829,6 +837,8 @@ pub struct RemoteConfig {
     pub token: String,
     /// B-side device id (must match the device registered on the relay_server).
     pub device_id: String,
+    /// Accept self-signed TLS certificates, controlled by the flat `tls_insecure` flag.
+    pub tls_insecure: bool,
     /// Fall back to local software keybox attestation when the remote is unreachable.
     pub fallback_local: bool,
     /// Extra remote-relay diagnostic logging (`debug_logging` / `debug` /
@@ -869,6 +879,8 @@ impl Default for RemoteConfig {
             url: String::new(),
             token: String::new(),
             device_id: String::new(),
+            // 缺省不校验证书链；要钉 CA 就设 `tls_insecure = false`。
+            tls_insecure: true,
             fallback_local: true,
             debug_logging: false,
             hide_strongbox: false,

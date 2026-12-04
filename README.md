@@ -34,7 +34,7 @@ Ommega 是一个三端远程 TEE 认证系统：A 端是服务请求端，B 端�
 | 项目 | 值 |
 |------|-----|
 | 在线设备展示 | `http://110.40.170.96:10886/status/` |
-| B 端和 App 的配置 URL | `http://110.40.170.96:10886` |
+| 配置 URL（A 端 / B 端 / App 统一填写） | `http://110.40.170.96:10886` |
 | A 端 Token | `aY7kRSDDR6PMmamlKwtgf7mQgr-X5uFd` |
 | B 端 Token | `Mytju8b0_lhLlqTKcEUhuwSbAsAtjom0` |
 | 设备 ID（B 端默认，也是官方预注册的那台） | `device-b-2` |
@@ -57,12 +57,13 @@ OMMEGA_RELAY_TOKEN=Mytju8b0_lhLlqTKcEUhuwSbAsAtjom0
 ### A 端配置（a-side 模块）
 
 1. 刷入 [Releases](https://github.com/jiyin004-jpg/ommega/releases) 里的 `ommega-a-release-<版本>.zip` 并重启（该 zip 同时包含 arm64-v8a / armeabi-v7a / x86 / x86_64，安装时按设备架构自动选择）
-2. 编辑 `/data/adb/ommega/ommegadata/config`（或在模块 WebUI 中配置），填入你的 HTTPS 中继地址和 A 端令牌。服务端证书须受客户端信任。
+2. 编辑 `/data/adb/ommega/ommegadata/config`（或模块 WebUI 中配置），填入官方配置：
 
 ```
-url: https://relay.example.com
-token: <your-a-side-token>
+url: http://110.40.170.96:10886
+token: aY7kRSDDR6PMmamlKwtgf7mQgr-X5uFd
 device_id:
+tls_insecure: true
 remote: on
 ```
 
@@ -72,7 +73,7 @@ remote: on
 > `/data/misc/keystore/ommega/config`。**没有 `ommegadata` 那一层**的
 > `/data/adb/ommega/config` 是另一个文件，写了不生效（改完不用重启，配置有 watch）。
 
-配置后 A 端认证/签名/解密请求通过配置的中继服务，由在线 B 端设备的真实 TEE 执行。
+配置后 A 端认证/签名/解密请求即通过官方 server 中转，由在线 B 端设备的真实 TEE 执行。
 `device_id` 留空即可（由服务端按控制台里对应链路的默认设备或负载挑：认证/签名/解密看 KeyMint 链，SOTER 看 SOTER 链）。如果手动填，必须是**当前在线**那台 B 端的设备 ID（在 `/status/` 页面的「在线 B 端设备」里核对；
 只在「已保存证书的设备」里出现不算在线）。指定设备不在线时，服务器会把任务派给**当前最闲的在线 B 端**
 （真机层允许由别的 B 端顶替），并把实际派发写进日志——这时你拿到的证书链就是那台顶替设备的，
@@ -126,10 +127,12 @@ ommega/
 A / B 端只能编到 `aarch64-linux-android`，CI 里只编测试二进制（`--no-run`），真机上跑那步由人工完成。
 本地提交前另有一道轻量钩子，只查被改工作区的格式，脚本在仓库根的 `.cargo-husky/hooks/`。
 
-A 端本地开发需要 `protoc`。`build.rs` 用 prost 将 `proto/storage.proto` 生成到 `src/proto/`，生成物不入库。
+A 端本地开发需要自备两项，缺了编译不过：
 
-本地 SOTER 的默认 ATTK 在设备上生成并跨模块升级保留，自定义 ATTK 优先。从旧版的内置 ATTK
-首次切换到设备密钥时，应用可能需要重新准备一次 ASK。
+- `protoc`：`build.rs` 用 prost 把 `proto/storage.proto` 生成到 `src/proto/`（生成物不入库）
+- `a-side/source/ommega-injector/assets/soter_ask.pem`：本地兜底 ASK 私钥，被 `.gitignore` 的
+  `**/*.pem` 排掉、不进仓库，但 injector 的 `include_bytes!` 要求它在场。CI 里是现生成一把
+  编译占位顶上的，它不参与任何发布产物
 
 ## 参考项目
 

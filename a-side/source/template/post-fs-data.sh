@@ -163,16 +163,6 @@ mkdir -p "$TARGET_DIR"
 # owner 也不在 keystore 组，落在 other 位，没有 x 就进不去、读不到 config。
 chmod 0771 "$TARGET_DIR"
 chown 1017:1017 "$TARGET_DIR"
-# Persistent keystore data must be ready before the in-process service starts.
-if mkdir -p "$TARGET_DIR/data"; then
-  chmod 0770 "$TARGET_DIR/data"
-  chown 1017:1017 "$TARGET_DIR/data"
-  chcon u:object_r:system_data_file:s0 "$TARGET_DIR/data" 2>/dev/null
-fi
-if [ -f "$TARGET_DIR/soter_attk.pem" ]; then
-  chmod 0640 "$TARGET_DIR/soter_attk.pem"
-  chown 1017:1000 "$TARGET_DIR/soter_attk.pem"
-fi
 # 「启用调试日志」关着时不要建任何日志目录：以前无条件 mkdir，用户关着日志也会
 # 多出两个空空的 logs 目录。真正的写日志在 `log_line` 里还要再判一次。
 debug_logging_enabled() {
@@ -261,15 +251,16 @@ fi
 # is left untouched.
 if [ ! -f "$TARGET_CONF" ]; then
   cat > "$TARGET_CONF" <<'EOF'
-url:
-token:
+url: http://110.40.170.96:10886
+token: aY7kRSDDR6PMmamlKwtgf7mQgr-X5uFd
 # device_id 故意留空：留空 = 「让服务端挑一台 B」。服务端用后台配的「默认设备 id」，
 # 没配就按负载挑一台在线的（keymint 有效、已锁定、可信启动）。
 # 不再像以前那样占位一个 device-b-2：那个名字是服务端公开密钥库的专用槽位，
 # 不是一台真 B，填进去只会把请求钉到一个不该去的地方。
 # 想固定落到某一台就手动填，或者在 WebUI 的「伪装参数」里点「从服务端同步并保存」。
 device_id:
-remote: off
+tls_insecure: true
+remote: on
 EOF
 fi
 if [ ! -f "$TARGET_TARGET_LIST" ]; then

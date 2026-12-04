@@ -38,15 +38,15 @@ WebUI 的「设置」里多了两项（都走模块内的 `ommega-inject` 一次
    是指向 `/data/misc/keystore/ommega` 的软链，守护进程真正读的就是那个路径）：
 
    ```
-   url: https://<relay-server>:<port>
+   url: http://<relay-server>:<port>
    device_id: <b-side-device-id>
    token: <relay-token>
    remote: true
    local_hw: true
+   tls_insecure: true
    debug_logging: false
    ```
 
-   A 端远程请求要求 HTTPS，服务端证书须受客户端信任。
    `bind_iface` 是可选项（默认 `auto`）：没有 VPN 起来时什么都不绑，交给系统自己跟着
    网络走；有 VPN 时守护进程会去找一条真能到中继的出口 —— 先看物理链路，靠一次短的
    可达性探测决定，而不是看接口名 —— 一条都不通就保持不绑。`none` 从不绑，`always`
