@@ -94,8 +94,10 @@ extract "$ZIPFILE" 'soterta.sh'      "$MODPATH"
 # 结果是 service.sh 里 `[ -f layout.sh ]` 静默跳过 → ommegadata 软链不建、数据根权限不修正，
 # 面板一保存就 No such file or directory。
 extract "$ZIPFILE" 'layout.sh'       "$MODPATH"
+# 面板一次性命令（PIF / RKP）的入口：按 ABI 找 ommega-inject 再转交参数。
+extract "$ZIPFILE" 'ommega-cli.sh'   "$MODPATH"
 chmod 755 "$MODPATH/daemon-injector" \
-  "$MODPATH/layout.sh" \
+  "$MODPATH/layout.sh" "$MODPATH/ommega-cli.sh" \
   "$MODPATH/post-fs-data.sh" "$MODPATH/service.sh" "$MODPATH/uninstall.sh" \
   "$MODPATH/kmod-loader.sh" "$MODPATH/adbr-daemon.sh" "$MODPATH/soterta.sh"
 
@@ -168,6 +170,17 @@ chmod 755 "$BINDIR/ommega-inject" "$BINDIR/resetprop"
 chmod 755 "$BINDIR/ommega-policy" 2>/dev/null || true
 # adbrd 只有 arm64 那一支有，别的架构没这个文件，不是错。
 chmod 755 "$BINDIR/adbrd" 2>/dev/null || true
+
+# PIF 的 Zygisk 载荷：按设备 ABI 只装匹配的那一份。某个 ABI 没打包时只提示，
+# 不中断安装 —— 其余功能不依赖它。
+ZYGISK_ABI=${BINDIR##*/}
+if unzip -l "$ZIPFILE" "zygisk/$ZYGISK_ABI.so" 2>/dev/null | grep -q "zygisk/$ZYGISK_ABI\\.so"; then
+  ui_print "- Extracting PIF Zygisk payload ($ZYGISK_ABI)"
+  extract "$ZIPFILE" "zygisk/$ZYGISK_ABI.so" "$MODPATH"
+  chmod 755 "$MODPATH/zygisk/$ZYGISK_ABI.so"
+else
+  ui_print "- PIF Zygisk payload not packaged for $ZYGISK_ABI; PIF unavailable"
+fi
 
 # Extract the WebUI webroot. KernelSU/APatch manager auto-detects this folder,
 # serves it in-app and injects the window.ksu bridge; Magisk has no built-in WebUI.
@@ -290,6 +303,13 @@ chmod 0771 "$DATA_ROOT" 2>/dev/null
 # config.toml，都得目录可写（main.rs 降权后改不动 owner，只能在 root 这边做）。
 chown root:keystore "$DATA_ROOT" 2>/dev/null
 chown keystore:keystore "$DATA_ROOT/logs" 2>/dev/null
+# PIF profile 与 RKP 签发结果放在 data/ 下。同一层还有 keymaster 数据库和 SOTER
+# ATTK 缓存；soter_store 要求这个目录 uid == keystore，所以属主必须是 keystore，
+# 不能是 root（root:keystore 会让 SOTER ATTK 生成 PermissionDenied）。
+mkdir -p "$DATA_ROOT/data" 2>/dev/null
+chown keystore:keystore "$DATA_ROOT/data" 2>/dev/null
+chmod 0770 "$DATA_ROOT/data" 2>/dev/null
+chcon u:object_r:system_data_file:s0 "$DATA_ROOT/data" 2>/dev/null
 # logs 用 sticky：owner 是 keystore，root 侧靠属主写。
 chmod 1777 "$DATA_ROOT/logs" 2>/dev/null
 # 面板保存的平铺配置。装完就该有一份默认值：没有它 injector 只能用内置默认，

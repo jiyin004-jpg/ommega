@@ -21,6 +21,8 @@ Ommega 是一个三端远程 TEE 认证系统：A 端是服务请求端，B 端�
 - **远程签名与解密**：A 端密钥操作完整转发到 B 端真实 TEE 执行
 - **KeyMint 版本自适应**：自动探测并兼容不同 Android 版本的 KeyMint HAL 接口
 - **StrongBox 优先与降级策略**：优先使用 StrongBox 安全级别，按策略处理不可用场景
+- **内置 PIF**：在 GMS 与 Play Store 进程内伪装机型/指纹（需要用户启用 Zygisk Next）
+- **本机 RKP Keybox 签发**：借设备自身硬件 RKP 向 Google 申请真实证书链，确认后导入本地 keybox
 - **在线设备状态页**：server 提供公开的设备在线状态展示界面
 - **卡片计费体系**：server 内置卡片购买、激活与用量管理
 - **管理后台**：设备管理、任务查看、密钥盒上传与自动刷新
@@ -141,6 +143,9 @@ Ommega 参考并借鉴了以下开源项目，在此致谢（排名不分先后�
 | KeyAttestation | vvb2060 | [vvb2060/KeyAttestation](https://github.com/vvb2060/KeyAttestation) |
 | TEESimulator-RS | Enginex0 | [Enginex0/TEESimulator-RS](https://github.com/Enginex0/TEESimulator-RS) |
 | PathMask | Andrea-lyz | [Andrea-lyz/LKM-PathMask](https://github.com/Andrea-lyz/LKM-PathMask) |
+| PlayIntegrityFix | KOWX712 | [KOWX712/PlayIntegrityFix](https://github.com/KOWX712/PlayIntegrityFix) |
+| Duck-ToolBox | eltavine | [eltavine/Duck-ToolBox](https://github.com/eltavine/Duck-ToolBox) |
+| Zygisk API | Paskal Sitepu | [zygisk-api](https://crates.io/crates/zygisk-api) |
 
 ## 交流与支持
 

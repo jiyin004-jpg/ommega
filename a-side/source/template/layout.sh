@@ -24,10 +24,15 @@ fi
 # 组的 other 一律无：app 域不直接碰这条路径——它缺的东西全走 RPC（读、写、日志），
 # 主目录才能收成 0770。以前留 other 的 x 是为了让 app 域读，代价是任何普通应用
 # stat 一下就知道 /data/misc/keystore/ommega 存在。
-mkdir -p "$DATA_ROOT/logs" 2>/dev/null
+mkdir -p "$DATA_ROOT/logs" "$DATA_ROOT/data" 2>/dev/null
 chown root:keystore "$DATA_ROOT" 2>/dev/null
 chown keystore:keystore "$DATA_ROOT/logs" 2>/dev/null
+# data/ 同时是 keymaster 数据库、SOTER ATTK 缓存和面板 PIF/RKP 的落盘处。
+# soter_store 会检查这个目录的 uid 必须等于 keystore；设成 root:keystore 会让
+# SOTER ATTK 生成直接 PermissionDenied。必须 keystore:keystore。
+chown keystore:keystore "$DATA_ROOT/data" 2>/dev/null
 chmod 0771 "$DATA_ROOT" 2>/dev/null
+chmod 0770 "$DATA_ROOT/data" 2>/dev/null
 # logs 用 sticky：owner 是 keystore，root 侧靠属主写；app 域一律走 RPC 落日志，
 # 不靠这个目录的 other 位（父目录 0770，它根本到不了这层）。
 chmod 1777 "$DATA_ROOT/logs" 2>/dev/null

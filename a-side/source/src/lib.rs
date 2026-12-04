@@ -33,11 +33,17 @@ pub mod inproc;
 pub mod keybox;
 pub mod keymaster;
 pub mod keymint;
+pub mod local_rkp;
+pub mod local_rkp_artifacts;
 pub mod logging;
 pub mod macros;
+pub mod ommega_data;
+pub mod pif_spoof;
 pub mod plat;
 pub mod proto;
 pub mod remote;
+pub mod rkp_aidl;
+pub mod rkp_exchange;
 pub mod selinux;
 pub mod soter_cpu_id;
 pub mod soter_host_health;
@@ -46,6 +52,7 @@ pub mod soter_store;
 pub mod stealth;
 pub mod utils;
 pub mod watchdog;
+pub mod webui_cli;
 
 include!(concat!(env!("OUT_DIR"), "/aidl.rs"));
 // include!( "./aidl.rs"); // for development only

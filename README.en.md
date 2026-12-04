@@ -21,6 +21,8 @@ Current version and downloads are on the [Releases](https://github.com/jiyin004-
 - **Remote signing and decryption**: key operations on the A side are forwarded in full and executed inside the B side's real TEE
 - **KeyMint version adaptation**: detects and supports the KeyMint HAL interface of different Android versions
 - **StrongBox first, with a fallback policy**: prefers the StrongBox security level and handles the unavailable case according to policy
+- **Built-in PIF**: spoofs the model/fingerprint inside GMS and Play Store (requires Zygisk Next)
+- **Local RKP Keybox issuance**: obtains a real certificate chain from Google through the device's own hardware RKP, then imports it after confirmation
 - **Public device status page**: the server exposes a public page showing which devices are online
 - **Card billing**: card purchase, activation and usage accounting built into the server
 - **Admin backend**: device management, task inspection, keybox upload and automatic refresh

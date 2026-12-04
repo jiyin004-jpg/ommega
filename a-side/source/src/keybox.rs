@@ -1,6 +1,7 @@
 use std::{
     fs::{self, OpenOptions},
     io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -12,6 +13,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use der::Encode;
 use kmr_common::{
+    consts::{KEYSTORE_GID, KEYSTORE_UID},
     crypto::{ec, rsa, KeyMaterial, Sha256},
     Error,
 };
@@ -24,8 +26,44 @@ use log::{debug, error, info, warn};
 use regex::Regex;
 use x509_cert::der as x509_der;
 use x509_cert::Certificate;
+use x509_parser::parse_x509_certificate;
 
 pub const KEYBOX_PATH: &str = "/data/misc/keystore/ommega/keybox_tee.xml";
+
+/// Upper bound accepted for a keybox XML file.
+pub const MAX_KEYBOX_XML_BYTES: usize = 64 * 1024;
+
+/// Pinned Google hardware attestation root (RSA SPKI).
+const GOOGLE_HARDWARE_ROOT_SPKI_B64: &str = concat!(
+    "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAr7bHgiuxpwHsK7Qui8xU",
+    "FmOr75gvMsd/dTEDDJdSSxtf6An7xyqpRR90PL2abxM1dEqlXnf2tqw1Ne4Xwl5j",
+    "lRfdnJLmN0pTy/4lj4/7tv0Sk3iiKkypnEUtR6WfMgH0QZfKHM1+di+y9TFRtv6y",
+    "//0rb+T+W8a9nsNL/ggjnar86461qO0rOs2cXjp3kOG1FEJ5MVmFmBGtnrKpa73X",
+    "pXyTqRxB/M0n1n/W9nGqC4FSYa04T6N5RIZGBN2z2MT5IKGbFlbC8UrW0DxW7AYI",
+    "mQQcHtGl/m00QLVWutHQoVJYnFPlXTcHYvASLu+RhhsbDmxMgJJ0mcDpvsC4PjvB",
+    "+TxywElgS70vE0XmLD+OJtvsBslHZvPBKCOdT0MS+tgSOIfga+z1Z1g7+DVagf7q",
+    "uvmag8jfPioyKvxnK/EgsTUVi2ghzq8wm27ud/mIM7AY2qEORR8Go3TVB4HzWQgp",
+    "Zrt3i5MIlCaY504LzSRiigHCzAPlHws+W0rB5N+er5/2pJKnfBSDiCiFAVtCLOZ7",
+    "gLiMm0jhO2B6tUXHI/+MRPjy02i59lINMRRev56GKtcd9qO/0kUJWdZTdA2XoS82",
+    "ixPvZtXQpUpuL12ab+9EaDK8Z4RHJYYfCT3Q5vNAXaiWQ+8PTWm2QgBR/bkwSWc+",
+    "NpUFgNPN9PvQi8WEg5UmAGMCAwEAAQ==",
+);
+
+/// Pinned Google EC attestation root added during the 2025 rotation.
+const GOOGLE_EC_ROOT_SPKI_B64: &str = concat!(
+    "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEI9ojcU7fPlsFCjxy6IRqzgeOoK0b+YsV",
+    "9FPQywiyw8EQRTkJ9u3qwfnI4DGoSLlBqClTXJfgfCcZvs60FikNMHnu4fkRzObf",
+    "gDkU2KNXezT9/RQ+XvNslxPHrHCowhGr",
+);
+
+lazy_static::lazy_static! {
+    static ref GOOGLE_HARDWARE_ROOT_SPKI_DER: Vec<u8> = STANDARD
+        .decode(GOOGLE_HARDWARE_ROOT_SPKI_B64)
+        .expect("pinned Google root SPKI must be valid base64");
+    static ref GOOGLE_EC_ROOT_SPKI_DER: Vec<u8> = STANDARD
+        .decode(GOOGLE_EC_ROOT_SPKI_B64)
+        .expect("pinned Google EC root SPKI must be valid base64");
+}
 
 /// StrongBox 级别单独的一份。文件不存在或解析不了就用内置的 StrongBox 那份，
 /// **不会**回落到 TEE 那份 —— 回落就是「StrongBox 请求拿 TEE 链」。
@@ -200,6 +238,30 @@ impl KeyBox {
 
     pub fn identity_digest(&self) -> [u8; 32] {
         self.identity_digest
+    }
+
+    /// Subjects of the EC chain, in the order stored in the keybox.  Used only
+    /// for panel metadata after an RKP issuance; the chain is bounded and every
+    /// certificate must parse.
+    pub(crate) fn issuance_chain_subjects(&self) -> Result<Vec<String>> {
+        let info = self
+            .ec_info
+            .as_ref()
+            .ok_or_else(|| anyhow!("issued RKP result has no EC key"))?;
+        if !(2..=8).contains(&info.chain.len()) {
+            bail!("invalid issued RKP certificate count");
+        }
+        info.chain
+            .iter()
+            .map(|item| {
+                let (rest, cert) = parse_x509_certificate(&item.encoded_certificate)
+                    .map_err(|_| anyhow!("invalid issued RKP X.509 certificate"))?;
+                if !rest.is_empty() {
+                    bail!("issued RKP certificate has trailing bytes");
+                }
+                Ok(cert.subject().to_string())
+            })
+            .collect()
     }
 
     fn signing_info(&self, key_type: SigningKeyType) -> Result<SigningInfoSnapshot, Error> {
@@ -527,6 +589,166 @@ fn write_keybox_xml(path: &str, xml: &str) -> Result<()> {
 
     fs::rename(&temp_path, path)
         .with_context(|| format!("failed to atomically replace keybox at {path}"))
+}
+
+/// Install a keybox XML supplied by the local RKP issuer.
+///
+/// The CLI runs as root, but the keystore daemon (which reads the file) runs as
+/// `keystore`.  Hand the replaced file over with private permissions; the
+/// daemon's keybox watcher picks the change up.
+pub fn install_keybox_xml(contents: &[u8]) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    if contents.len() > MAX_KEYBOX_XML_BYTES {
+        bail!("keybox.xml exceeds the {} byte limit", MAX_KEYBOX_XML_BYTES);
+    }
+    let xml = std::str::from_utf8(contents).context("keybox.xml is not valid UTF-8")?;
+    KeyBox::from_xml_str(xml).context("keybox.xml validation failed")?;
+    let _io_guard = KEYBOX_IO_LOCK
+        .lock()
+        .map_err(|_| anyhow!("keybox I/O lock is poisoned"))?;
+    if let Some(parent) = Path::new(KEYBOX_PATH).parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create keybox directory {}", parent.display()))?;
+    }
+    let temp_path = temp_keybox_path(KEYBOX_PATH);
+    let result = (|| -> Result<()> {
+        // Tighten owner/mode BEFORE the private key is written.  Creating the
+        // file with mode 0600 and re-applying fchmod right after open closes
+        // the window where a pre-existing temp file could be world-readable
+        // while it contains key material.
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(&temp_path)
+            .with_context(|| format!("failed to open temporary keybox {}", temp_path.display()))?;
+        if unsafe { libc::fchown(file.as_raw_fd(), KEYSTORE_UID, KEYSTORE_GID) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to set keybox owner at {}", temp_path.display()));
+        }
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to set keybox mode at {}", temp_path.display()));
+        }
+        file.write_all(xml.as_bytes())
+            .with_context(|| format!("failed to write temporary keybox {}", temp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync temporary keybox {}", temp_path.display()))?;
+        drop(file);
+        #[cfg(windows)]
+        if Path::new(KEYBOX_PATH).exists() {
+            fs::remove_file(KEYBOX_PATH)
+                .with_context(|| format!("failed to replace keybox at {KEYBOX_PATH} on Windows"))?;
+        }
+        fs::rename(&temp_path, KEYBOX_PATH)
+            .with_context(|| format!("failed to atomically replace keybox at {KEYBOX_PATH}"))?;
+        if let Some(parent) = Path::new(KEYBOX_PATH).parent() {
+            let _ = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result?;
+    // The long-lived keystore daemon watches both keybox files and reloads them
+    // itself. Do NOT call reload_from_disk() here: this function runs in the
+    // short-lived WebUI CLI process, where opening the keymaster DB to retire
+    // stale entries would race the daemon.
+    Ok(())
+}
+
+/// Strict acceptance for a newly issued local RKP artifact.
+///
+/// Ordinary keybox import keeps its existing compatibility semantics; only the
+/// new issuer goes through this gate (Google root, expiry, CA bits, key usage).
+pub(crate) fn validate_issued_rkp_xml(contents: &[u8]) -> Result<()> {
+    validate_issued_rkp_xml_with_roots(
+        contents,
+        &[
+            GOOGLE_HARDWARE_ROOT_SPKI_DER.as_slice(),
+            GOOGLE_EC_ROOT_SPKI_DER.as_slice(),
+        ],
+    )
+}
+
+fn validate_issued_rkp_xml_with_roots(contents: &[u8], roots: &[&[u8]]) -> Result<()> {
+    if contents.len() > MAX_KEYBOX_XML_BYTES {
+        bail!("issued RKP Keybox exceeds its size limit");
+    }
+    let text = std::str::from_utf8(contents).context("issued RKP Keybox is not UTF-8")?;
+    let keybox = KeyBox::from_xml_str(text).context("invalid issued RKP Keybox")?;
+    if keybox.rsa_info.is_some() {
+        bail!("issued RKP result must contain only its generated EC key");
+    }
+    let info = keybox
+        .ec_info
+        .as_ref()
+        .context("issued RKP result has no EC key")?;
+    if !(2..=8).contains(&info.chain.len()) {
+        bail!("invalid issued RKP certificate count");
+    }
+    let mut certificates = Vec::new();
+    for item in &info.chain {
+        let (rest, cert) = parse_x509_certificate(&item.encoded_certificate)
+            .map_err(|_| anyhow!("invalid issued RKP X.509 certificate"))?;
+        if !rest.is_empty() || !cert.validity().is_valid() {
+            bail!("issued RKP certificate is expired, not yet valid or malformed");
+        }
+        certificates.push(cert);
+    }
+    let root = certificates.last().context("missing RKP root")?;
+    if root.subject() != root.issuer()
+        || root.verify_signature(None).is_err()
+        || !roots.contains(&root.public_key().raw)
+    {
+        bail!("issued RKP chain has no valid pinned Google root");
+    }
+    for (index, pair) in certificates.windows(2).enumerate() {
+        let child = &pair[0];
+        let issuer = &pair[1];
+        if child.issuer() != issuer.subject()
+            || child.verify_signature(Some(issuer.public_key())).is_err()
+        {
+            bail!("issued RKP certificate signature or issuer mismatch");
+        }
+        let constraints = issuer
+            .basic_constraints()
+            .map_err(|_| anyhow!("invalid RKP CA constraints"))?
+            .context("issued RKP issuer is not a CA")?;
+        if !constraints.value.ca {
+            bail!("issued RKP issuer is not a CA");
+        }
+        if let Some(limit) = constraints.value.path_len_constraint {
+            // RFC 5280 path length excludes the target certificate.
+            let intermediate_cas = certificates[1..=index]
+                .iter()
+                .filter(|cert| {
+                    cert.subject() != cert.issuer()
+                        && cert
+                            .basic_constraints()
+                            .ok()
+                            .flatten()
+                            .is_some_and(|bc| bc.value.ca)
+                })
+                .count();
+            if intermediate_cas > limit as usize {
+                bail!("issued RKP chain exceeds CA path length");
+            }
+        }
+        if let Some(usage) = issuer
+            .key_usage()
+            .map_err(|_| anyhow!("invalid RKP key usage"))?
+        {
+            if !usage.value.key_cert_sign() {
+                bail!("RKP issuer is not permitted to sign certificates");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_bundled_keybox(path: &str) -> Result<()> {

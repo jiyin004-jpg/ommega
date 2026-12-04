@@ -24,7 +24,16 @@ except ModuleNotFoundError:
 
 
 REPO_ROOT = Path(__file__).resolve().parent
-TARGET_ROOT = REPO_ROOT / "target"
+# Honor CARGO_TARGET_DIR: on Windows a repository path containing non-ASCII
+# characters breaks the mingw linker used for host proc-macros, so builds must
+# put their target tree on an ASCII path.
+_target_dir_env = os.environ.get("CARGO_TARGET_DIR")
+if _target_dir_env:
+    TARGET_ROOT = Path(_target_dir_env).expanduser()
+    if not TARGET_ROOT.is_absolute():
+        TARGET_ROOT = (REPO_ROOT / TARGET_ROOT).resolve()
+else:
+    TARGET_ROOT = REPO_ROOT / "target"
 
 # 版本号唯一来源：仓库根的 VERSION（三端同号，b-app 跟 B 端一起走）。
 VERSION_FILE = REPO_ROOT.parent.parent / "VERSION"
@@ -79,11 +88,18 @@ RESETPROP_PACKAGE = "ommega-resetprop"
 RESETPROP_BIN = "resetprop"
 RESETPROP_TARGET_DIR = TARGET_ROOT / "resetprop"
 
+# Zygisk PIF payload. Only 64-bit ABIs are packaged; 32-bit Zygisk builds are
+# not part of the supported matrix (customize.sh tolerates a missing payload).
+PIF_SPOOF_PACKAGE = "pif-spoof"
+PIF_SPOOF_LIBRARY = "libpif_spoof.so"
+PIF_SPOOF_ABIS = ("arm64-v8a", "x86_64")
+
 REQUIRED_TEMPLATE_FILES = (
     "customize.sh",
     "daemon-injector",
     "injector.toml",
     "layout.sh",
+    "ommega-cli.sh",
     "module.prop",
     "post-fs-data.sh",
     "service.sh",
@@ -106,6 +122,7 @@ MODULE_TEXT_FILES = (
     "keybox_strongbox.xml",
     "layout.sh",
     "module.prop",
+    "ommega-cli.sh",
     "post-fs-data.sh",
     "sepolicy.rule",
     "sepolicy_apply.sh",
@@ -320,6 +337,37 @@ def copy_binary(binary: Path, output_name: str, abi: str, stage_dir: Path) -> No
     dest_path = dest_dir / output_name
     shutil.copy2(binary, dest_path)
     print(f"Copied {binary} to {dest_path}")
+
+
+def build_pif_spoof(*, abi: str, target: str, release: bool) -> Path:
+    """Build the Zygisk PIF cdylib for one ABI."""
+    build_type = "release" if release else "debug"
+    print(f"Building {PIF_SPOOF_PACKAGE} for {abi} ({target}, {build_type})...")
+    cmd = [
+        "cargo",
+        "build",
+        "--target",
+        target,
+        "-p",
+        PIF_SPOOF_PACKAGE,
+        "--lib",
+    ]
+    if release:
+        cmd.append("--release")
+    run(cmd)
+    library_path = TARGET_ROOT / target / build_type / PIF_SPOOF_LIBRARY
+    if not library_path.exists():
+        raise FileNotFoundError(f"Built PIF cdylib not found at {library_path}")
+    return library_path
+
+
+def copy_zygisk_payload(library: Path, abi: str, stage_dir: Path) -> None:
+    payload_dir = stage_dir / "zygisk"
+    payload_dir.mkdir(parents=True, exist_ok=True)
+    destination = payload_dir / f"{abi}.so"
+    shutil.copy2(library, destination)
+    os.chmod(destination, 0o755)
+    print(f"Copied {library} to {destination}")
 
 
 def build_policy_tool(abi: str) -> Path:
@@ -566,6 +614,11 @@ def build_package_for_abi(
                 bin_name=spec["bin"],
             )
         built_binaries["resetprop"] = build_resetprop(abi=abi, target=target, release=release)
+        pif_payload = (
+            build_pif_spoof(abi=abi, target=target, release=release)
+            if abi in PIF_SPOOF_ABIS
+            else None
+        )
 
         if abi in ("arm64-v8a", "arm64"):
             verify_pathmask_kos()
@@ -584,6 +637,8 @@ def build_package_for_abi(
         copy_policy_tool(stage_dir, abi)
         if abi == ADBRD_ABI:
             copy_adbrd(stage_dir)
+        if pif_payload is not None:
+            copy_zygisk_payload(pif_payload, abi, stage_dir)
 
         modify_module_prop(stage_dir, version, vcode, git_hash)
         normalize_module_text_files(stage_dir)
@@ -643,6 +698,12 @@ def build_combined_package(
                 target=ABI_TO_TARGET[abi],
                 release=release,
             )
+            if abi in PIF_SPOOF_ABIS:
+                compiled["pif-spoof"] = build_pif_spoof(
+                    abi=abi,
+                    target=ABI_TO_TARGET[abi],
+                    release=release,
+                )
             return abi, compiled
 
         # Different ABIs land in disjoint target/<triple>/ directories with their
@@ -678,6 +739,8 @@ def build_combined_package(
             # resetprop 不在 BINARY_SPECS 里（它是独立 crate），得单独拷。
             copy_binary(built[abi]["resetprop"], "resetprop", abi, stage_dir)
             copy_policy_tool(stage_dir, abi)
+            if "pif-spoof" in built[abi]:
+                copy_zygisk_payload(built[abi]["pif-spoof"], abi, stage_dir)
         if ADBRD_ABI in abis:
             copy_adbrd(stage_dir)
 
