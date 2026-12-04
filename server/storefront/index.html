@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OMMEGA 购卡</title>
+<style>
+  :root {
+    --bg: #0b0f14; --panel: #111823; --panel2: #0f1620;
+    --border: #263041; --text: #e6edf3; --muted: #8b98a9;
+    --blue: #4f7cff; --green: #2ecc71; --red: #e74c5e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 28px 16px 60px; background: var(--bg); color: var(--text);
+    font: 15px/1.65 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  .wrap { max-width: 720px; margin: 0 auto; }
+  h1 { font-size: 24px; margin: 0 0 6px; }
+  .sub { color: var(--muted); font-size: 13.5px; margin-bottom: 22px; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; margin-bottom: 16px; }
+  .panel h2 { font-size: 15px; margin: 0; padding: 14px 18px; border-bottom: 1px solid var(--border); }
+  .body { padding: 16px 18px; }
+  .steps { padding-left: 20px; margin: 0; }
+  .steps li { margin: 6px 0; }
+  .row { display: flex; gap: 10px; margin: 10px 0; }
+  .row input, .row select {
+    flex: 1; min-width: 0; padding: 11px 13px; border-radius: 8px;
+    border: 1px solid var(--border); background: #0b121a; color: var(--text);
+    font: 14px/1.4 inherit;
+  }
+  button {
+    padding: 11px 18px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel2); color: var(--text); font: 14px/1.4 inherit; cursor: pointer;
+  }
+  button:hover { border-color: var(--blue); }
+  button.primary { background: linear-gradient(135deg, #4f7cff, #6a5cff); border: none; font-weight: 650; }
+  button.danger { border-color: rgba(248,81,73,.45); color: #ff9a93; }
+  button.danger:hover { border-color: #f85149; }
+  button:disabled { opacity: .55; cursor: default; }
+  .msg { min-height: 20px; margin: 8px 0; font-size: 13.5px; color: var(--muted); }
+  .msg.ok { color: var(--green); }
+  .msg.err { color: var(--red); }
+  .qr { text-align: center; margin-top: 12px; }
+  .qr img { width: 240px; height: 240px; object-fit: contain; background: #fff; padding: 8px; border-radius: 10px; }
+  .qr .tip { color: var(--muted); font-size: 12.5px; margin-top: 8px; }
+  .info { margin-top: 12px; border-top: 1px dashed var(--border); padding-top: 12px; }
+  .kv { display: flex; gap: 10px; margin: 6px 0; font-size: 13.5px; }
+  .kv span { color: var(--muted); min-width: 64px; }
+  .kv code { color: #9ecbff; word-break: break-all; }
+  .hint { color: var(--muted); font-size: 12.5px; margin-top: 10px; }
+  .foot { color: var(--muted); font-size: 12.5px; text-align: center; margin-top: 14px; }
+  a { color: #7aa2ff; }
+  .products { display: flex; gap: 10px; flex-wrap: wrap; }
+  .products label {
+    flex: 1 1 260px; display: block; border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; cursor: pointer; background: var(--panel2);
+  }
+  .products label:has(input:checked) { border-color: var(--blue); }
+  .products b { display: block; margin-bottom: 2px; }
+  .products .d { color: var(--muted); font-size: 12.5px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>OMMEGA 购卡</h1>
+  <div class="sub">服务器中转；支付宝扫码支付，成功后自动发卡。<br>
+    有问题到 Telegram 频道 <b>@OMMEGA6</b> 找我们。</div>
+
+  <div class="panel">
+    <h2>购买说明</h2>
+    <div class="body">
+      <ol class="steps">
+        <li><b>A/B 私卡（自己转发）</b>：我们只提供中转服务器，A/B 两端都要你自己的设备；<b>只有一张卡无法使用</b>。</li>
+        <li><b>仅 A 端 Token（证书服务）</b>：证书由我们服务器提供，<b>单卡即可使用</b>，不需要 B 端。</li>
+        <li><b>配对</b>：同一配对组互通；留空表示不限制。</li>
+        <li><b>有效期</b>：首次使用开始计时，月卡 30 天 / 年卡 365 天。</li>
+      </ol>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>选择商品</h2>
+    <div class="body">
+      <div class="products" id="productList"></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>在线购买</h2>
+    <div class="body">
+      <div class="row">
+        <select id="buyRole"></select>
+        <select id="buyTerm">
+          <option value="month">月卡</option>
+          <option value="year">年卡</option>
+        </select>
+      </div>
+      <div class="row">
+        <input id="buyContact" placeholder="联系方式（QQ / 微信 / 邮箱，用于找回卡密）" autocomplete="off">
+      </div>
+      <div class="row" id="pairRow" hidden>
+        <input id="buyPair" placeholder="配对组（选填；留空=不限制，可与任意私卡配对）" autocomplete="off">
+      </div>
+      <div class="row">
+        <button id="btnBuy" class="primary">购买</button>
+      </div>
+      <div id="buyMsg" class="msg"></div>
+      <div id="buyQrWrap" class="qr" hidden>
+        <img id="buyQr" alt="支付二维码">
+        <div class="tip">用支付宝扫码支付；支付成功后会自动发卡</div>
+        <div class="tip"><a id="buyLink" href="#" target="_blank" rel="noopener">手机打开支付</a></div>
+      </div>
+      <div id="buyResult" class="info" hidden>
+        <div class="kv"><span>商品</span><b id="outProduct"></b></div>
+        <div class="kv"><span>类型</span><b id="outRole"></b></div>
+        <div class="kv"><span>配对组</span><b id="outPair"></b></div>
+        <div class="kv"><span>卡密</span><code id="outToken"></code></div>
+      </div>
+      <div class="hint">支付成功后页面会自动显示卡密。未到账请勿重复下单；支付出了异常、或者卡密没收到，到 Telegram 频道 <a href="https://t.me/OMMEGA6" target="_blank" rel="noopener">@OMMEGA6</a> 找我们处理。</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>查询 / 解绑</h2>
+    <div class="body">
+      <div class="row">
+        <select id="lkProduct"></select>
+        <input id="lkToken" placeholder="完整卡密" autocomplete="off" spellcheck="false">
+        <button id="btnLookup">查询</button>
+      </div>
+      <div class="row">
+        <input id="lkContact" placeholder="联系方式（按订单查已购卡，QQ/微信/邮箱）" autocomplete="off">
+        <button id="btnQueryContact">查订单</button>
+      </div>
+      <div id="lkMsg" class="msg"></div>
+      <div id="lkList" class="info" hidden></div>
+      <div id="lkInfo" class="info" hidden>
+        <div class="kv"><span>作用域</span><b id="lkScope"></b></div>
+        <div class="kv"><span>激活</span><b id="lkAct"></b></div>
+        <div class="kv"><span>有效期至</span><b id="lkExp"></b></div>
+        <div class="kv"><span>绑定设备</span><b id="lkBound"></b></div>
+        <button id="btnUnbind" class="danger">解绑设备</button>
+        <div class="hint">解绑只清设备绑定，激活时间和有效期不变，下次使用重新绑定。自助解绑不成功时，到 Telegram 频道 <a href="https://t.me/OMMEGA6" target="_blank" rel="noopener">@OMMEGA6</a> 找管理员处理。</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="foot">Telegram 频道：<a href="https://t.me/OMMEGA6" target="_blank" rel="noopener">@OMMEGA6</a></div>
+</div>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var PRODUCTS = [
+    { key: 'relay', base: '', fallback: 'A/B 私卡（自己转发）', desc: '服务器中转，A/B 两端自备设备' },
+    { key: 'serverbox', base: '/s8080', fallback: '仅 A 端 Token（证书服务）', desc: '证书由服务器提供，单卡可用，无 B 端' }
+  ];
+  var loaded = [];       // [{p, cfg, ok}]
+  var current = null;    // selected entry
+  var pollTimer = null, apiBase = '';
+  var lkProduct = $('lkProduct'), lkToken = $('lkToken'), btnLookup = $('btnLookup'),
+      lkMsg = $('lkMsg'), lkInfo = $('lkInfo'), lkScope = $('lkScope'),
+      lkAct = $('lkAct'), lkExp = $('lkExp'), lkBound = $('lkBound'), btnUnbind = $('btnUnbind'),
+      lkContact = $('lkContact'), btnQueryContact = $('btnQueryContact'), lkList = $('lkList');
+  var lkTokenVal = '';
+
+  var buyRole = $('buyRole'), buyTerm = $('buyTerm'), buyContact = $('buyContact'),
+      buyPair = $('buyPair'), pairRow = $('pairRow'), btnBuy = $('btnBuy'),
+      buyMsg = $('buyMsg'), buyQr = $('buyQr'), buyQrWrap = $('buyQrWrap'),
+      buyLink = $('buyLink'), buyResult = $('buyResult'), outToken = $('outToken'),
+      outProduct = $('outProduct'), outRole = $('outRole'), outPair = $('outPair');
+
+  function setMsg(text, kind) {
+    buyMsg.textContent = text || '';
+    buyMsg.className = 'msg' + (kind ? ' ' + kind : '');
+  }
+  function fmtMoney(c) { return '¥' + (c / 100).toFixed(2); }
+  function termLabel(t) { return t === 'year' ? '年卡' : '月卡'; }
+  function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+  function post(base, path, body) {
+    return fetch(base + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        return { ok: r.ok, data: j };
+      });
+    });
+  }
+  function getJson(url) {
+    return fetch(url).then(function (r) { return r.json(); });
+  }
+
+  function priceOf(term) {
+    var c = current && current.cfg ? current.cfg : {};
+    return term === 'year' ? (c.year_price_cents || 0) : (c.month_price_cents || 0);
+  }
+  function updateBuyBtn() {
+    btnBuy.textContent = '购买 ' + termLabel(buyTerm.value) + ' ' + fmtMoney(priceOf(buyTerm.value));
+  }
+
+  function renderProducts() {
+    var box = $('productList');
+    box.innerHTML = '';
+    lkProduct.innerHTML = '';
+    loaded.forEach(function (entry, idx) {
+      var id = 'prod-' + idx;
+      var label = document.createElement('label');
+      label.innerHTML = '<input type="radio" name="prod" id="' + id + '"' +
+        (idx === 0 ? ' checked' : '') + (entry.ok ? '' : ' disabled') + '>' +
+        '<b>' + entry.p.fallback + '</b>' +
+        '<span class="d">' + entry.p.desc + (entry.ok ? '' : '（暂不可用）') + '</span>';
+      box.appendChild(label);
+      label.querySelector('input').addEventListener('change', function () {
+        selectProduct(idx);
+      });
+    });
+    loaded.forEach(function (entry) {
+      var o = document.createElement('option');
+      o.value = entry.p.base;
+      o.textContent = entry.p.fallback;
+      o.disabled = !entry.ok;
+      lkProduct.appendChild(o);
+    });
+    selectProduct(0);
+  }
+
+  function selectProduct(idx) {
+    current = loaded[idx];
+    if (!current || !current.ok) { btnBuy.disabled = true; return; }
+    var cfg = current.cfg;
+    apiBase = current.p.base;
+
+    buyRole.innerHTML = '';
+    (cfg.roles && cfg.roles.length ? cfg.roles : ['a']).forEach(function (r) {
+      var o = document.createElement('option');
+      o.value = r;
+      o.textContent = r === 'a' ? 'A 端' : 'B 端';
+      buyRole.appendChild(o);
+    });
+
+    pairRow.hidden = !cfg.allow_custom_pair;
+    buyPair.value = '';
+
+    buyTerm.innerHTML = '';
+    (cfg.terms && cfg.terms.length ? cfg.terms : ['month', 'year']).forEach(function (t) {
+      var o = document.createElement('option');
+      o.value = t;
+      o.textContent = termLabel(t) + ' ' +
+        fmtMoney(t === 'year' ? (cfg.year_price_cents || 0) : (cfg.month_price_cents || 0));
+      buyTerm.appendChild(o);
+    });
+    buyResult.hidden = true;
+    buyQrWrap.hidden = true;
+    setMsg('');
+    btnBuy.disabled = false;
+    updateBuyBtn();
+  }
+
+  buyTerm.addEventListener('change', updateBuyBtn);
+
+  function startPoll(orderId, label, roleText, pairText) {
+    stopPoll();
+    var base = apiBase, tries = 0;
+    pollTimer = setInterval(function () {
+      if (++tries > 200) {
+        stopPoll();
+        setMsg('等待超时，可凭联系方式查询或联系管理员', 'err');
+        return;
+      }
+      post(base, '/api/card/order/status/', { order_id: orderId }).then(function (res) {
+        if (!res.ok) return;
+        var d = res.data || {};
+        if (d.order_status === 'delivered' && d.token) {
+          stopPoll();
+          outToken.textContent = d.token;
+          outProduct.textContent = label;
+          outRole.textContent = roleText;
+          outPair.textContent = pairText || '未设置（不限制）';
+          buyResult.hidden = false;
+          buyQrWrap.hidden = true;
+          setMsg('支付成功，卡密已生成', 'ok');
+        } else if (d.order_status === 'paid') {
+          setMsg('已支付，正在发卡…');
+        }
+      }).catch(function () {});
+    }, 3000);
+  }
+
+  btnBuy.addEventListener('click', function () {
+    if (!current || !current.ok) return;
+    var contact = buyContact.value.trim();
+    if (!contact) { setMsg('先填联系方式（QQ/微信/邮箱）', 'err'); return; }
+    var pair = pairRow.hidden ? '' : buyPair.value.trim();
+    var term = buyTerm.value;
+    var label = current.p.fallback;
+    var role = buyRole.value;
+    stopPoll();
+    buyResult.hidden = true;
+    btnBuy.disabled = true;
+    setMsg('正在创建订单…');
+    post(apiBase, '/api/card/order/', {
+      card_type: term,
+      role: role,
+      pay_type: 'alipay',
+      contact: contact,
+      pair_id: pair
+    }).then(function (res) {
+      btnBuy.disabled = false;
+      var d = res.data || {};
+      if (!res.ok) { setMsg(d.error || '下单失败', 'err'); return; }
+      var src = d.pay_qr_url || d.pay_qr_svg || '';
+      if (!src) { setMsg(d.pay_error || d.message || '支付渠道未配置', 'err'); return; }
+      buyQr.src = src;
+      buyQrWrap.hidden = false;
+      if (d.pay_url) { buyLink.href = d.pay_url; buyLink.parentNode.hidden = false; }
+      else { buyLink.parentNode.hidden = true; }
+      setMsg('订单已创建，请用支付宝扫码支付；支付成功后会自动出卡');
+      startPoll(d.order_id, label, (role === 'a' ? 'A 端' : 'B 端') + termLabel(term), pair);
+    }).catch(function (e) {
+      btnBuy.disabled = false;
+      setMsg('请求失败：' + e.message, 'err');
+    });
+  });
+
+  // ---- 查询 / 解绑 ----
+  function setLkMsg(text, kind) {
+    lkMsg.textContent = text || '';
+    lkMsg.className = 'msg' + (kind ? ' ' + kind : '');
+  }
+  function lkBase() { return lkProduct.value || ''; }
+
+  btnLookup.addEventListener('click', function () {
+    var t = lkToken.value.trim();
+    lkInfo.hidden = true;
+    lkTokenVal = '';
+    if (!t) { setLkMsg('先输入完整卡密', 'err'); return; }
+    btnLookup.disabled = true;
+    setLkMsg('查询中…');
+    post(lkBase(), '/api/card/lookup/', { token: t }).then(function (res) {
+      btnLookup.disabled = false;
+      if (!res.ok) {
+        setLkMsg((res.data && res.data.error) || '卡密不存在', 'err');
+        return;
+      }
+      var d = res.data || {};
+      lkTokenVal = t;
+      lkScope.textContent = d.scope || '—';
+      lkAct.textContent = d.activated_at || '未激活（首次使用开始计时）';
+      lkExp.textContent = d.expires_at || '—';
+      lkBound.textContent = (d.bound_serial || d.bound_sn)
+        ? ((d.bound_serial || '—') + ' / ' + (d.bound_sn || '—'))
+        : '未绑定';
+      btnUnbind.disabled = !(d.bound_serial || d.bound_sn);
+      btnUnbind.textContent = btnUnbind.disabled ? '当前没有绑定' : '解绑设备';
+      lkInfo.hidden = false;
+      setLkMsg('查询成功', 'ok');
+    }).catch(function (e) {
+      btnLookup.disabled = false;
+      setLkMsg('请求失败：' + e.message, 'err');
+    });
+  });
+
+  btnQueryContact.addEventListener('click', function () {
+    var c = lkContact.value.trim();
+    lkList.innerHTML = '';
+    lkList.hidden = true;
+    if (!c) { setLkMsg('先填联系方式', 'err'); return; }
+    btnQueryContact.disabled = true;
+    setLkMsg('查询中…');
+    post(lkBase(), '/api/card/query/', { contact: c }).then(function (res) {
+      btnQueryContact.disabled = false;
+      if (!res.ok) {
+        setLkMsg((res.data && res.data.error) || '查询失败', 'err');
+        return;
+      }
+      var cards = (res.data && res.data.cards) || [];
+      if (!cards.length) { setLkMsg('没有查到已购卡', 'err'); return; }
+      setLkMsg('查到 ' + cards.length + ' 张卡', 'ok');
+      cards.forEach(function (card) {
+        var row = document.createElement('div');
+        row.className = 'kv';
+        row.innerHTML = '<span>' + (card.role === 'a' ? 'A 端' : 'B 端') + ' · ' +
+          (card.card_type === 'year' ? '年卡' : '月卡') + '</span><code>' + card.token + '</code>';
+        var btn = document.createElement('button');
+        btn.textContent = '查看';
+        btn.style.padding = '4px 10px';
+        btn.addEventListener('click', function () {
+          lkToken.value = card.token;
+          btnLookup.click();
+        });
+        row.appendChild(btn);
+        lkList.appendChild(row);
+      });
+      lkList.hidden = false;
+    }).catch(function (e) {
+      btnQueryContact.disabled = false;
+      setLkMsg('请求失败：' + e.message, 'err');
+    });
+  });
+
+  btnUnbind.addEventListener('click', function () {
+    if (!lkTokenVal) return;
+    if (!confirm('确定解绑这张卡上的设备？')) return;
+    btnUnbind.disabled = true;
+    post(lkBase(), '/api/card/unbind/', { token: lkTokenVal }).then(function (res) {
+      if (!res.ok) {
+        btnUnbind.disabled = false;
+        setLkMsg((res.data && res.data.error) || '解绑失败', 'err');
+        return;
+      }
+      setLkMsg((res.data && res.data.message) || '已解绑', 'ok');
+      lkBound.textContent = '未绑定';
+      btnUnbind.textContent = '当前没有绑定';
+    }).catch(function (e) {
+      btnUnbind.disabled = false;
+      setLkMsg('请求失败：' + e.message, 'err');
+    });
+  });
+
+  Promise.all(PRODUCTS.map(function (p) {
+    return getJson(p.base + '/api/card/config/').then(function (cfg) {
+      return { p: p, cfg: cfg, ok: !!(cfg && cfg.status === 'ok') };
+    }).catch(function () {
+      return { p: p, cfg: null, ok: false };
+    });
+  })).then(function (entries) {
+    loaded = entries;
+    renderProducts();
+  });
+})();
+</script>
+</body>
+</html>

@@ -171,6 +171,27 @@ object KeystoreHelper {
         spec.certificateNotBeforeMs?.let { ms -> builder.setCertificateNotBefore(Date(ms)) }
         spec.certificateNotAfterMs?.let { ms -> builder.setCertificateNotAfter(Date(ms)) }
 
+        // KeyMint 时间授权（400/401/402）：A 侧 remote.rs 已经把
+        // active_datetime_ms / origination_expire_ms / usage_expire_ms 放进
+        // device_attest_context，服务端也解析了；B 端这里不映射的话，本地 TEE
+        // 铸出的证书授权列表里没有这三个标签，检测器会判「密钥生效时间授权缺失」。
+        // 401/402 只在密钥确有 ENCRYPT/DECRYPT 用途时才设置：KeyGenParameterSpec
+        // 对这两个方法有 purpose 前置条件，签名密钥上调用会直接抛异常。
+        spec.activeDatetimeMs?.let { ms -> builder.setKeyValidityStart(Date(ms)) }
+        val encrypts =
+            purpose and (KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_WRAP_KEY) != 0
+        val decrypts = purpose and KeyProperties.PURPOSE_DECRYPT != 0
+        if (encrypts) {
+            spec.originationExpireMs?.let { ms ->
+                builder.setKeyValidityForOriginationEnd(Date(ms))
+            }
+        }
+        if (decrypts) {
+            spec.usageExpireMs?.let { ms ->
+                builder.setKeyValidityForConsumptionEnd(Date(ms))
+            }
+        }
+
         if (spec.mgfDigest != null) {
             Log.w(TAG, "mgf_digest=${spec.mgfDigest} requested but the Android Keystore API cannot set an MGF1 digest; using the system default")
         }

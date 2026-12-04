@@ -32,6 +32,10 @@ data class TaskKeySpec(
     val certificateNotBeforeMs: Long? = null,
     val certificateNotAfterMs: Long? = null,
     val certificateSerial: ByteArray? = null,
+    /** KeyMint time authorization (tags 400/401/402), ms since epoch. */
+    val activeDatetimeMs: Long? = null,
+    val originationExpireMs: Long? = null,
+    val usageExpireMs: Long? = null,
 ) {
     val isRsa: Boolean get() = algorithm == ALGORITHM_RSA
 
@@ -124,6 +128,9 @@ data class TaskKeySpec(
                 certificateNotBeforeMs = optLong("certificate_not_before_ms"),
                 certificateNotAfterMs = optLong("certificate_not_after_ms"),
                 certificateSerial = optB64("certificate_serial"),
+                activeDatetimeMs = optLong("active_datetime_ms"),
+                originationExpireMs = optLong("origination_expire_ms"),
+                usageExpireMs = optLong("usage_expire_ms"),
             )
         }
     }

@@ -473,3 +473,71 @@ fn partial_eintr_retry_registers_each_host_transaction_once() {
     drain_transaction_completions(fd);
     crate::errno::set(0);
 }
+
+unsafe extern "C" fn consume_all_write_ioctl(
+    _fd: c_int,
+    request: c_int,
+    arg: *mut c_void,
+) -> c_int {
+    assert_eq!(request, BINDER_WRITE_READ as c_int);
+    let bwr = &mut *(arg as *mut binder_write_read);
+    bwr.write_consumed = bwr.write_size;
+    0
+}
+
+#[test]
+fn untracked_acquire_done_does_not_leak_pending_transaction_completion() {
+    let _guard = SYNTHETIC_REPLY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _route_guard = crate::tracker::state_test_guard();
+    let fd = 26;
+    let connection = binder_state_key(fd);
+    drain_transaction_completions(fd);
+
+    let tr: binder_transaction_data = unsafe { std::mem::zeroed() };
+    let bc_transaction_cmd = BC_REPLY_CMD - BC_REPLY_NR + BC_TRANSACTION_NR;
+    let mut write = Vec::new();
+    push_unaligned(&mut write, &BC_ACQUIRE_DONE_CMD);
+    push_unaligned(
+        &mut write,
+        &binder_ptr_cookie {
+            ptr: 0x9999,
+            cookie: 0x8888,
+        },
+    );
+    push_unaligned(&mut write, &bc_transaction_cmd);
+    push_unaligned(&mut write, &tr);
+    let mut bwr = binder_write_read {
+        write_size: write.len(),
+        write_consumed: 0,
+        write_buffer: write.as_mut_ptr() as libc::c_ulong,
+        read_size: 0,
+        read_consumed: 0,
+        read_buffer: 0,
+    };
+    let previous = OLD_IOCTL.swap(consume_all_write_ioctl as *mut c_void, Ordering::SeqCst);
+
+    assert_eq!(
+        unsafe {
+            new_ioctl(
+                fd,
+                BINDER_WRITE_READ as c_int,
+                (&mut bwr as *mut binder_write_read).cast(),
+            )
+        },
+        0
+    );
+    assert_eq!(complete_transaction_submission(fd), Some(()));
+    SYNC_TRANSACTIONS.with(|transactions| {
+        assert_eq!(
+            transactions.borrow().get(&connection),
+            Some(&vec![SyncTransactionState::AwaitingReply])
+        );
+    });
+    assert_eq!(complete_transaction_submission(fd), None);
+
+    OLD_IOCTL.store(previous, Ordering::SeqCst);
+    drain_transaction_completions(fd);
+    reset_binder_fd_for_test(fd);
+}

@@ -205,6 +205,22 @@ fn boot_uptime() -> Option<std::time::Duration> {
 /// 标记比开机时刻早多少秒还算“本次开机”。留一点余量给开机早期的那几秒。
 const BOOT_DONE_SLACK_SECS: u64 = 5;
 
+/// 这个文件的修改时间是否落在本次开机之后。
+///
+/// 用来排除 `/data` 里上一次开机留下的副本（例如 daemon 同步的 APEX 列表）：
+/// bundle 装上就不再刷新，早期误读一份过期的会被一直用下去。
+/// 拿不到时间信息时一律当作“是”，宁可照常读，也不在这里替调用方做拦截。
+pub(crate) fn modified_during_current_boot(meta: &std::fs::Metadata) -> bool {
+    let age = meta
+        .modified()
+        .ok()
+        .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok());
+    let (Some(age), Some(uptime)) = (age, boot_uptime()) else {
+        return true;
+    };
+    age.as_secs() <= uptime.as_secs() + BOOT_DONE_SLACK_SECS
+}
+
 pub fn await_boot_completed() {
     let _wp = wd::watch_millis("await_boot_completed", 300_000);
     log::info!("monitoring for sys.boot_completed=1");

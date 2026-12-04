@@ -426,14 +426,17 @@ fn should_resolve_module_info_bundle(android_major_version: Option<i32>) -> bool
     !matches!(android_major_version, Some(version) if version < 16)
 }
 
-fn install_module_info_bundle_if_available() -> Result<()> {
+pub(crate) fn resolve_and_install_module_info_bundle() -> Result<()> {
+    if crate::global::module_info_bundle().is_some() {
+        return Ok(());
+    }
     if !should_resolve_module_info_bundle(kmr_common::android_version::android_major_version()) {
         info!("skipping moduleHash input on pre-Android 16 system");
         return Ok(());
     }
 
-    // We can no longer resolve module info after dropping privileges.
-    debug!("resolving APEX module info with root privileges");
+    // 独立 HAL 在降权前读；进程内路径在 keystore 域读，SELinux 允许读 apex_info_file。
+    debug!("resolving APEX module info");
     match crate::keymaster::apex::resolve_module_info_bundle() {
         Ok(bundle) => {
             let source = bundle.source.as_str();
@@ -577,8 +580,6 @@ fn run() -> Result<()> {
     crate::soter_cpu_id::start();
     // SOTER 宿主「哑了」的体检：后台线程，判定有自己的节拍，不挂在观测到来上。
     crate::soter_host_health::start();
-
-    install_module_info_bundle_if_available().context("failed to initialize moduleHash input")?;
 
     crate::keymaster::entropy::register_feeder();
     // 瞬时读属性失败也会表现为 ROT 不一致；先重试几次，别拿一次抖动去判死整库。

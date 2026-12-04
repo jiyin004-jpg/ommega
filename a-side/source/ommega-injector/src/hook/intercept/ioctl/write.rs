@@ -240,11 +240,26 @@ fn intercept_soter_call(fd: c_int, tr: &mut binder_transaction_data, call: &Sote
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WriteCompletionKind {
+    Transaction {
+        reply_data: Option<usize>,
+        expects_reply: bool,
+    },
+    AcquireDone(NativeBinderRetirement),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WriteCompletionCommand {
+    pub(super) end: usize,
+    pub(super) kind: WriteCompletionKind,
+}
+
 pub(super) unsafe fn parse_write_buffer(
     fd: c_int,
     write: &mut [u8],
     app_replies: &mut Vec<crate::parcel::OwnedReply>,
-) -> Vec<(usize, Option<usize>, bool, Option<NativeBinderRetirement>)> {
+) -> Vec<WriteCompletionCommand> {
     let base = write.as_mut_ptr();
     let total_size = write.len();
     let mut offset = 0usize;
@@ -393,12 +408,13 @@ pub(super) unsafe fn parse_write_buffer(
                             }
                         }
                         std::ptr::write_unaligned(tr_ptr, tr);
-                        completion_commands.push((
-                            offset + cmd_size,
-                            is_reply.then_some(host_reply_buffer),
-                            !is_reply && (tr.flags & TF_ONE_WAY) == 0,
-                            None,
-                        ));
+                        completion_commands.push(WriteCompletionCommand {
+                            end: offset + cmd_size,
+                            kind: WriteCompletionKind::Transaction {
+                                reply_data: is_reply.then_some(host_reply_buffer),
+                                expects_reply: !is_reply && (tr.flags & TF_ONE_WAY) == 0,
+                            },
+                        });
                     } else if !is_sg {
                         warn!(
                             "unexpected binder write command payload size {} for nr={}",
@@ -411,12 +427,13 @@ pub(super) unsafe fn parse_write_buffer(
                         );
                     }
                     if cmd_size != expected_size {
-                        completion_commands.push((
-                            offset + cmd_size,
-                            is_reply.then_some(0),
-                            false,
-                            None,
-                        ));
+                        completion_commands.push(WriteCompletionCommand {
+                            end: offset + cmd_size,
+                            kind: WriteCompletionKind::Transaction {
+                                reply_data: is_reply.then_some(0),
+                                expects_reply: false,
+                            },
+                        });
                     }
                     if is_reply {
                         reply_count += 1;
@@ -430,12 +447,14 @@ pub(super) unsafe fn parse_write_buffer(
                     ptr: ptr_cookie.ptr,
                     cookie: ptr_cookie.cookie,
                 };
-                completion_commands.push((
-                    offset + cmd_size,
-                    None,
-                    false,
-                    operation_publication_pending_acquire(target, binder_state_key(fd)),
-                ));
+                if let Some(acquire_target) =
+                    operation_publication_pending_acquire(target, binder_state_key(fd))
+                {
+                    completion_commands.push(WriteCompletionCommand {
+                        end: offset + cmd_size,
+                        kind: WriteCompletionKind::AcquireDone(acquire_target),
+                    });
+                }
             }
         }
 

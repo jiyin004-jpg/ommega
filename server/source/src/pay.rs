@@ -68,6 +68,119 @@ pub fn verify_sign(params: &BTreeMap<String, String>, key: &str) -> bool {
     got.eq_ignore_ascii_case(&expected)
 }
 
+/// 虎皮椒签名：参数按 key 升序、跳过空值，末尾**直接**拼 AppSecret（无分隔符），
+/// MD5 小写。和易支付的区别只在末尾：易支付是 `&key=...`，虎皮椒是裸拼。
+pub fn xunhupay_sign(params: &BTreeMap<String, String>, secret: &str) -> String {
+    let mut s = String::new();
+    for (k, v) in params {
+        if k == "hash" || v.is_empty() {
+            continue;
+        }
+        if !s.is_empty() {
+            s.push('&');
+        }
+        s.push_str(k);
+        s.push('=');
+        s.push_str(v);
+    }
+    s.push_str(secret);
+    md5_hex(&s)
+}
+
+/// 校验虎皮椒回调/响应签名。
+pub fn verify_xunhupay_sign(params: &BTreeMap<String, String>, secret: &str) -> bool {
+    if secret.is_empty() {
+        return false;
+    }
+    match params.get("hash") {
+        Some(got) => got.eq_ignore_ascii_case(&xunhupay_sign(params, secret)),
+        None => false,
+    }
+}
+
+/// 虎皮椒下单返回：二维码图片地址（PC 扫码）、手机跳转地址、平台内部单号。
+pub struct XunhuOrderResp {
+    pub open_order_id: String,
+    pub url_qrcode: String,
+    pub url: String,
+}
+
+/// 调用虎皮椒 `payment/do.html` 创建支付单。
+///
+/// 微信和支付宝是两个独立商户号，`Gateway::pid` / `Gateway::key` 由调用方按
+/// `pay_type` 选好；`order.pay_type` 在这里不参与签名。
+pub async fn submit_xunhupay(
+    gw: Gateway<'_>,
+    order: OrderReq<'_>,
+) -> Result<XunhuOrderResp, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut nonce = [0u8; 16];
+    openssl::rand::rand_bytes(&mut nonce).map_err(|e| format!("nonce_str 生成失败: {e}"))?;
+    let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+
+    let mut params = BTreeMap::new();
+    params.insert("version".to_string(), "1.1".to_string());
+    params.insert("appid".to_string(), gw.pid.to_string());
+    params.insert("trade_order_id".to_string(), order.out_trade_no.to_string());
+    params.insert("total_fee".to_string(), order.money.to_string());
+    params.insert("title".to_string(), order.name.to_string());
+    params.insert("time".to_string(), now.to_string());
+    params.insert("notify_url".to_string(), gw.notify_url.to_string());
+    if !gw.return_url.is_empty() {
+        params.insert("return_url".to_string(), gw.return_url.to_string());
+    }
+    params.insert("nonce_str".to_string(), nonce);
+    let hash = xunhupay_sign(&params, gw.key);
+    params.insert("hash".to_string(), hash);
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("client build failed: {e}"))?;
+    let body = serde_json::to_vec(&params).map_err(|e| format!("虎皮椒请求序列化失败: {e}"))?;
+    let resp = client
+        .post(gw.url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("虎皮椒请求失败: {e}"))?;
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取虎皮椒响应失败: {e}"))?;
+    let v: Value =
+        serde_json::from_str(&text).map_err(|_| format!("虎皮椒响应格式错误: {text}"))?;
+    let errcode = v.get("errcode").and_then(|c| c.as_i64()).unwrap_or(-1);
+    if errcode != 0 {
+        let msg = v
+            .get("errmsg")
+            .and_then(|m| m.as_str())
+            .unwrap_or("unknown");
+        return Err(format!("虎皮椒下单失败(errcode={errcode}): {msg}"));
+    }
+    Ok(XunhuOrderResp {
+        open_order_id: v
+            .get("openid")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        url_qrcode: v
+            .get("url_qrcode")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        url: v
+            .get("url")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
 /// 聚合支付下单返回的数据。
 pub struct OrderResp {
     /// 平台流水号

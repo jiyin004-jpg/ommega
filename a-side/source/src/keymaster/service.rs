@@ -586,10 +586,19 @@ impl KeystoreService {
 
     fn get_supplementary_attestation_info(&self, tag: Tag) -> Result<Vec<u8>> {
         match tag {
-            Tag::MODULE_HASH => crate::global::module_info_bundle()
-                .map(|bundle| bundle.encoded_der.clone())
-                .ok_or(Error::Rc(ResponseCode::INFO_NOT_AVAILABLE))
-                .context(err!("MODULE_HASH supplementary info is unavailable")),
+            Tag::MODULE_HASH => {
+                // 每次调用都尝试解析最终列表；失败就返回 INFO_NOT_AVAILABLE，
+                // 下一次再试。不再用 boot_done 当闸，避免重启后因标记问题永不安装。
+                if crate::global::module_info_bundle().is_none() {
+                    if let Err(error) = crate::resolve_and_install_module_info_bundle() {
+                        log::warn!("MODULE_HASH resolve failed: {error:#}");
+                    }
+                }
+                crate::global::module_info_bundle()
+                    .map(|bundle| bundle.encoded_der.clone())
+                    .ok_or(Error::Rc(ResponseCode::INFO_NOT_AVAILABLE))
+                    .context(err!("MODULE_HASH supplementary info is unavailable"))
+            }
             _ => Err(Error::Rc(ResponseCode::INVALID_ARGUMENT)).context(err!(
                 "Tag {tag:?} not supported for getSupplementaryAttestationInfo."
             )),

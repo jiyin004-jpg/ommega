@@ -811,6 +811,10 @@ fn parse_key_spec(payload: &Value) -> Result<KeySpec> {
             .map(|ms| DateTime { ms_since_epoch: ms }),
         cert_not_after: get_i64("certificate_not_after_ms")
             .map(|ms| DateTime { ms_since_epoch: ms }),
+        active_datetime: get_i64("active_datetime_ms").map(|ms| DateTime { ms_since_epoch: ms }),
+        origination_expire: get_i64("origination_expire_ms")
+            .map(|ms| DateTime { ms_since_epoch: ms }),
+        usage_expire: get_i64("usage_expire_ms").map(|ms| DateTime { ms_since_epoch: ms }),
         // `certificate_serial` (A-side CERTIFICATE_SERIAL tag) is optional;
         // when present the real TEE mints the leaf with that serial instead of
         // a random 16-byte value.

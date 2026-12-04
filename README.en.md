@@ -149,3 +149,5 @@ Ommega learned from and borrowed ideas from the following open-source projects (
 ## Community and support
 
 QQ group: **2167063739**
+
+Telegram channel: **https://t.me/ommega6**

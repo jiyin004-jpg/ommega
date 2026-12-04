@@ -10,6 +10,11 @@ use kmr_crypto_ommega::sha256::OmmegaSha256;
 use serde::Deserialize;
 
 pub const APEX_INFO_LIST_PATH: &str = "/apex/apex-info-list.xml";
+/// init 命名空间里的最终列表（keystore 域可读；keystore2 自己的 mount namespace
+/// 里 `APEX_INFO_LIST_PATH` 只是开机早期副本）。
+pub const GLOBAL_APEX_INFO_LIST_PATH: &str = "/proc/1/root/apex/apex-info-list.xml";
+/// daemon 用 `su -Z u:r:keystore:s0` 把上面那份拷到这里，inproc 直接读。
+pub const FINAL_APEX_INFO_LIST_PATH: &str = "/data/misc/keystore/ommega/apex-info-list-final.xml";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModuleInfoSource {
@@ -91,16 +96,59 @@ struct ApexInfoXml {
 }
 
 pub fn resolve_module_info_bundle() -> Result<ModuleInfoBundle> {
-    match load_apex_info_list(APEX_INFO_LIST_PATH) {
-        Ok(modules) => ModuleInfoBundle::from_modules(modules, ModuleInfoSource::ApexInfoList),
-        Err(file_error) => {
+    // 1) daemon 从 init 命名空间同步过来的最终列表。keystore2 自己的
+    //    `/apex/apex-info-list.xml` 是开机早期副本（实测只有 4 条），不能用。
+    //
+    //    这份文件在 /data 里跨开机保留，daemon 只在 boot_done 之后才覆盖。开机早期
+    //    直接读可能拿到上一次开机那份（OTA 之后版本码就过期了），而 bundle 装上就
+    //    不再刷新。所以先确认它确实是本次开机写的。
+    let final_list_is_stale = std::fs::metadata(FINAL_APEX_INFO_LIST_PATH)
+        .is_ok_and(|meta| !crate::global::modified_during_current_boot(&meta));
+    if final_list_is_stale {
+        log::debug!(
+            "ignoring {} left by a previous boot; trying init namespace",
+            FINAL_APEX_INFO_LIST_PATH
+        );
+    } else {
+        match load_apex_info_list(FINAL_APEX_INFO_LIST_PATH) {
+            Ok(modules) => {
+                return ModuleInfoBundle::from_modules(modules, ModuleInfoSource::ApexInfoList);
+            }
+            Err(error) => log::debug!(
+                "failed to read {}: {error:#}; trying init namespace",
+                FINAL_APEX_INFO_LIST_PATH
+            ),
+        }
+    }
+    // 2) 直接读 init 命名空间（root / 有 ptrace 权限的调用方可用）。
+    match load_apex_info_list(GLOBAL_APEX_INFO_LIST_PATH) {
+        Ok(modules) => {
+            return ModuleInfoBundle::from_modules(modules, ModuleInfoSource::ApexInfoList);
+        }
+        Err(error) => log::debug!(
+            "failed to read {}: {error:#}; trying apexservice",
+            GLOBAL_APEX_INFO_LIST_PATH
+        ),
+    }
+    // 3) ApexService（framework 同源；keystore 域可能被 SELinux 拒）。
+    match crate::plat::utils::get_apex_module_info() {
+        Ok(modules) => ModuleInfoBundle::from_modules(modules, ModuleInfoSource::ApexService),
+        Err(apex_error) => {
+            // 4) 本进程自己的 /apex：inproc（keystore2）看到的是早期副本，
+            //    宁可不装也不要用它；HAL / 其它进程可以直接用。
+            if crate::inproc::ready() {
+                return Err(anyhow::anyhow!(
+                    "final APEX module info not available yet (apexservice: {apex_error:#})"
+                ));
+            }
             log::warn!(
-                "Failed to read active APEX modules from {}: {file_error:#}; falling back to apexservice",
+                "Failed to read active APEX modules from apexservice: {apex_error:#}; falling back to {}",
                 APEX_INFO_LIST_PATH
             );
-            let modules = crate::plat::utils::get_apex_module_info()
-                .context("failed to resolve active APEX modules from apexservice")?;
-            ModuleInfoBundle::from_modules(modules, ModuleInfoSource::ApexService)
+            let modules = load_apex_info_list(APEX_INFO_LIST_PATH).context(
+                "failed to resolve active APEX modules from apexservice or apex-info-list",
+            )?;
+            ModuleInfoBundle::from_modules(modules, ModuleInfoSource::ApexInfoList)
         }
     }
 }

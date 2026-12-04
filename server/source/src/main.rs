@@ -62,7 +62,13 @@ async fn serve_paycode() -> axum::response::Response {
 }
 
 async fn card_page() -> impl axum::response::IntoResponse {
-    axum::response::Html(include_str!("card_ui.html"))
+    (
+        axum::http::StatusCode::FOUND,
+        [(
+            axum::http::header::LOCATION,
+            "https://jiyin004.dedyn.io/shop/",
+        )],
+    )
 }
 
 /// Middleware: inject the real client IP as `X-Real-IP` header from the TCP
@@ -188,6 +194,8 @@ fn build_router(cfg: &Arc<Config>) -> Router {
         .route("/card/", get(card_page))
         .route("/card", get(card_page))
         .route("/api/card/order/", post(card::card_order))
+        .route("/api/card/config/", get(card::card_config))
+        .route("/api/card/price/", get(card::card_price))
         .route("/api/card/lottery/", post(card::card_lottery))
         .route(
             "/api/card/pay_callback/",

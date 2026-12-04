@@ -73,6 +73,10 @@ SOTER_APP_SERVE=/data/misc/keystore/ommega/soter_app_serve
 # 只停 StrongBox：以前只摘 feature 声明，ServiceManager 里那三条 strongbox 条目还在，
 # 检测器把「声明/KeyMint/ServiceManager」三方一对比就抓到矛盾（Duck Detector 实测）。
 SBHAL_STATE_FILE=$RUN_DIR/strongbox-hal.state
+# hide_strongbox_hal 生效后，再把 VINTF 里 keymint/keymaster 的 strongbox 实例遮掉。
+# 只盖「仅声明 strongbox」的 manifest fragment；带 default 的混合文件跳过，避免把
+# 同文件的 default 一起遮没。挂载要一直留着，检测器读文件时才能看到一致视图。
+VINTF_BINDS_FILE=$CONF_DIR/vintf.binds
 
 # Resolve the device ABI.  One module zip now carries every ABI at once, so
 # libs/<abi> has to be picked by what this device actually runs; falling back
@@ -433,6 +437,106 @@ sbhal_state_write() {
     mv -f "$SBHAL_STATE_FILE.tmp" "$SBHAL_STATE_FILE" 2>/dev/null
 }
 
+# 暂存文件必须放在看起来属于厂商的 tmpfs 下。放到 /data/adb 下会被 DuckDetector
+# 直接认成「root-managed mount token」并把模块路径写进报告；/mnt/vendor/vendor_permissions
+# 和权限 XML 的遮罩用同一套路，实测不会再触发那条严重项。
+vintf_stage_dir() {
+  local d=/mnt/vendor/vendor_permissions
+  [ -d /mnt/vendor ] || return 1
+  mkdir -p "$d" 2>/dev/null || return 1
+  if ! grep -q " $d " /proc/mounts 2>/dev/null; then
+    mount -t tmpfs -o mode=0755,seclabel tmpfs "$d" 2>/dev/null || return 1
+  fi
+  printf '%s' "$d"
+}
+
+# 把一个 fragment 里的 keymint/keymaster strongbox 声明遮成空 manifest。
+# 只处理「整份文件只有 strongbox、没有 default」的情况；混合文件直接跳过并记日志，
+# 因为用 sed 删单行会留下空 <interface>/<hal>，VINTF 解析器可能判整份 manifest 非法。
+vintf_mask_one() {
+  local src stage
+  src=$1
+  [ -f "$src" ] || return 0
+  # 只碰文件名明确带 strongbox 的专用 fragment。汇总 manifest.xml / SKU manifest
+  # 里可能同时声明 default 和别的 HAL，整份替换会把 keymint default 一起遮掉，
+  # 反而让 VINTF 版本检查报 NO_DECLARATION；宁可跳过。
+  case "${src##*/}" in
+    *[Ss]trong[Bb]ox*) ;;
+    *) return 0 ;;
+  esac
+  grep -qi 'strongbox' "$src" 2>/dev/null || return 0
+  if ! grep -Eq 'IKeyMintDevice/strongbox|IKeymasterDevice/strongbox' "$src" 2>/dev/null; then
+    grep -Eq 'IKeyMintDevice|IKeymasterDevice' "$src" 2>/dev/null || return 0
+    grep -Eq '<instance>[[:space:]]*strongbox[[:space:]]*</instance>' "$src" 2>/dev/null || return 0
+  fi
+  # 同一个文件里还有 default 的 keymint/keymaster：不整份替换，避免把 default 也遮掉。
+  if grep -Eq 'IKeyMintDevice/default|IKeymasterDevice/default|<instance>[[:space:]]*default[[:space:]]*</instance>' "$src" 2>/dev/null; then
+    log "[injector-daemon] vintf: skip mixed strongbox manifest $src"
+    return 0
+  fi
+
+  VINTF_STAGE_N=$((VINTF_STAGE_N + 1))
+  stage=$VINTF_STAGE_DIR/perm.$$.$VINTF_STAGE_N
+  printf '%s\n' '<manifest version="1.0" type="device"></manifest>' > "$stage" 2>/dev/null || return 0
+  chmod 0644 "$stage" 2>/dev/null
+  case "$src" in
+    /vendor/*|/odm/*|/odm_dlkm/*) chcon u:object_r:vendor_configs_file:s0 "$stage" 2>/dev/null ;;
+    *) chcon u:object_r:system_file:s0 "$stage" 2>/dev/null ;;
+  esac
+  if mount --bind "$stage" "$src" 2>/dev/null; then
+    if grep -qi 'strongbox' "$src" 2>/dev/null; then
+      umount "$src" 2>/dev/null
+      rm -f "$stage" 2>/dev/null
+      log "[injector-daemon] vintf: bind had no effect on $src"
+      return 0
+    fi
+    grep -qxF "$src" "$VINTF_BINDS_FILE" 2>/dev/null || printf '%s\n' "$src" >> "$VINTF_BINDS_FILE" 2>/dev/null
+    log "[injector-daemon] vintf: masked strongbox in $src"
+  else
+    rm -f "$stage" 2>/dev/null
+    log "[injector-daemon] vintf: bind failed on $src"
+  fi
+}
+
+vintf_mask_apply() {
+  local d f sku
+  # 和停 HAL 一样，首次解锁后再动。
+  [ "$(getprop sys.user.0.ce_available 2>/dev/null)" = true ] || return 0
+  VINTF_STAGE_DIR=$(vintf_stage_dir 2>/dev/null)
+  if [ -z "$VINTF_STAGE_DIR" ]; then
+    log "[injector-daemon] vintf: no OEM-looking staging dir; not masking (avoid root mount token)"
+    return 0
+  fi
+  VINTF_STAGE_N=0
+  for d in /system/etc/vintf/manifest /system_ext/etc/vintf/manifest \
+           /product/etc/vintf/manifest /vendor/etc/vintf/manifest /odm/etc/vintf/manifest; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*.xml; do
+      vintf_mask_one "$f"
+    done
+  done
+  for f in /system/etc/vintf/manifest.xml /system_ext/etc/vintf/manifest.xml \
+           /product/etc/vintf/manifest.xml /vendor/etc/vintf/manifest.xml /odm/etc/vintf/manifest.xml; do
+    vintf_mask_one "$f"
+  done
+  # DuckDetector 在 Android 14+ 还会读 SKU manifest；一并处理，否则换 SKU 会漏。
+  sku=$(getprop ro.boot.product.vendor.sku 2>/dev/null)
+  [ -n "$sku" ] && vintf_mask_one "/vendor/etc/vintf/manifest_$sku.xml"
+  sku=$(getprop ro.boot.product.hardware.sku 2>/dev/null)
+  [ -n "$sku" ] && vintf_mask_one "/odm/etc/vintf/manifest_$sku.xml"
+  [ -n "$sku" ] && vintf_mask_one "/odm/etc/manifest_$sku.xml"
+}
+
+vintf_mask_revert() {
+  local t
+  [ -s "$VINTF_BINDS_FILE" ] || return 0
+  for t in $(cat "$VINTF_BINDS_FILE" 2>/dev/null); do
+    umount -l "$t" 2>/dev/null
+  done
+  : > "$VINTF_BINDS_FILE" 2>/dev/null
+  log "[injector-daemon] vintf: restored strongbox manifests"
+}
+
 # 收敛函数，每拍调用；内部靠落盘状态做闸门，绝大多数拍只 stat 一次就返回。
 sbhal_converge() {
   # 开关：hide_strongbox 且子开关 hide_strongbox_hal。
@@ -453,6 +557,7 @@ sbhal_converge() {
   cur_svc=$(sbhal_state_get service)
 
   if [ "$want" = 0 ]; then
+    vintf_mask_revert
     # 关着：只有「本次开机我们自己停过、而且现在还是停的」才去恢复，别乱 start。
     [ "$cur_boot" = "$boot" ] && [ -n "$cur_svc" ] || return 0
     if [ "$cur_status" = stopped ] && ! sbhal_registered; then
@@ -465,6 +570,7 @@ sbhal_converge() {
 
   # 本次开机已经停成功过：不再重复动作，除非它被别人又拉起来了。
   if [ "$cur_boot" = "$boot" ] && [ "$cur_status" = stopped ] && ! sbhal_registered; then
+    vintf_mask_apply
     return 0
   fi
   # 失败了就退避：同一拍里反复 stop 只会刷日志、白烧 CPU。
@@ -489,6 +595,7 @@ sbhal_converge() {
   if ! sbhal_registered && [ "$(getprop "init.svc.$svc" 2>/dev/null)" != running ]; then
     # 本来就没在跑，不用停。
     sbhal_state_write "$svc" stopped "already not running"
+    vintf_mask_apply
     return 0
   fi
 
@@ -518,6 +625,7 @@ sbhal_converge() {
   if [ "$ok" = 1 ]; then
     log "[injector-daemon] strongbox hal: $svc stopped and unregistered"
     sbhal_state_write "$svc" stopped ""
+    vintf_mask_apply
   else
     log "[injector-daemon] strongbox hal: $svc stop not confirmed (still registered or running)"
     sbhal_state_write "$svc" failed "stop not confirmed"

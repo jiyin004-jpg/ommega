@@ -41,16 +41,48 @@ fn write_parser_tracks_transaction_and_reply_completions() {
     let mut app_replies = Vec::new();
     let completions = unsafe { parse_write_buffer(20, &mut write, &mut app_replies) };
     assert_eq!(completions.len(), 3);
-    assert_eq!(completions[0].1, None);
-    assert!(completions[0].2);
-    assert_eq!(completions[0].3, None);
-    assert_eq!(completions[1].1, Some(0));
-    assert!(!completions[1].2);
-    assert_eq!(completions[1].3, None);
-    assert_eq!(completions[2].3, Some(acquire_retirement));
+    assert_eq!(
+        completions[0].kind,
+        WriteCompletionKind::Transaction {
+            reply_data: None,
+            expects_reply: true,
+        }
+    );
+    assert_eq!(
+        completions[1].kind,
+        WriteCompletionKind::Transaction {
+            reply_data: Some(0),
+            expects_reply: false,
+        }
+    );
+    assert_eq!(
+        completions[2].kind,
+        WriteCompletionKind::AcquireDone(acquire_retirement)
+    );
     abort_prepared_bc_replies(20);
     cancel_operation_publication_acquire_pending(acquire_retirement);
     finish_local_operation_publication(acquire_retirement);
+}
+
+#[test]
+fn write_parser_ignores_untracked_acquire_done() {
+    let _guard = SYNTHETIC_REPLY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _route_guard = crate::tracker::state_test_guard();
+    let mut write = Vec::new();
+    push_unaligned(&mut write, &BC_ACQUIRE_DONE_CMD);
+    push_unaligned(
+        &mut write,
+        &binder_ptr_cookie {
+            ptr: 0xdead,
+            cookie: 0xbeef,
+        },
+    );
+
+    let mut app_replies = Vec::new();
+    let completions = unsafe { parse_write_buffer(20, &mut write, &mut app_replies) };
+    assert!(completions.is_empty());
 }
 
 #[test]

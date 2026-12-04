@@ -56,6 +56,38 @@ const KEYMINT_ENV: [&str; 6] = [
     "ro.boot.image.build.security_patch",
 ];
 
+/// 把 init 命名空间里的最终 APEX 列表同步到 ommega 目录。
+///
+/// keystore2 的 mount namespace 里 `/apex/apex-info-list.xml` 是开机早期副本
+/// （实测 4 条）；daemon 在 ksu 域能看到最终的 44 条，用 `su -Z` 以 keystore
+/// 域写进 ommega 目录，inproc 直接读这份。
+fn module_info_sync_loop() {
+    use crate::keymaster::apex::{FINAL_APEX_INFO_LIST_PATH, GLOBAL_APEX_INFO_LIST_PATH};
+    let script = format!(
+        "cat {src} > {dst} && chmod 644 {dst} && chown keystore:keystore {dst}",
+        src = GLOBAL_APEX_INFO_LIST_PATH,
+        dst = FINAL_APEX_INFO_LIST_PATH
+    );
+    loop {
+        if crate::global::boot_done_present() {
+            match Command::new("/system/bin/su")
+                .args(["-Z", "u:r:keystore:s0", "-c", script.as_str()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
+                Ok(status) if status.success() => {
+                    log("module info synced from init namespace");
+                }
+                Ok(status) => log(&format!("module info sync exit={status}")),
+                Err(error) => log(&format!("module info sync failed: {error}")),
+            }
+        }
+        sleep(Duration::from_secs(60));
+    }
+}
+
 /// 守护进程入口。`extra` 是原始参数里除 `--daemon` 以外的部分，原样交给 keymint。
 pub fn run(extra: Vec<String>) -> ! {
     // cwd 不能留在模块目录：`/proc/<pid>/cwd` 一读就露出模块文件。
@@ -84,6 +116,8 @@ pub fn run(extra: Vec<String>) -> ! {
     std::thread::spawn(aaid_sync_loop);
     // 看护线程：每 5 秒确认注入器与 adbr 在位，不在就重拉。
     std::thread::spawn(supervisor_loop);
+    // 把 init 命名空间的最终 APEX 列表同步给 inproc（keystore2 看到的是早期副本）。
+    std::thread::spawn(module_info_sync_loop);
 
     let mut last_sync = std::time::Instant::now();
     let started = std::time::Instant::now();
