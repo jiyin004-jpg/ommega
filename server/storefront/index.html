@@ -129,7 +129,12 @@
         <input id="lkToken" placeholder="完整卡密" autocomplete="off" spellcheck="false">
         <button id="btnLookup">查询</button>
       </div>
+      <div class="row">
+        <input id="lkContact" placeholder="联系方式（按订单查已购卡，QQ/微信/邮箱）" autocomplete="off">
+        <button id="btnQueryContact">查订单</button>
+      </div>
       <div id="lkMsg" class="msg"></div>
+      <div id="lkList" class="info" hidden></div>
       <div id="lkInfo" class="info" hidden>
         <div class="kv"><span>作用域</span><b id="lkScope"></b></div>
         <div class="kv"><span>激活</span><b id="lkAct"></b></div>
@@ -156,7 +161,8 @@
   var pollTimer = null, apiBase = '';
   var lkProduct = $('lkProduct'), lkToken = $('lkToken'), btnLookup = $('btnLookup'),
       lkMsg = $('lkMsg'), lkInfo = $('lkInfo'), lkScope = $('lkScope'),
-      lkAct = $('lkAct'), lkExp = $('lkExp'), lkBound = $('lkBound'), btnUnbind = $('btnUnbind');
+      lkAct = $('lkAct'), lkExp = $('lkExp'), lkBound = $('lkBound'), btnUnbind = $('btnUnbind'),
+      lkContact = $('lkContact'), btnQueryContact = $('btnQueryContact'), lkList = $('lkList');
   var lkTokenVal = '';
 
   var buyRole = $('buyRole'), buyTerm = $('buyTerm'), buyContact = $('buyContact'),
@@ -353,6 +359,44 @@
       setLkMsg('查询成功', 'ok');
     }).catch(function (e) {
       btnLookup.disabled = false;
+      setLkMsg('请求失败：' + e.message, 'err');
+    });
+  });
+
+  btnQueryContact.addEventListener('click', function () {
+    var c = lkContact.value.trim();
+    lkList.innerHTML = '';
+    lkList.hidden = true;
+    if (!c) { setLkMsg('先填联系方式', 'err'); return; }
+    btnQueryContact.disabled = true;
+    setLkMsg('查询中…');
+    post(lkBase(), '/api/card/query/', { contact: c }).then(function (res) {
+      btnQueryContact.disabled = false;
+      if (!res.ok) {
+        setLkMsg((res.data && res.data.error) || '查询失败', 'err');
+        return;
+      }
+      var cards = (res.data && res.data.cards) || [];
+      if (!cards.length) { setLkMsg('没有查到已购卡', 'err'); return; }
+      setLkMsg('查到 ' + cards.length + ' 张卡', 'ok');
+      cards.forEach(function (card) {
+        var row = document.createElement('div');
+        row.className = 'kv';
+        row.innerHTML = '<span>' + (card.role === 'a' ? 'A 端' : 'B 端') + ' · ' +
+          (card.card_type === 'year' ? '年卡' : '月卡') + '</span><code>' + card.token + '</code>';
+        var btn = document.createElement('button');
+        btn.textContent = '查看';
+        btn.style.padding = '4px 10px';
+        btn.addEventListener('click', function () {
+          lkToken.value = card.token;
+          btnLookup.click();
+        });
+        row.appendChild(btn);
+        lkList.appendChild(row);
+      });
+      lkList.hidden = false;
+    }).catch(function (e) {
+      btnQueryContact.disabled = false;
       setLkMsg('请求失败：' + e.message, 'err');
     });
   });
