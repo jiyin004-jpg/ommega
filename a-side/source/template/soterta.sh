@@ -34,7 +34,7 @@ DB_DIR=$STATE_DIR/db
 CONF=${OMMEGA_CONF_PATH:-/data/misc/keystore/ommega/config}
 PIDFILE=$RUN_DIR/soterta.pid
 KICKED_FILE=$RUN_DIR/soterta.host.kicked
-# 最后一次踢宿主时对应的 TA 实例（pid）。换实例就要重踢，见 kick_host。
+# 最近一次检查宿主时对应的 TA 实例（PID 和启动时刻）。
 TAKEOVER_PID=$RUN_DIR/soterta.takeover.pid
 # 日志统一写 daemon.log（跟 service.sh / daemon-injector / adbr 共用一份）。
 LOG=/data/misc/keystore/ommega/logs/daemon.log
@@ -458,25 +458,23 @@ start_daemon() {
   sleep 1
 }
 
-# 宿主手里缓存的是旧服务实例的代理，**每换一次 TA 实例就得踢一次**。
-#
-# 所以记的是「踢过哪个 TA 实例」（$TAKEOVER_PID 里存那次的 pid），而不是「踢过一次没有」：
-# 旧的那套 `soterta.host.kicked` 只踢一次，之后换 TA 就全瞎了 —— 2026-10-20 实测换完
-# 新 TA 所有客户端都报系统错误，得手动删标记再踢一次才恢复。
-#
-# 幂等：同一个 TA 实例只踢一次。take_over 成功时调一次，hold 每轮也调一次。
+# TA 换实例时，已经运行的宿主可能还缓存着旧代理。此时如果没有宿主，
+# 之后新启动的宿主会连到这次已注册的服务，直接记下该 TA 已检查。
 kick_host() {
-  # HIDL 平台不踢（原因见 take_over 里那段）。这两个字得放在最前面：kick 一次就是一次
-  # 载荷丢失 + 客户端打空窗，宁可少踢。
   hidl_platform && return 0
-  host_pid=$(pidof com.tencent.soter.soterserver 2>/dev/null | awk '{print $1}')
+  local host_pid ta_pid checked_ta
   ta_pid=$(cat "$PIDFILE" 2>/dev/null)
-  kicked_ta=$(cat "$TAKEOVER_PID" 2>/dev/null)
-  if [ -n "$host_pid" ] && [ -n "$ta_pid" ] && [ "$kicked_ta" != "$ta_pid" ]; then
+  checked_ta=$(cat "$TAKEOVER_PID" 2>/dev/null)
+  [ -n "$ta_pid" ] && [ "$checked_ta" != "$ta_pid" ] || return 0
+
+  host_pid=$(pidof com.tencent.soter.soterserver 2>/dev/null | awk '{print $1}')
+  if [ -n "$host_pid" ]; then
     log "restarting soter host pid=$host_pid so it rebinds our service (ta=$ta_pid)"
-    kill -9 "$host_pid" 2>/dev/null
-    echo "$ta_pid" > "$TAKEOVER_PID" 2>/dev/null
+    if ! kill -9 "$host_pid" 2>/dev/null && kill -0 "$host_pid" 2>/dev/null; then
+      return 0
+    fi
   fi
+  printf '%s\n' "$ta_pid" > "$TAKEOVER_PID" 2>/dev/null
 }
 
 # 原厂 HAL 被谁拉回来了（init 重启、别的模块 ctl.start）就再抢一次：服务名被抢走时

@@ -639,11 +639,10 @@ impl KmKeyParameter {
                 }
                 _ => return Err(ValueNotRecognized::DateTime),
             },
-            keymint::Tag::MinSecondsBetweenOps => {
-                // 软件 TA 没有这个字段，但真实 KeyMint 接受它；限速在包装层做。
-                // 与 AOSP HAL 的 filter_map 一致：没有 wire 变体的 tag 直接丢弃。
-                None
-            }
+            keymint::Tag::MinSecondsBetweenOps => match value {
+                KeyParameterValue::Integer(v) => Some(KeyParam::MinSecondsBetweenOps(v as u32)),
+                _ => return Err(ValueNotRecognized::Integer),
+            },
             keymint::Tag::MaxUsesPerBoot => match value {
                 KeyParameterValue::Integer(v) => Some(KeyParam::MaxUsesPerBoot(v as u32)),
                 _ => return Err(ValueNotRecognized::Integer),

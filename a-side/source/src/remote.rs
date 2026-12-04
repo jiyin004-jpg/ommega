@@ -20,11 +20,8 @@
 //! the relay_server API, mirroring the protocol used by the B-side relay agent
 //! (`ommegaclient-b`).
 //!
-//! The relay_server uses a self-signed certificate by default, so
-//! `tls_insecure` (default true) accepts any server certificate — matching the
-//! B-side client behaviour.
-//!
-//! One long-lived client per (`tls_insecure`, bound interface) is kept in
+//! Authenticated requests use HTTPS with certificate verification.
+//! One long-lived client per bound interface is kept in
 //! `CLIENT_CACHE`, picked per request from the current config value and the
 //! outgoing interface traffic should use (see `desired_iface`).  Each client
 //! carries its own connection pool, so concurrent requests are not serialised
@@ -36,7 +33,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use reqwest::blocking::Client;
-use reqwest::Method;
+use reqwest::{StatusCode, Url};
 use serde_json::{json, Value};
 
 use crate::config;
@@ -54,76 +51,38 @@ pub struct RemoteRelay;
 /// The interface is part of the identity: it follows VPN state, so it must not
 /// be pinned once for the process lifetime.
 struct CachedClient {
-    insecure: bool,
     iface: Option<String>,
     client: Client,
 }
 
-/// The connection pool.  Keyed by (`tls_insecure`, bound interface), a few
+/// The connection pool.  Keyed by bound interface, a few
 /// combinations kept at once: the unbound client and the probe-picked bound one
 /// must coexist, otherwise consecutive requests evict each other's pool and
 /// reopen TCP every time.
 static CLIENT_CACHE: Mutex<Vec<CachedClient>> = Mutex::new(Vec::new());
 
-fn cached_client(insecure: bool, iface: Option<String>) -> Result<Client> {
+fn cached_client(iface: Option<String>) -> Result<Client> {
     let mut slot = CLIENT_CACHE
         .lock()
         .map_err(|_| anyhow!("client cache lock poisoned"))?;
-    if let Some(hit) = slot
-        .iter()
-        .find(|c| c.insecure == insecure && c.iface == iface)
-    {
+    if let Some(hit) = slot.iter().find(|c| c.iface == iface) {
         return Ok(hit.client.clone());
     }
-    let client = build_client(insecure, iface.as_deref());
+    let client = build_client(iface.as_deref())?;
     if slot.len() >= 4 {
         slot.remove(0);
     }
     slot.push(CachedClient {
-        insecure,
         iface,
         client: client.clone(),
     });
     Ok(client)
 }
 
-/// 不探测、不绑接口的 client：直接交给 OS 默认路由。
-/// 探测只在真有 VPN 吞流量时才有意义，每笔请求都探一次是 0.3~0.5s 的纯开销。
-fn unbound_client() -> Result<Client> {
-    let insecure = config::config()
-        .read()
-        .map_err(|_| anyhow!("config lock poisoned"))?
-        .remote
-        .tls_insecure;
-    cached_client(insecure, None)
-}
-
-/// Returns a reqwest blocking client for the current `tls_insecure` setting and
-/// the interface traffic should leave from.
-fn get_client() -> Result<Client> {
-    // Snapshot just the fields we need.  Picking an interface can probe the
-    // candidate links, which blocks for up to `PROBE_TIMEOUT` per candidate, and
-    // that must not happen while the config lock is held.
-    let (insecure, bind_iface, base_url) = {
-        let guard = config::config()
-            .read()
-            .map_err(|_| anyhow!("config lock poisoned"))?;
-        (
-            guard.remote.tls_insecure,
-            guard.remote.bind_iface.clone(),
-            guard.remote.url.clone(),
-        )
-    };
-    let iface = desired_iface(&bind_iface, &base_url);
-
-    if let Some(name) = iface.as_deref() {
-        log::info!("relay traffic bound to interface {name}");
-    }
-    cached_client(insecure, iface)
-}
-
-fn build_client(insecure: bool, iface: Option<&str>) -> Client {
+fn build_client(iface: Option<&str>) -> Result<Client> {
     let mut builder = Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_millis(CONNECT_TIMEOUT_MS))
         .timeout(Duration::from_millis(READ_TIMEOUT_MS))
         // 空闲连接留 300s：attest 这类请求隔几分钟才来一笔，用默认 90s 会次次都
@@ -133,19 +92,13 @@ fn build_client(insecure: bool, iface: Option<&str>) -> Client {
         .tcp_keepalive(Duration::from_secs(30))
         .user_agent("ommegaclient-a/1.3");
 
-    if insecure {
-        builder = builder.danger_accept_invalid_certs(true);
-    }
-
     if let Some(name) = iface {
         // `SO_BINDTODEVICE`: pin the socket to a physical uplink so the routing
         // rules that steer traffic into a VPN tunnel do not capture it.
         builder = builder.interface(name);
     }
 
-    builder
-        .build()
-        .expect("failed to build reqwest blocking client")
+    builder.build().context("failed to build the relay client")
 }
 
 // ── outgoing interface selection ───────────────────────────────────────
@@ -444,9 +397,7 @@ fn probe_iface(iface: Option<&str>, base_url: &str) -> bool {
         .no_proxy()
         .connect_timeout(PROBE_TIMEOUT)
         .timeout(PROBE_TIMEOUT)
-        // The probe only asks whether packets get there; a certificate problem
-        // is not a routing problem.
-        .danger_accept_invalid_certs(true);
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(name) = iface {
         builder = builder.interface(name);
     }
@@ -674,36 +625,34 @@ fn uplink_rank(name: &str) -> u8 {
     }
 }
 
-fn http_request_with(
-    client: &Client,
-    method: &str,
-    url: &str,
-    headers: &[(String, String)],
-    body: Option<&[u8]>,
-) -> Result<(u16, Vec<u8>)> {
-    let method = method
-        .parse::<Method>()
-        .map_err(|e| anyhow!("invalid HTTP method {method}: {e}"))?;
+fn relay_unavailable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+    )
+}
 
-    let mut req = client.request(method, url);
-    for (k, v) in headers {
-        req = req.header(k, v);
+fn relay_transport_unavailable(error: &reqwest::Error) -> bool {
+    if error.is_timeout() {
+        return true;
     }
-    if let Some(b) = body {
-        req = req.body(b.to_vec());
+    let mut cause = std::error::Error::source(error);
+    while let Some(error) = cause {
+        if let Some(io_error) = error.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind;
+            if matches!(
+                io_error.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::NetworkDown
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+            ) {
+                return true;
+            }
+        }
+        cause = error.source();
     }
-
-    let resp = req
-        .send()
-        .with_context(|| format!("HTTP request to {url}"))?;
-
-    let status = resp.status().as_u16();
-    let body_bytes = resp
-        .bytes()
-        .with_context(|| format!("reading response body from {url}"))?
-        .to_vec();
-
-    Ok((status, body_bytes))
+    false
 }
 
 // ── RemoteRelay public API ─────────────────────────────────────────────
@@ -717,7 +666,16 @@ fn base_url_of(r: &config::RemoteConfig, require_keymint_remote: bool) -> Result
     if r.url.is_empty() {
         return Err(anyhow!("remote url not configured"));
     }
-    Ok(r.url.trim_end_matches('/').to_string())
+    let url = Url::parse(&r.url).context("invalid relay URL")?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        anyhow::bail!("relay URL must use HTTPS without user information, query, or fragment");
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
 impl RemoteRelay {
@@ -728,58 +686,40 @@ impl RemoteRelay {
         Ok(guard.remote.clone())
     }
 
-    /// KeyMint 出证/签名用的地址：必须「远程 keymint」这个开关是开的。
-    fn base_url() -> Result<String> {
-        Self::base_url_with(true)
-    }
-
-    /// SOTER 用的地址：只看 URL。SOTER 走不走远程由它自己的 `soter_remote` 决定
-    /// （`soter_relay` 已经判过），这里再拿 `remote` 拦一刀就等于两个开关又绑在一起。
-    fn base_url_for_soter() -> Result<String> {
-        Self::base_url_with(false)
-    }
-
-    fn base_url_with(require_keymint_remote: bool) -> Result<String> {
-        let r = Self::remote()?;
-        base_url_of(&r, require_keymint_remote)
-    }
-
-    fn token() -> Result<String> {
-        let r = Self::remote()?;
-        if r.token.is_empty() {
-            return Err(anyhow!("remote token not configured"));
-        }
-        Ok(r.token)
-    }
-
     /// 要落哪台 B。留空时服务端用控制台配的默认设备 id，没配就按负载挑一台在线的。
     pub(crate) fn device_id() -> Result<String> {
         let r = Self::remote()?;
         Ok(r.device_id.trim().to_string())
     }
 
-    /// POST a JSON body to a relay endpoint.  Returns `Ok(Some(json))` on 2xx
-    /// with a JSON body, `Ok(None)` if the remote is unreachable/non-2xx.
+    /// POST to KeyMint when its remote switch is enabled.
     fn post_json(path: &str, body: &Value) -> Result<Option<Value>> {
-        Self::post_json_at(&Self::base_url()?, path, body)
+        Self::post_json_at(path, body, true)
     }
 
-    /// SOTER 专用：不要求「远程 keymint」是开的，见 [`Self::base_url_for_soter`]。
+    /// SOTER's remote switch is checked by its caller.
     fn post_json_soter(path: &str, body: &Value) -> Result<Option<Value>> {
-        Self::post_json_at(&Self::base_url_for_soter()?, path, body)
+        Self::post_json_at(path, body, false)
     }
 
-    fn post_json_at(base_url: &str, path: &str, body: &Value) -> Result<Option<Value>> {
+    fn post_json_at(
+        path: &str,
+        body: &Value,
+        require_keymint_remote: bool,
+    ) -> Result<Option<Value>> {
+        let remote = Self::remote()?;
+        let base_url = base_url_of(&remote, require_keymint_remote)?;
+        if remote.token.is_empty() {
+            anyhow::bail!("remote token not configured");
+        }
         let url = format!("{base_url}{path}");
         // 根本没有上行就先别发：一轮 3 秒连接超时再加一次重试，App 那边早就超时
         // 放弃了，看到的就成了「远程不通也不回退」。这里直接报错，上层（attest /
         // sign / soter 那几条）立刻落到本地兜底，这也就是“快速失败”。
         if uplink_absent() {
-            anyhow::bail!(
-                "no interface holds an IPv4 route; skipping the remote attempt and going local"
-            );
+            log::warn!("no interface holds an IPv4 route; skipping the remote attempt");
+            return Ok(None);
         }
-        let body_str = serde_json::to_string(body)?;
         // 设备指纹：服务端拿它给私卡做首次绑定与后续一致性校验。
         // `ro.serialno` 与 `ro.boot.serialno` 两个都带上，服务端比对非空的那项。
         // IMEI1 作为第一绑手：序列号被改过、只对得上 IMEI 也放行。
@@ -787,56 +727,50 @@ impl RemoteRelay {
             crate::plat::resetprop::read_string_property("ro.serialno").unwrap_or_default();
         let dev_sn =
             crate::plat::resetprop::read_string_property("ro.boot.serialno").unwrap_or_default();
-        let headers = vec![
-            ("Content-Type".to_string(), "application/json".to_string()),
-            ("X-Relay-Token".to_string(), Self::token()?),
-            ("X-Device-Serial".to_string(), dev_serial),
-            ("X-Device-Sn".to_string(), dev_sn),
-            (
-                "X-Device-Imei".to_string(),
-                crate::plat::device_ids::imei1(),
-            ),
-        ];
-        // 传输层失败（连接超时、网络抖动、TLS 握手）重试一次；HTTP 错误响应不重试。
-        // 主路走 `get_client()`（按 `bind_iface` 选/验证接口），不通时退回不绑的客户端。
-        let (status, resp) = match http_request_with(
-            &get_client()?,
-            "POST",
-            &url,
-            &headers,
-            Some(body_str.as_bytes()),
-        ) {
-            Ok(v) => v,
-            Err(first) => {
-                log::warn!(
-                    "remote {path} transport error on the bound route, retrying unbound: {first:#}"
-                );
-                // 这条接口刚死（Wi-Fi 掉了、切网了）：把选路缓存清掉，下一笔重新探。
+        let imei = crate::plat::device_ids::imei1();
+        let send = |client: Client| {
+            client
+                .post(&url)
+                .header("X-Relay-Token", &remote.token)
+                .header("X-Device-Serial", &dev_serial)
+                .header("X-Device-Sn", &dev_sn)
+                .header("X-Device-Imei", &imei)
+                .json(body)
+                .send()
+        };
+        let iface = desired_iface(&remote.bind_iface, &base_url);
+        if let Some(name) = iface.as_deref() {
+            log::info!("relay traffic bound to interface {name}");
+        }
+        let response = match send(cached_client(iface.clone())?) {
+            Err(error) if iface.is_some() && error.is_connect() => {
                 invalidate_pick();
-                http_request_with(
-                    &unbound_client()?,
-                    "POST",
-                    &url,
-                    &headers,
-                    Some(body_str.as_bytes()),
-                )
-                .map_err(|second| anyhow!("{first:#}; retry also failed: {second:#}"))?
+                send(cached_client(None)?)
+            }
+            result => result,
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(error) if relay_transport_unavailable(&error) => {
+                invalidate_pick();
+                log::warn!("remote {path} is unreachable: {error}");
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("remote {path} request failed"))
             }
         };
-        if !(200..300).contains(&status) {
-            log::warn!("remote {path} HTTP {status}");
+        let status = response.status();
+        if relay_unavailable_status(status) {
+            log::warn!("remote {path} is temporarily unavailable (HTTP {status})");
             return Ok(None);
         }
-        if resp.is_empty() {
-            return Ok(None);
+        if !status.is_success() {
+            anyhow::bail!("remote {path} refused the request (HTTP {status})");
         }
-        // A 2xx response that is not JSON is a server/protocol error, not
-        // "remote unavailable" — surface it loudly instead of silently falling
-        // back to the local software keybox (which would emit a self-signed
-        // chain and hide the real failure).
-        serde_json::from_slice(&resp)
-            .map(Some)
-            .map_err(|e| anyhow!("relay returned malformed JSON (status {status}): {e}"))
+        Ok(Some(
+            response.json().context("relay returned invalid JSON")?,
+        ))
     }
 
     /// Forward an attestation request.  `challenge` is the caller's nonce.
@@ -1341,17 +1275,8 @@ impl kmr_ta::device::RemoteBackend for RemoteRelayBackend {
         cert_serial: Option<&[u8]>,
         params: &kmr_ta::device::RemoteAttestParams,
     ) -> Result<Option<kmr_ta::device::RemoteAttestChain>, kmr_common::Error> {
-        // Transport-level failure (connect timeout / network unreachable / TLS
-        // handshake) means the relay is unavailable — report `Ok(None)` so the
-        // TA falls back to the local software keybox (matching client-a, which
-        // treats an unreachable remote as "do it locally").
-        let resp = match RemoteRelay::attest(challenge, alias, app_id_der, params, cert_serial) {
-            Ok(resp) => resp,
-            Err(e) => {
-                log::warn!("remote relay unavailable, falling back to local: {e:#}");
-                return Ok(None);
-            }
-        };
+        let resp = RemoteRelay::attest(challenge, alias, app_id_der, params, cert_serial)
+            .map_err(|e| kmr_common::km_err!(UnknownError, "remote attest: {e:#}"))?;
         let Some(resp) = resp else {
             return Ok(None);
         };
@@ -1363,9 +1288,7 @@ impl kmr_ta::device::RemoteBackend for RemoteRelayBackend {
         // verbatim plus a `relay_error_kind` marker. That must reach the calling
         // app as a real KeyMint error — NOT fall back to the local software
         // keybox, which would mint a StrongBox-level chain from the A-side's own
-        // keybox and hide the true device state. Only these marked responses
-        // error out; every other failure keeps returning `Ok(None)` so the local
-        // fallback path (incl. Smart-mode branch 4) is unchanged.
+        // keybox and hide the true device state.
         let kind = result.get("relay_error_kind").and_then(Value::as_str);
         if let Some(kind) = kind {
             let msg = result
@@ -1397,8 +1320,10 @@ impl kmr_ta::device::RemoteBackend for RemoteRelayBackend {
             _ => Vec::new(),
         };
         if chain.is_empty() {
-            log::warn!("remote attest returned empty cert chain");
-            return Ok(None);
+            return Err(kmr_common::km_err!(
+                UnknownError,
+                "remote attest returned an empty certificate chain"
+            ));
         }
         // 显式委派拿到只有一张的链，说明签发密钥不是调用方指定那把，按 InvalidKeyBlob 处理。
         if params.attestation_key.is_some() && chain.len() < 2 {
@@ -1568,6 +1493,25 @@ mod iface_choice_tests {
         let r = config::RemoteConfig::default();
         assert!(base_url_of(&r, false).is_err());
         assert!(base_url_of(&r, true).is_err());
+    }
+
+    #[test]
+    fn authenticated_requests_require_https() {
+        let r = config::RemoteConfig {
+            enabled: true,
+            url: "http://example.com:10886".to_string(),
+            ..Default::default()
+        };
+        assert!(base_url_of(&r, true).is_err());
+        assert!(base_url_of(&r, false).is_err());
+    }
+
+    #[test]
+    fn relay_rejections_are_not_availability_errors() {
+        assert!(!relay_unavailable_status(StatusCode::UNAUTHORIZED));
+        assert!(!relay_unavailable_status(StatusCode::FORBIDDEN));
+        assert!(!relay_unavailable_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(relay_unavailable_status(StatusCode::SERVICE_UNAVAILABLE));
     }
 
     #[test]

@@ -216,19 +216,21 @@ pub(crate) fn prepare_android_storage() {
 
         // keybox 是密钥材料（只有 keystore 域用），其余是共享数据：`config*` /
         // `injector.toml` 给面板和注入器读，日志给 app 域读。
-        let mode = if file.ends_with(".xml") {
-            0o600
+        let (mode, gid) = if file == root_path!("soter_attk.pem") {
+            (0o640, kmr_common::consts::AID_SYSTEM)
+        } else if file.ends_with(".xml") {
+            (0o600, KEYSTORE_GID)
         } else if file.contains("/logs/") {
-            0o666
+            (0o666, KEYSTORE_GID)
         } else {
-            0o644
+            (0o644, KEYSTORE_GID)
         };
 
         if let Err(e) = std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)) {
             storage_warn(format!("Failed to chmod ommega file {file}: {e:?}"));
         }
 
-        if let Err(e) = chown_path(file, KEYSTORE_UID, KEYSTORE_GID) {
+        if let Err(e) = chown_path(file, KEYSTORE_UID, gid) {
             storage_warn(format!("Failed to chown ommega file {file}: {e:?}"));
         }
     }

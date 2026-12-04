@@ -14,20 +14,17 @@
 
 //! Provide the [`KeyMintDevice`] wrapper for operating directly on a KeyMint device.
 
-use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, OnceLock, RwLock,
 };
-use std::time::Instant;
 
 use crate::android::hardware::security::keymint::IKeyMintOperation::BnKeyMintOperation;
 use crate::android::hardware::security::keymint::{
     HardwareAuthToken::HardwareAuthToken, IKeyMintDevice::IKeyMintDevice,
     IKeyMintOperation::IKeyMintOperation, KeyCharacteristics::KeyCharacteristics,
-    KeyCreationResult::KeyCreationResult, KeyParameter::KeyParameter,
-    KeyParameterValue::KeyParameterValue, KeyPurpose::KeyPurpose, SecurityLevel::SecurityLevel,
-    Tag::Tag,
+    KeyCreationResult::KeyCreationResult, KeyParameter::KeyParameter, KeyPurpose::KeyPurpose,
+    SecurityLevel::SecurityLevel,
 };
 use crate::android::system::keystore2::{
     Domain::Domain, KeyDescriptor::KeyDescriptor, ResponseCode::ResponseCode,
@@ -566,16 +563,8 @@ pub struct KeyMintWrapper {
     inner: Arc<KeyMintWrapperInner>,
 }
 
-struct RateLimitEntry {
-    min_seconds: u32,
-    last_op: Option<Instant>,
-}
-
 struct KeyMintWrapperInner {
     keymint: Mutex<KeyMintTa>,
-    /// 只在包装层生效的 `MIN_SECONDS_BETWEEN_OPS`：软件 TA 没有这个字段，
-    /// 但真实 KeyMint 会按 key blob 限制操作频率。
-    rate_limits: Mutex<HashMap<Vec<u8>, RateLimitEntry>>,
 }
 
 impl Interface for KeyMintWrapper {}
@@ -584,91 +573,38 @@ fn key_parameter_conversion_status(error: ValueNotRecognized) -> Status {
     map_ks_error(Error::Km(key_parameter_conversion_error_code(error)))
 }
 
-fn min_seconds_between_ops(params: &[KeyParameter]) -> Option<u32> {
-    params.iter().find_map(|param| {
-        if param.r#tag != Tag::MIN_SECONDS_BETWEEN_OPS {
-            return None;
-        }
-        match &param.r#value {
-            KeyParameterValue::Integer(value) if *value > 0 => Some(*value as u32),
-            _ => None,
-        }
-    })
-}
-
-/// AOSP 把 `MIN_SECONDS_BETWEEN_OPS` 放在 key 的 authorizations 里一起返回；
-/// 软件 TA 没有这个字段，这里在包装层补回 key characteristics。
-fn add_min_seconds_characteristic(
-    characteristics: &mut [KeyCharacteristics],
-    security_level: i32,
-    min_seconds: u32,
-) {
-    let Some(entry) = characteristics
-        .iter_mut()
-        .find(|entry| entry.securityLevel.0 == security_level)
-    else {
-        return;
-    };
-    if entry
-        .authorizations
-        .iter()
-        .any(|param| param.tag == Tag::MIN_SECONDS_BETWEEN_OPS)
-    {
-        return;
-    }
-    entry.authorizations.push(KeyParameter {
-        tag: Tag::MIN_SECONDS_BETWEEN_OPS,
-        value: KeyParameterValue::Integer(min_seconds as i32),
-    });
-}
-
-#[allow(non_snake_case)]
-impl IKeyMintDevice for KeyMintWrapper {
-    fn begin(
+impl KeyMintWrapper {
+    pub(crate) fn begin_with_legacy_limit(
         &self,
         purpose: KeyPurpose,
         key_blob: &[u8],
         params: &[KeyParameter],
         auth_token: Option<&HardwareAuthToken>,
+        legacy_min_seconds: Option<u32>,
     ) -> Result<crate::android::hardware::security::keymint::BeginResult::BeginResult, Status> {
         let version_number = resolve_hardware_profile(self.security_level).version_number;
         let km_params = key_parameters_to_km(params, version_number)
             .map_err(key_parameter_conversion_status)?;
 
-        let now = Instant::now();
-        {
-            let mut limits = self.inner.rate_limits.lock().unwrap();
-            if let Some(entry) = limits.get_mut(key_blob) {
-                // AOSP KeymasterEnforcement::AuthorizeBegin：窗口未过直接 -54；
-                // 通过后立刻记下这次访问时间，不等 TA 的 begin 成功。
-                if let Some(last_op) = entry.last_op {
-                    if now.duration_since(last_op).as_secs() < u64::from(entry.min_seconds) {
-                        return Err(Status::new_service_specific_error(
-                            ErrorCode::KEY_RATE_LIMIT_EXCEEDED.0,
-                            None,
-                        ));
-                    }
-                }
-                entry.last_op = Some(now);
-            }
-        }
-
-        let req = PerformOpReq::DeviceBegin(BeginRequest {
-            purpose: kmr_wire::keymint::KeyPurpose::try_from(purpose.0)
-                .map_err(key_parameter_conversion_status)?,
-            key_blob: key_blob.to_vec(),
-            params: km_params.clone(),
-            auth_token: auth_token.map(|at| at.to_km()).transpose().map_err(|_| {
-                Status::new_service_specific_error(ErrorCode::INVALID_ARGUMENT.0, None)
-            })?,
-        });
-
-        let result = self.inner.keymint.lock().unwrap().process_req(req);
-        let result: InternalBeginResult = match result.rsp {
-            Some(PerformOpRsp::DeviceBegin(rsp)) => rsp.ret,
-            Some(_) => unreachable!("Unexpected response type"),
-            None => return Err(Status::new_service_specific_error(result.error_code, None)),
-        };
+        let purpose = kmr_wire::keymint::KeyPurpose::try_from(purpose.0)
+            .map_err(key_parameter_conversion_status)?;
+        let auth_token = auth_token
+            .map(|at| at.to_km())
+            .transpose()
+            .map_err(|_| Status::new_service_specific_error(ErrorCode::INVALID_ARGUMENT.0, None))?;
+        let result = self
+            .inner
+            .keymint
+            .lock()
+            .unwrap()
+            .begin_operation(
+                purpose,
+                key_blob,
+                km_params.clone(),
+                auth_token,
+                legacy_min_seconds,
+            )
+            .map_err(|error| map_ks_error(kmerr_to_keystore(error)))?;
 
         let operation = crate::keymaster::keymint_operation::KeyMintOperation::new(
             self.clone(),
@@ -691,6 +627,19 @@ impl IKeyMintDevice for KeyMintWrapper {
                 params: out_params,
             },
         )
+    }
+}
+
+#[allow(non_snake_case)]
+impl IKeyMintDevice for KeyMintWrapper {
+    fn begin(
+        &self,
+        purpose: KeyPurpose,
+        key_blob: &[u8],
+        params: &[KeyParameter],
+        auth_token: Option<&HardwareAuthToken>,
+    ) -> Result<crate::android::hardware::security::keymint::BeginResult::BeginResult, Status> {
+        self.begin_with_legacy_limit(purpose, key_blob, params, auth_token, None)
     }
 
     fn getHardwareInfo(
@@ -735,7 +684,6 @@ impl IKeyMintDevice for KeyMintWrapper {
         crate::android::hardware::security::keymint::KeyCreationResult::KeyCreationResult,
     > {
         let version_number = resolve_hardware_profile(self.security_level).version_number;
-        let min_seconds = min_seconds_between_ops(keyParams);
         let key_parameters = key_parameters_to_km(keyParams, version_number)
             .map_err(key_parameter_conversion_status)?;
         let attestation_key = if let Some(ak) = attestation_key {
@@ -750,33 +698,30 @@ impl IKeyMintDevice for KeyMintWrapper {
             None
         };
 
-        let req = PerformOpReq::DeviceGenerateKey(GenerateKeyRequest {
-            key_params: key_parameters,
-            attestation_key,
-        });
-        let result = self.inner.keymint.lock().unwrap().process_req(req);
-        let result = match result.rsp {
-            Some(PerformOpRsp::DeviceGenerateKey(rsp)) => rsp.ret,
-            Some(_) => unreachable!("Unexpected response type"),
-            None => return Err(Status::new_service_specific_error(result.error_code, None)),
+        use kmr_ta::keys::PreparedKeyGeneration;
+        let prepared = self
+            .inner
+            .keymint
+            .lock()
+            .unwrap()
+            .prepare_key_generation(key_parameters, attestation_key)
+            .map_err(|error| map_ks_error(kmerr_to_keystore(error)))?;
+        let result = match prepared {
+            PreparedKeyGeneration::Complete(result) => result,
+            PreparedKeyGeneration::Remote(pending) => {
+                let response = pending
+                    .request(&crate::remote::RemoteRelayBackend)
+                    .map_err(|error| map_ks_error(kmerr_to_keystore(error)))?;
+                self.inner
+                    .keymint
+                    .lock()
+                    .unwrap()
+                    .complete_remote_key_generation(*pending, response)
+                    .map_err(|error| map_ks_error(kmerr_to_keystore(error)))?
+            }
         };
 
-        let mut result = key_creation_result_to_aidl(result, version_number)?;
-        if let Some(min_seconds) = min_seconds {
-            self.inner.rate_limits.lock().unwrap().insert(
-                result.keyBlob.clone(),
-                RateLimitEntry {
-                    min_seconds,
-                    last_op: None,
-                },
-            );
-            add_min_seconds_characteristic(
-                &mut result.keyCharacteristics,
-                self.security_level.0,
-                min_seconds,
-            );
-        }
-        Ok(result)
+        key_creation_result_to_aidl(result, version_number)
     }
 
     fn importKey(
@@ -791,7 +736,6 @@ impl IKeyMintDevice for KeyMintWrapper {
         crate::android::hardware::security::keymint::KeyCreationResult::KeyCreationResult,
     > {
         let version_number = resolve_hardware_profile(self.security_level).version_number;
-        let min_seconds = min_seconds_between_ops(key_params);
         let key_parameters = key_parameters_to_km(key_params, version_number)
             .map_err(key_parameter_conversion_status)?;
         let attestation_key = if let Some(ak) = attestation_key {
@@ -822,22 +766,7 @@ impl IKeyMintDevice for KeyMintWrapper {
             None => return Err(Status::new_service_specific_error(result.error_code, None)),
         };
 
-        let mut result = key_creation_result_to_aidl(result, version_number)?;
-        if let Some(min_seconds) = min_seconds {
-            self.inner.rate_limits.lock().unwrap().insert(
-                result.keyBlob.clone(),
-                RateLimitEntry {
-                    min_seconds,
-                    last_op: None,
-                },
-            );
-            add_min_seconds_characteristic(
-                &mut result.keyCharacteristics,
-                self.security_level.0,
-                min_seconds,
-            );
-        }
-        Ok(result)
+        key_creation_result_to_aidl(result, version_number)
     }
 
     fn importWrappedKey(
@@ -909,20 +838,12 @@ impl IKeyMintDevice for KeyMintWrapper {
     }
 
     fn deleteKey(&self, key_blob: &[u8]) -> rsbinder::status::Result<()> {
-        let result = self.delete_Key(key_blob).map_err(map_ks_error);
-        if result.is_ok() {
-            self.inner.rate_limits.lock().unwrap().remove(key_blob);
-        }
-        result
+        self.delete_Key(key_blob).map_err(map_ks_error)
     }
 
     fn deleteAllKeys(&self) -> rsbinder::status::Result<()> {
         let req = PerformOpReq::DeviceDeleteAllKeys(DeleteAllKeysRequest {});
-        let result = self.process_status_only(req).map_err(map_ks_error);
-        if result.is_ok() {
-            self.inner.rate_limits.lock().unwrap().clear();
-        }
-        result
+        self.process_status_only(req).map_err(map_ks_error)
     }
 
     fn destroyAttestationIds(&self) -> rsbinder::status::Result<()> {
@@ -987,16 +908,7 @@ impl IKeyMintDevice for KeyMintWrapper {
         };
 
         let version_number = resolve_hardware_profile(self.security_level).version_number;
-        let min_seconds = self
-            .inner
-            .rate_limits
-            .lock()
-            .unwrap()
-            .get(key_blob)
-            .map(|entry| entry.min_seconds);
-        let mut characteristics: Vec<
-            crate::android::hardware::security::keymint::KeyCharacteristics::KeyCharacteristics,
-        > = result
+        result
             .iter()
             .map(|kc| {
                 let params = key_params_to_aidl(&kc.authorizations, version_number)
@@ -1010,15 +922,7 @@ impl IKeyMintDevice for KeyMintWrapper {
                     },
                 )
             })
-            .collect::<rsbinder::status::Result<Vec<_>>>()?;
-        if let Some(min_seconds) = min_seconds {
-            add_min_seconds_characteristic(
-                &mut characteristics,
-                self.security_level.0,
-                min_seconds,
-            );
-        }
-        Ok(characteristics)
+            .collect()
     }
 
     fn getRootOfTrustChallenge(&self) -> rsbinder::status::Result<[u8; 16]> {
@@ -1721,7 +1625,6 @@ fn shared_keymint_wrapper_inner(security_level: SecurityLevel) -> Result<Arc<Key
     once_lock_get_or_try_init(wrapper, || {
         Ok(Arc::new(KeyMintWrapperInner {
             keymint: Mutex::new(init_keymint_ta(security_level, &snapshot)?),
-            rate_limits: Mutex::new(HashMap::new()),
         }))
     })
     .map(Arc::clone)
@@ -1730,6 +1633,9 @@ fn shared_keymint_wrapper_inner(security_level: SecurityLevel) -> Result<Arc<Key
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::android::hardware::security::keymint::{
+        KeyParameterValue::KeyParameterValue, Tag::Tag,
+    };
 
     fn param(tag: Tag, value: KeyParameterValue) -> KeyParameter {
         KeyParameter { tag, value }
@@ -1848,7 +1754,6 @@ mod tests {
             ),
             param(Tag::ASSOCIATED_DATA, KeyParameterValue::Blob(vec![1])),
             param(Tag::CONFIRMATION_TOKEN, KeyParameterValue::Blob(vec![2])),
-            param(Tag::MIN_SECONDS_BETWEEN_OPS, KeyParameterValue::Integer(30)),
             param(
                 Tag::HARDWARE_TYPE,
                 KeyParameterValue::SecurityLevel(SecurityLevel::TRUSTED_ENVIRONMENT),
@@ -1963,8 +1868,7 @@ mod tests {
         assert_eq!(set_boot_info(&mut ta), ErrorCode::EARLY_BOOT_ENDED.0);
     }
 
-    #[test]
-    fn patchlevel_update_preserves_operations_and_use_counts() {
+    fn configured_test_ta() -> KeyMintTa {
         let mut ta = test_ta();
         assert_eq!(set_boot_info(&mut ta), 0);
         assert_eq!(
@@ -1976,6 +1880,62 @@ mod tests {
             .error_code,
             0
         );
+        ta
+    }
+
+    #[test]
+    fn rate_limit_is_enforced_after_ta_restart() {
+        use kmr_wire::keymint::{Algorithm, Digest, KeyPurpose};
+
+        for legacy_limit in [None, Some(30)] {
+            let mut ta = configured_test_ta();
+            let mut key_params = vec![
+                KeyParam::Purpose(KeyPurpose::Sign),
+                KeyParam::Algorithm(Algorithm::Hmac),
+                KeyParam::KeySize(KeySizeInBits(256)),
+                KeyParam::Digest(Digest::Sha256),
+                KeyParam::MinMacLength(128),
+                KeyParam::NoAuthRequired,
+            ];
+            if legacy_limit.is_none() {
+                key_params.push(KeyParam::MinSecondsBetweenOps(30));
+            }
+            let generated = ta.process_req(PerformOpReq::DeviceGenerateKey(GenerateKeyRequest {
+                key_params,
+                attestation_key: None,
+            }));
+            let Some(PerformOpRsp::DeviceGenerateKey(generated)) = generated.rsp else {
+                panic!("key generation failed: {}", generated.error_code);
+            };
+            drop(ta);
+            let mut restarted = configured_test_ta();
+            let begin_params = vec![KeyParam::Digest(Digest::Sha256), KeyParam::MacLength(128)];
+            assert!(restarted
+                .begin_operation(
+                    KeyPurpose::Sign,
+                    &generated.ret.key_blob,
+                    begin_params.clone(),
+                    None,
+                    legacy_limit
+                )
+                .is_ok());
+            let second = restarted.begin_operation(
+                KeyPurpose::Sign,
+                &generated.ret.key_blob,
+                begin_params,
+                None,
+                legacy_limit,
+            );
+            assert!(matches!(
+                second.map_err(kmerr_to_keystore),
+                Err(Error::Km(ErrorCode::KEY_RATE_LIMIT_EXCEEDED))
+            ));
+        }
+    }
+
+    #[test]
+    fn patchlevel_update_preserves_operations_and_use_counts() {
+        let mut ta = configured_test_ta();
 
         let generated = ta.process_req(PerformOpReq::DeviceGenerateKey(GenerateKeyRequest {
             key_params: vec![

@@ -1,6 +1,6 @@
 //! A 端本地的 SOTER 后端（自签兜底）。
 //!
-//! 用编译进来的 ATTK 签 ASK 的认证信封；ASK 按 uid 现生成、落盘复用。三种返回同一个形状
+//! 用设备持久保存的 ATTK 签 ASK 的认证信封；ASK 按 uid 现生成、落盘复用。三种返回同一个形状
 //!（与服务端 `soter_mint.rs` 一致）：
 //!
 //! ```text
@@ -14,7 +14,7 @@
 //! 键序和字段名照真机现场，`uid` 是字符串。设备信息只按本机属性推，不用转发链路学来的
 //! B 端号；读不到就报空串，不编造。
 //!
-//! 边界：自签链只能本机自洽，过不了业务服务端的证书校验，私钥就在 binary 里。
+//! 边界：自签链用于本机兜底，默认私钥保存在 keystore 的数据目录中。
 //! 错误码跟真机宿主一致（-5 = 钥匙不在这台设备上）。
 
 use kmr_common::soter_store::{self as store, ask_gone_key, auth_id, Change};
@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::hook::soter;
 
@@ -34,11 +34,7 @@ const NOT_FOUND: i32 = -5;
 const AUTH_KEY_NOT_READY: i32 = -6;
 /// ASK 里写死的盐长，腾讯按 JSON 里的 `rsa_pss_saltlen` 验签；声明与签名用同一个值。
 const SALT_LEN: i32 = 32;
-/// 编译进来的 ATTK（构建时现生成的自签 RSA）。ASK 不内置：每个 uid 用到时现生成、落盘复用。
-const ATTK_PEM: &[u8] = include_bytes!("../../assets/soter_attk.pem");
 /// 换本地兜底 ATTK 用的文件（PKCS#8 或 PKCS#1 PEM）：存在且解析得过就用它。
-///
-/// 唯一位置是 `/data/misc/keystore/ommega/`（`system_data_file`）：app 域和 keystore 域都读得到。
 const ATTK_FILE_PATH: &str = "/data/misc/keystore/ommega/soter_attk.pem";
 /// 环境变量覆盖 ATTK，写测试和临时探针用。
 const ATTK_FILE_ENV: &str = "OMMEGA_SOTER_ATTK_PEM";
@@ -47,26 +43,6 @@ const ATTK_FILE_ENV: &str = "OMMEGA_SOTER_ATTK_PEM";
 const CPU_ID_OVERRIDE: &str = "/data/misc/keystore/ommega/soter_cpu_id.force";
 /// `fid` 在序列号读不到时的兜底种子。`cpu_id` **不用**它（读不到就不报，绝不编一个）。
 const FALLBACK_SEED: &str = "ommega-a-side-local";
-
-/// 从一段可能夹着注释的文件里抽出 PEM 本体（`-----BEGIN` 到 `-----END`）。
-/// WebUI 导入的 ATTK 文件里可以带一行 `cpu_id: …`，这里把非 PEM 行滤掉。
-fn pem_block(pem: &str) -> String {
-    let mut out = String::with_capacity(pem.len());
-    let mut inside = false;
-    for line in pem.lines() {
-        if line.contains("-----BEGIN") {
-            inside = true;
-        }
-        if inside {
-            out.push_str(line);
-            out.push('\n');
-        }
-        if line.contains("-----END") {
-            inside = false;
-        }
-    }
-    out
-}
 
 /// 一对 RSA，加它的公钥 PEM（SOTER 里的"证书"就是拿这个验的）。
 #[derive(Clone)]
@@ -78,10 +54,7 @@ struct Key {
 
 impl Key {
     fn from_pem(pem: &str) -> Option<Self> {
-        // 文件里允许带 `cpu_id: …` 这类注释行（daemon 靠它设 force），先只取 BEGIN…END 那段。
-        let block = pem_block(pem);
-        // PKCS#8 和 PKCS#1 都认；OpenSSL 的 `private_key_from_pem` 两者都吃。
-        let private = openssl::pkey::PKey::private_key_from_pem(block.trim().as_bytes()).ok()?;
+        let private = ommega::soter_store::parse_rsa_private_key(pem)?;
         let pem = String::from_utf8(private.public_key_to_pem().ok()?).ok()?;
         Some(Self { private, pem })
     }
@@ -108,7 +81,7 @@ impl Key {
     }
 }
 
-/// 本地签名自检：拿当前生效的 ASK 签一段固定文本再验一遍。不走网络和 TEE。
+/// 本地签名自检：拿当前生效的 ATTK 签一段固定文本再验一遍。不走网络和 TEE。
 pub(crate) fn selftest() -> anyhow::Result<()> {
     state().ok_or_else(|| anyhow::anyhow!("soter local state unavailable"))?;
     let message: &[u8] = b"ommega-soter-selftest";
@@ -165,10 +138,10 @@ impl SignSession {
     }
 }
 
-/// 后端状态。签发用的 key 一开始就加载好（编译进来的，失败就是编坏了）。
+/// 后端状态在首次成功加载 ATTK 后初始化。
 struct State {
     /// 签名根（ATTK），全设备只一把；外面用 [`current_attk`] 取（文件换了会现读）。
-    attk: Mutex<Key>,
+    attk: Mutex<(Key, Option<SystemTime>)>,
     /// Only ASK keys that could not be persisted are kept in process memory.
     volatile_asks: Mutex<HashMap<i32, Key>>,
     /// uid -> 签名计数器（ASK JSON 里的 counter）。
@@ -206,43 +179,50 @@ pub(crate) fn ask_origin() -> Option<String> {
     }
 }
 
-/// 按候选顺序找一把可用的 ATTK：环境变量指定的文件 → 候选文件 → 编进来的那把。
-/// `override_path` 是测试用的显式覆盖（不碰进程环境变量）。
-fn load_attk_key_with(override_path: Option<std::path::PathBuf>) -> Option<(Key, String)> {
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    let from_env =
-        override_path.or_else(|| std::env::var_os(ATTK_FILE_ENV).map(std::path::PathBuf::from));
-    if let Some(path) = from_env {
-        candidates.push(path);
-    }
-    candidates.extend([std::path::PathBuf::from(ATTK_FILE_PATH)]);
-
-    for path in candidates {
-        let is_default = path.as_path() == std::path::Path::new(ATTK_FILE_PATH);
-        let pem = if is_default {
-            crate::state::read("soter_attk.pem")
-        } else {
-            std::fs::read_to_string(&path).ok()
-        };
-        let Some(pem) = pem else {
-            continue;
-        };
-        match Key::from_pem(&pem) {
-            Some(key) => return Some((key, path.display().to_string())),
-            // 文件在那儿但读不出私钥：不当它没事，也不拿它顶，继续往下找。
-            None => log::warn!(
-                "soter local attk at {} is not a usable RSA PEM; ignoring it",
-                path.display()
-            ),
+fn read_attk_file(path: &Path) -> Option<(Key, String)> {
+    let pem = std::fs::read_to_string(path).ok()?;
+    match Key::from_pem(&pem) {
+        Some(key) => Some((key, path.display().to_string())),
+        None => {
+            log::warn!("ignoring unusable SOTER ATTK at {}", path.display());
+            None
         }
     }
+}
 
-    let pem = std::str::from_utf8(ATTK_PEM).ok()?;
-    Some((Key::from_pem(pem)?, "embedded attk".to_string()))
+fn load_attk_key_with(
+    override_path: Option<&Path>,
+    load_default: impl FnOnce() -> Option<(Key, String)>,
+) -> Option<(Key, String)> {
+    override_path.and_then(read_attk_file).or_else(load_default)
 }
 
 fn load_attk_key() -> Option<(Key, String)> {
-    load_attk_key_with(None)
+    let override_path = std::env::var_os(ATTK_FILE_ENV);
+    load_attk_key_with(override_path.as_deref().map(Path::new), default_attk)
+}
+
+#[cfg(not(test))]
+fn default_attk() -> Option<(Key, String)> {
+    if let Some(imported) = read_attk_file(Path::new(ATTK_FILE_PATH)) {
+        return Some(imported);
+    }
+    let name = ommega::soter_store::ATTK_STATE_NAME;
+    let pem = match crate::ipc::read_state(name) {
+        Ok(pem) => pem?,
+        Err(error) => {
+            log::debug!("failed to load the local SOTER ATTK over maintenance RPC: {error:#}");
+            return None;
+        }
+    };
+    Some((Key::from_pem(&pem)?, "maintenance service".to_string()))
+}
+
+#[cfg(test)]
+fn default_attk() -> Option<(Key, String)> {
+    static KEY: OnceLock<Key> = OnceLock::new();
+    let key = KEY.get_or_init(|| Key::generate().expect("test ATTK generation failed"));
+    Some((key.clone(), "test fixture".to_string()))
 }
 
 /// 按 uid 散落的 ASK 文件，读到就迁进 store 并删掉。
@@ -337,10 +317,7 @@ pub(crate) fn reset_local_state_for_test() {
     let _ = std::fs::remove_file(ask_store_path());
 }
 
-/// ATTK 文件的 mtime，用来判断要不要重读。
-static ATTK_STAMP: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
-
-fn attk_stamp() -> Option<std::time::SystemTime> {
+fn attk_stamp() -> Option<SystemTime> {
     std::fs::metadata(ATTK_FILE_PATH)
         .and_then(|meta| meta.modified())
         .ok()
@@ -350,32 +327,38 @@ fn attk_stamp() -> Option<std::time::SystemTime> {
 fn current_attk() -> Option<Key> {
     let state = state()?;
     let stamp = attk_stamp();
-    let mut cached = state.attk.lock().ok()?;
-    if let Ok(mut known) = ATTK_STAMP.lock() {
-        if *known == stamp {
-            return Some(cached.clone());
-        }
-        if let Some((key, origin)) = load_attk_key() {
-            *cached = key.clone();
-            *known = stamp;
-            // ATTK 换了 = 新身份：内存里的 ASK / counter / 已建 ASK 全是旧链，
-            // 必须清（磁盘 store 那边有指纹校验会自己作废）。
-            if let Ok(mut map) = state.volatile_asks.lock() {
-                map.clear();
-            }
-            if let Ok(mut map) = state.counters.lock() {
-                map.clear();
-            }
-            if let Ok(mut set) = state.ask_built.lock() {
-                set.clear();
-            }
-            log::info!(
-                "event=soter ATTK hot-reloaded from {origin}; cleared in-memory ASK and counter"
-            );
-            return Some(key);
+    {
+        let cached = state.attk.lock().ok()?;
+        if cached.1 == stamp {
+            return Some(cached.0.clone());
         }
     }
-    Some(cached.clone())
+    // A reload can call maintenance RPC. Keep it outside the state lock.
+    let (key, origin) = load_attk_key()?;
+    let mut cached = state.attk.lock().ok()?;
+    if cached.1 == stamp {
+        return Some(cached.0.clone());
+    }
+    if attk_stamp() != stamp {
+        return None;
+    }
+    if cached.0.pem != key.pem {
+        // ATTK 换了，内存里的 ASK 和计数器属于旧链。磁盘 store 单独校验指纹。
+        if let Ok(mut map) = state.volatile_asks.lock() {
+            map.clear();
+        }
+        if let Ok(mut map) = state.counters.lock() {
+            map.clear();
+        }
+        if let Ok(mut set) = state.ask_built.lock() {
+            set.clear();
+        }
+        log::info!(
+            "event=soter ATTK hot-reloaded from {origin}; cleared in-memory ASK and counter"
+        );
+    }
+    *cached = (key.clone(), stamp);
+    Some(key)
 }
 
 /// 只看已有的 ASK（内存或盘上），不现造。
@@ -474,25 +457,27 @@ fn generate_ask_for(state: &State, uid: i32, replace: bool) -> Option<(Key, Stri
 }
 
 fn state() -> Option<&'static State> {
-    static STATE: OnceLock<Option<State>> = OnceLock::new();
-    STATE
-        .get_or_init(|| {
-            let (attk, origin) = load_attk_key()?;
-            log::info!("soter local ATTK loaded from {origin}");
-            let _ = ATTK_ORIGIN.set(origin);
-            if let Ok(mut known) = ATTK_STAMP.lock() {
-                *known = attk_stamp();
-            }
-            Some(State {
-                attk: Mutex::new(attk),
-                volatile_asks: Mutex::new(HashMap::new()),
-                counters: Mutex::new(HashMap::new()),
-                ask_built: Mutex::new(HashSet::new()),
-                sessions: Mutex::new(HashMap::new()),
-                next_session: Mutex::new(now_millis()),
-            })
-        })
-        .as_ref()
+    static STATE: OnceLock<State> = OnceLock::new();
+    if let Some(state) = STATE.get() {
+        return Some(state);
+    }
+    // A temporary maintenance failure must leave initialization retryable.
+    let stamp = attk_stamp();
+    let Some((attk, origin)) = load_attk_key() else {
+        return STATE.get();
+    };
+    Some(STATE.get_or_init(|| {
+        log::info!("soter local ATTK loaded from {origin}");
+        let _ = ATTK_ORIGIN.set(origin);
+        State {
+            attk: Mutex::new((attk, stamp)),
+            volatile_asks: Mutex::new(HashMap::new()),
+            counters: Mutex::new(HashMap::new()),
+            ask_built: Mutex::new(HashSet::new()),
+            sessions: Mutex::new(HashMap::new()),
+            next_session: Mutex::new(now_millis()),
+        }
+    }))
 }
 
 fn now_millis() -> i64 {
@@ -1414,8 +1399,8 @@ mod tests {
     }
 
     #[test]
-    fn the_embedded_key_loads_and_parses() {
-        assert!(state().is_some(), "the compiled-in ASK key must load");
+    fn the_attk_fixture_loads() {
+        assert!(state().is_some(), "the fixture ATTK must load");
     }
 
     #[test]
@@ -1428,7 +1413,7 @@ mod tests {
     }
 
     #[test]
-    fn ask_payload_splits_and_verifies_with_the_embedded_key() {
+    fn ask_payload_splits_and_verifies_with_the_attk() {
         let data = as_buffer(answer(&call(1, Some(10373), None)));
         assert!(
             data.len() > 4 + 256,
@@ -1960,38 +1945,39 @@ mod tests {
         String::from_utf8(pkey.private_key_to_pem_pkcs8().unwrap()).unwrap()
     }
 
-    /// 编进 binary 的那把 ATTK（不经 `state()`，免得受 OnceLock 初始化顺序影响）。
-    fn embedded_attk() -> Key {
-        Key::from_pem(std::str::from_utf8(ATTK_PEM).unwrap()).unwrap()
-    }
-
     #[test]
-    fn a_supplied_attk_file_wins_over_the_embedded_one() {
+    fn a_supplied_attk_file_wins_over_the_default() {
         let pem = fresh_pem();
         let path = temp_pem("soter_attk.pem", &pem);
-        let (key, origin) = load_attk_key_with(Some(path.clone())).expect("the file must be used");
+        let (key, origin) = load_attk_key_with(Some(&path), || panic!("unused fallback"))
+            .expect("the file must be used");
 
         // 用的确实是文件里那把，不是编进来的那把
         assert_eq!(key.pem, Key::from_pem(&pem).unwrap().pem);
-        assert_ne!(key.pem, embedded_attk().pem, "换 key 得真换掉");
         assert_eq!(origin, path.display().to_string());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 
     #[test]
-    fn a_missing_attk_file_falls_back_to_the_embedded_one() {
-        let missing = std::env::temp_dir().join("ommega-soter-ask-does-not-exist.pem");
-        let _ = std::fs::remove_file(&missing);
-        let (key, origin) = load_attk_key_with(Some(missing)).expect("embedded key must load");
-        assert_eq!(key.pem, embedded_attk().pem);
-        assert_eq!(origin, "embedded attk");
+    fn a_missing_attk_file_falls_back_to_the_default() {
+        let path = temp_pem("unused.pem", "");
+        let missing = path.with_file_name("missing.pem");
+        let (key, origin) = load_attk_key_with(Some(&missing), default_attk).unwrap();
+        assert_eq!(key.pem, default_attk().unwrap().0.pem);
+        assert_eq!(origin, "test fixture");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 
     #[test]
-    fn a_broken_attk_file_falls_back_to_the_embedded_one() {
+    fn a_broken_attk_file_falls_back_to_the_default() {
         let path = temp_pem("broken.pem", "-----BEGIN PRIVATE KEY-----\nnope\n");
-        let (key, origin) = load_attk_key_with(Some(path)).expect("embedded key must load");
-        assert_eq!(key.pem, embedded_attk().pem);
-        assert_eq!(origin, "embedded attk");
+        let (key, origin) = load_attk_key_with(Some(&path), default_attk).unwrap();
+        assert_eq!(key.pem, default_attk().unwrap().0.pem);
+        assert_eq!(origin, "test fixture");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 
     #[test]

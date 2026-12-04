@@ -427,6 +427,14 @@ impl KeystoreSecurityLevel {
             .unwrap()
             .unwrap_key_if_required_with_ommega_compatibility(&blob_metadata, km_blob)
             .context(ks_err!("Failed to handle super encryption."))?;
+        let legacy_min_seconds = key_properties.as_ref().and_then(|(_, params)| {
+            params
+                .iter()
+                .find_map(|param| match param.key_parameter_value() {
+                    KsKeyParamValue::MinSecondsBetweenOps(seconds) => Some(*seconds as u32),
+                    _ => None,
+                })
+        });
 
         let (begin_result, upgraded_blob) = self
             .upgrade_keyblob_if_required_with(
@@ -439,11 +447,12 @@ impl KeystoreSecurityLevel {
                         let _wp = self.watch(
                             "KeystoreSecurityLevel::create_operation: calling IKeyMintDevice::begin",
                         );
-                        self.keymint.begin(
+                        self.keymint.begin_with_legacy_limit(
                             purpose,
                             blob,
                             operation_parameters,
                             immediate_hat.as_ref(),
+                            legacy_min_seconds,
                         )
                     }) {
                         Err(Error::Km(ErrorCode::TOO_MANY_OPERATIONS)) => {

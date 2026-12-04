@@ -29,15 +29,15 @@ relay_server.
    the path the daemon actually reads):
 
    ```
-   url: http://<relay-server>:<port>
+   url: https://<relay-server>:<port>
    device_id: <b-side-device-id>
    token: <relay-token>
    remote: true
    local_hw: true
-   tls_insecure: true
    debug_logging: false
    ```
 
+   Remote requests require HTTPS with a certificate trusted by the client.
    `bind_iface` is optional (default `auto`): while no VPN is up nothing is
    bound, so the OS keeps following the network on its own. With a VPN the
    daemon looks for an uplink that actually reaches the relay — physical links

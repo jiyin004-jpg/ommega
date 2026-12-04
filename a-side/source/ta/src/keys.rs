@@ -31,7 +31,7 @@ use kmr_wire::{
     *,
 };
 use log::{error, warn};
-use std::{collections::btree_map::Entry, string::String, vec::Vec};
+use std::{boxed::Box, collections::btree_map::Entry, string::String, vec::Vec};
 use x509_cert::ext::pkix::KeyUsages;
 
 /// Maximum size of an attestation challenge value.
@@ -39,6 +39,42 @@ const MAX_ATTESTATION_CHALLENGE_LEN: usize = 128;
 
 /// 本地出证返回前等待的时长。
 const LOCAL_ATTEST_DELAY: core::time::Duration = core::time::Duration::from_millis(5);
+
+/// Key generation either completed locally or needs a relay call before the key blob can be built.
+pub enum PreparedKeyGeneration {
+    Complete(KeyCreationResult),
+    Remote(Box<RemoteKeyGeneration>),
+}
+
+/// Owns the inputs to the relay call so KeyMint can release its TA lock while waiting.
+pub struct RemoteKeyGeneration {
+    key_params: Vec<KeyParam>,
+    original_param_count: usize,
+    attestation_key: Option<AttestationKey>,
+    alias: String,
+    cert_serial: Option<Vec<u8>>,
+    request_params: device::RemoteAttestParams,
+}
+
+impl RemoteKeyGeneration {
+    /// Execute the relay call without accessing the TA.
+    pub fn request(
+        &self,
+        remote: &dyn device::RemoteBackend,
+    ) -> Result<Option<device::RemoteAttestChain>, Error> {
+        let challenge = get_opt_tag_value!(&self.key_params, AttestationChallenge)?
+            .ok_or_else(|| km_err!(AttestationChallengeMissing, "remote attest needs challenge"))?;
+        let app_id = get_opt_tag_value!(&self.key_params, AttestationApplicationId)?
+            .ok_or_else(|| km_err!(AttestationApplicationIdMissing, "remote attest needs appid"))?;
+        remote.attest(
+            challenge,
+            app_id,
+            &self.alias,
+            self.cert_serial.as_deref(),
+            &self.request_params,
+        )
+    }
+}
 
 /// Contents of wrapping key data
 /// ```asn1
@@ -389,24 +425,30 @@ impl crate::KeyMintTa {
 
     pub(crate) fn generate_key(
         &mut self,
-        params: &[KeyParam],
+        params: Vec<KeyParam>,
         attestation_key: Option<AttestationKey>,
     ) -> Result<KeyCreationResult, Error> {
-        // Remote mode: when a remote backend is enabled and attestation is
-        // requested, mint the key on the B-side real TEE instead of locally.
-        // A caller-supplied attestation key is delegated to B's native KeyMint
-        // (`generateKey(.., AttestationKey)`), never signed through remote SIGN:
-        // attest keys are refused on begin(SIGN) with -2/-3/-12. Delegation applies
-        // only when that key is `Remote` (private key on the B side); local signing
-        // keys stay on the local path.
-        // STRONGBOX requests follow the SAME path as TEE: when a remote backend is
-        // enabled they are forwarded to the relay, which tags the attestation
-        // extension with the forwarded `attestation_security_level` (= 2); otherwise
-        // they fall back to the local software keybox. The requesting security level
-        // only gates which signing key is chosen and how the attestation extension is
-        // tagged. The device's own `/strongbox` HAL is not wired in: it may be
-        // declared but not servable from the keystore context (Unknown error -1000).
-        let wants_attest_challenge = get_opt_tag_value!(params, AttestationChallenge)?.is_some();
+        match self.prepare_key_generation(params, attestation_key)? {
+            PreparedKeyGeneration::Complete(result) => Ok(result),
+            PreparedKeyGeneration::Remote(pending) => {
+                let remote = self
+                    .dev
+                    .remote
+                    .as_deref()
+                    .ok_or_else(|| km_err!(UnknownError, "remote backend not configured"))?;
+                let response = pending.request(remote)?;
+                self.complete_remote_key_generation(*pending, response)
+            }
+        }
+    }
+
+    /// Prepare an eligible remote request, or complete key generation in the TA.
+    pub fn prepare_key_generation(
+        &mut self,
+        mut params: Vec<KeyParam>,
+        attestation_key: Option<AttestationKey>,
+    ) -> Result<PreparedKeyGeneration, Error> {
+        let wants_attest_challenge = get_opt_tag_value!(&params, AttestationChallenge)?.is_some();
         // AOSP 的 EcKeyFactory/RsaKeyFactory：给了证明密钥却没给 challenge，直接报
         // ATTESTATION_CHALLENGE_MISSING，不往下签发。
         if attestation_key.is_some() && !wants_attest_challenge {
@@ -422,13 +464,10 @@ impl crate::KeyMintTa {
             .iter()
             .any(|p| matches!(p, KeyParam::Purpose(KeyPurpose::AttestKey)));
         let remote_on = self.dev.remote.as_ref().is_some_and(|r| r.enabled());
-        let has_app_id = get_opt_tag_value!(params, AttestationApplicationId)?.is_some();
+        let has_app_id = get_opt_tag_value!(&params, AttestationApplicationId)?.is_some();
         let auto_challenge = is_attest_key_keygen && !wants_attest_challenge && remote_on;
         let remote_issuer = match attestation_key.as_ref() {
-            Some(info)
-                if wants_attest_challenge
-                    && self.dev.remote.as_ref().is_some_and(|r| r.enabled()) =>
-            {
+            Some(info) if wants_attest_challenge && remote_on => {
                 let (blob, _) =
                     self.keyblob_parse_decrypt(&info.key_blob, &info.attest_key_params)?;
                 blob.suitable_for(KeyPurpose::AttestKey, self.hw_info.security_level)?;
@@ -451,46 +490,41 @@ impl crate::KeyMintTa {
         // 认证绑定的 key 恒本地生成：B 端拿不到 A 的 auth token，远程铸的 key 签名
         // 必然 -26；丢掉 504/505 又会让叶子与请求对不上。
         let remote_attest = (wants_attest_challenge || auto_challenge)
-            && !requests_user_auth(params)
-            && !agrees_only(params)
-            && self.dev.remote.as_ref().is_some_and(|r| r.enabled())
+            && !requests_user_auth(&params)
+            && !agrees_only(&params)
+            && remote_on
             && (attestation_key.is_none() || remote_issuer.is_some());
-        if remote_attest {
-            let mut owned; // 存住注入后的参数，作用域盖住下面两次调用
-            let params: &[KeyParam] = if auto_challenge && !wants_attest_challenge {
-                owned = params.to_vec();
-                // 远程出证要求带 app id；调用方没给时补一个最小的合法
-                // `AttestationApplicationId`，而不是放弃整笔转发。
-                if !has_app_id {
-                    // 空 `SEQUENCE OF`（`[0x30, 0x00]`）：B 端 `check_app_id_der` 只认
-                    // SET OF / SEQUENCE OF 两种编码。
-                    owned.push(KeyParam::AttestationApplicationId(vec![0x30, 0x00]));
-                }
-                let mut challenge = vec![0u8; 32];
-                self.imp.rng.fill_bytes(&mut challenge);
-                owned.push(KeyParam::AttestationChallenge(challenge));
-                &owned
-            } else {
-                params
-            };
-            // `Ok(None)` from the remote backend means it was unavailable; fall
-            // back to the local software keybox when `fallback_local` allows.
-            if let Some(result) =
-                self.generate_key_remote(params, remote_issuer.as_ref(), auto_challenge)?
-            {
-                return Ok(result);
-            }
-            // 远程不可用时按 fallback_local 决定：开着就用本地 keybox 出证，忽略那把私钥
-            // 在 B 端的证明密钥（issuer 因此与调用方指定的不同）；关着回 UnknownError
-            // （-1000）。
-            if !self.dev.remote.as_ref().is_some_and(|r| r.fallback_local()) {
-                return Err(km_err!(
-                    UnknownError,
-                    "remote attest unavailable and fallback disabled"
-                ));
-            }
-            log::warn!("remote attest unavailable; minting locally with the local keybox");
+        if !remote_attest {
+            return self
+                .generate_key_locally(&params, attestation_key)
+                .map(PreparedKeyGeneration::Complete);
         }
+
+        let original_param_count = params.len();
+        if auto_challenge {
+            if !has_app_id {
+                params.push(KeyParam::AttestationApplicationId(vec![0x30, 0x00]));
+            }
+            let mut challenge = vec![0u8; 32];
+            self.imp.rng.fill_bytes(&mut challenge);
+            params.push(KeyParam::AttestationChallenge(challenge));
+        }
+        let pending = self.prepare_remote_key_generation(
+            params,
+            original_param_count,
+            attestation_key,
+            remote_issuer,
+            auto_challenge,
+        )?;
+        Ok(PreparedKeyGeneration::Remote(Box::new(pending)))
+    }
+
+    fn generate_key_locally(
+        &mut self,
+        params: &[KeyParam],
+        attestation_key: Option<AttestationKey>,
+    ) -> Result<KeyCreationResult, Error> {
+        let wants_attest_challenge = get_opt_tag_value!(params, AttestationChallenge)?.is_some();
         // 本地出证：调用方自带的证明密钥若私钥不在本机（`KeyMaterial::Remote`），交给
         // finish_keyblob_creation 只会在签名时抛 IncompatiblePurpose，必须先丢掉。
         let attestation_key = match attestation_key {
@@ -525,17 +559,15 @@ impl crate::KeyMintTa {
         Ok(result)
     }
 
-    /// Remote-mode key generation: the B-side TEE mints the attestation chain.
-    /// Returns `Ok(None)` when the remote backend is unavailable (so the caller
-    /// may fall back to the local software keybox), and a hard `Err` only for
-    /// genuine protocol failures that must not be masked.
-    fn generate_key_remote(
+    fn prepare_remote_key_generation(
         &mut self,
-        params: &[KeyParam],
-        attestation_key: Option<&device::RemoteAttestationKey>,
+        params: Vec<KeyParam>,
+        original_param_count: usize,
+        attestation_key: Option<AttestationKey>,
+        remote_issuer: Option<device::RemoteAttestationKey>,
         synthetic_challenge: bool,
-    ) -> Result<Option<KeyCreationResult>, Error> {
-        let challenge = get_opt_tag_value!(params, AttestationChallenge)?
+    ) -> Result<RemoteKeyGeneration, Error> {
+        let challenge = get_opt_tag_value!(&params, AttestationChallenge)?
             .ok_or_else(|| km_err!(AttestationChallengeMissing, "remote attest needs challenge"))?;
         // Enforce the same challenge-length bound as the local path so the
         // A-side software keymint rejects oversized challenges up front rather
@@ -547,9 +579,9 @@ impl crate::KeyMintTa {
                 challenge.len()
             ));
         }
-        let app_id = get_opt_tag_value!(params, AttestationApplicationId)?
+        get_opt_tag_value!(&params, AttestationApplicationId)?
             .ok_or_else(|| km_err!(AttestationApplicationIdMissing, "remote attest needs appid"))?;
-        let serial = get_opt_tag_value!(params, CertificateSerial)?;
+        let serial = get_opt_tag_value!(&params, CertificateSerial)?;
         // Allocate once per logical key creation, even for identical params.
         // Remote transport retries reuse this alias in the same request body.
         let alias = new_remote_alias(&mut *self.imp.rng);
@@ -559,22 +591,22 @@ impl crate::KeyMintTa {
         // with a readable serial instead of a random 16-byte value.
         let derived_serial = derive_remote_serial(&alias, challenge);
         let effective_serial = match serial {
-            Some(s) if !s.is_empty() => Some(s),
-            _ => derived_serial.as_ref(),
+            Some(s) if !s.is_empty() => Some(s.clone()),
+            _ => derived_serial,
         };
-        let mut remote_params = extract_remote_attest_params(params);
+        let mut remote_params = extract_remote_attest_params(&params);
         remote_params.synthetic_challenge = synthetic_challenge;
         // 显式委派：告诉 B「用这把已有的证明密钥签发子证书」。
-        remote_params.attestation_key = attestation_key.cloned();
+        remote_params.attestation_key = remote_issuer;
         // Tag the relay-minted chain with the requesting security level so a
         // STRONGBOX request is not misreported as TEE by the relay's default.
         remote_params.security_level = Some(self.hw_info.security_level as i32);
         // 设备 ID 证明：调用方要了就随请求带上本机那套值（`remote_attestation_ids`）。
-        if needs_attestation_ids(params) {
+        if needs_attestation_ids(&params) {
             let ids = self
                 .get_attestation_ids()
                 .ok_or_else(|| km_err!(CannotAttestIds, "no attestation IDs provisioned"))?;
-            remote_params.attestation_ids = remote_attestation_ids(params, &ids)?;
+            remote_params.attestation_ids = remote_attestation_ids(&params, &ids)?;
         }
         // MODULE_HASH（tag 724）：本机路径经 `SetAdditionalAttestationInfo` 进来，
         // 远程路径原样转发同一份摘要。
@@ -591,30 +623,49 @@ impl crate::KeyMintTa {
             self.additional_attestation_info.len()
         );
 
-        let remote = self
-            .dev
-            .remote
-            .as_ref()
-            .ok_or_else(|| km_err!(UnknownError, "remote backend not configured"))?;
-        let t_remote = std::time::Instant::now();
-        let Some((chain, born_on)) = remote.attest(
-            challenge,
-            app_id,
-            &alias,
-            effective_serial.map(|v| v.as_slice()),
-            &remote_params,
-        )?
-        else {
-            return Ok(None);
+        Ok(RemoteKeyGeneration {
+            key_params: params,
+            original_param_count,
+            attestation_key,
+            alias,
+            cert_serial: effective_serial,
+            request_params: remote_params,
+        })
+    }
+
+    /// Build the key blob after the relay has answered, or apply the local fallback policy.
+    pub fn complete_remote_key_generation(
+        &mut self,
+        pending: RemoteKeyGeneration,
+        response: Option<device::RemoteAttestChain>,
+    ) -> Result<KeyCreationResult, Error> {
+        let RemoteKeyGeneration {
+            key_params,
+            original_param_count,
+            attestation_key,
+            alias,
+            request_params,
+            ..
+        } = pending;
+        let Some((chain, born_on)) = response else {
+            if !self.dev.remote.as_ref().is_some_and(|r| r.fallback_local()) {
+                return Err(km_err!(
+                    UnknownError,
+                    "remote attest unavailable and fallback disabled"
+                ));
+            }
+            log::warn!("remote attest unavailable; minting locally with the local keybox");
+            return self.generate_key_locally(&key_params[..original_param_count], attestation_key);
         };
-        log::info!(
-            "remote attest returned {} certs in {:?}",
-            chain.len(),
-            t_remote.elapsed()
-        );
         if chain.is_empty() {
-            return Ok(None);
+            return Err(km_err!(
+                UnknownError,
+                "remote attest returned an empty certificate chain"
+            ));
         }
+        let params = &key_params;
+        let attestation_key = request_params.attestation_key.as_ref();
+        let synthetic_challenge = request_params.synthetic_challenge;
 
         // 显式委派：B 必须用了调用方指定的那把证明密钥，否则整条链拒掉。
         if let Some(issuer) = attestation_key {
@@ -682,7 +733,6 @@ impl crate::KeyMintTa {
                 .collect(),
             key_material: remote_key,
         };
-        let t_encrypt = std::time::Instant::now();
         let kek_context = self.dev.keys.kek_context()?;
         let root_kek = self.root_kek(&kek_context)?;
         let hidden = tag::hidden(params, self.root_of_trust()?)?;
@@ -702,18 +752,11 @@ impl crate::KeyMintTa {
             keyblob::SlotPurpose::KeyGeneration,
         )?;
         let serialized_keyblob = encrypted_keyblob.into_vec()?;
-        log::info!(
-            "remote keyblob built ({}B) in {:?}, total remote path {:?}",
-            serialized_keyblob.len(),
-            t_encrypt.elapsed(),
-            t_remote.elapsed()
-        );
-
-        Ok(Some(KeyCreationResult {
+        Ok(KeyCreationResult {
             key_blob: serialized_keyblob,
             key_characteristics: chars,
             certificate_chain,
-        }))
+        })
     }
 
     pub(crate) fn generate_key_material(

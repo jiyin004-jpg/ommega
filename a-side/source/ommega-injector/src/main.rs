@@ -379,8 +379,6 @@ fn main() {
     // 成功的话这里不会返回。
     hide::hide_self("injector");
 
-    /* 自检模式：用当前生效的 ASK 签一段固定文本再验一遍，给面板一个结论。
-    纯本地密码学（微秒级，不碰网络也不碰 TEE），不会挡任何签名路径。 */
     if let Some(arg) = std::env::args().find(|arg| arg.starts_with("--soterta-serve")) {
         logging::init_logger_fallback(LevelFilter::Debug);
         let driver = if arg.ends_with("=vnd") {
@@ -396,6 +394,7 @@ fn main() {
             }
         }
     }
+    // 自检用当前生效的 ATTK 签一段固定文本再验签。
     if std::env::args().any(|arg| arg == "--soter-selftest") {
         match crate::hook::soter_local::selftest() {
             Ok(()) => {

@@ -32,7 +32,7 @@ If you would rather not host anything yourself, just use the official online ser
 | Item | Value |
 |------|-------|
 | Online device status | `http://110.40.170.96:10886/status/` |
-| Config URL (same for A side / B side / app) | `http://110.40.170.96:10886` |
+| Config URL for the B side and app | `http://110.40.170.96:10886` |
 | A-side token | `aY7kRSDDR6PMmamlKwtgf7mQgr-X5uFd` |
 | B-side token | `Mytju8b0_lhLlqTKcEUhuwSbAsAtjom0` |
 | Device ID (B-side default, and the machine pre-registered on the official service) | `device-b-2` |
@@ -55,13 +55,12 @@ OMMEGA_RELAY_TOKEN=Mytju8b0_lhLlqTKcEUhuwSbAsAtjom0
 ### A-side setup (a-side module)
 
 1. Flash `ommega-a-release-<version>.zip` from [Releases](https://github.com/jiyin004-jpg/ommega/releases) and reboot (one zip carries arm64-v8a / armeabi-v7a / x86 / x86_64; the installer picks the one matching the device)
-2. Edit `/data/adb/ommega/ommegadata/config` (or use the module's WebUI) and fill in the official settings:
+2. Edit `/data/adb/ommega/ommegadata/config` (or use the module WebUI) and enter your HTTPS relay URL and A-side token. The client must trust the server certificate.
 
 ```
-url: http://110.40.170.96:10886
-token: aY7kRSDDR6PMmamlKwtgf7mQgr-X5uFd
+url: https://relay.example.com
+token: <your-a-side-token>
 device_id:
-tls_insecure: true
 remote: on
 ```
 
@@ -74,7 +73,7 @@ remote: on
 > `ommegadata` level — is a different file, and writing there has no effect (no restart is needed
 > after a change; the config is watched).
 
-After that, attestation / signing / decryption requests on the A side go through the official server and are executed by the real TEE of an online B-side device. Leaving `device_id` empty is the default: the server uses the default device ID from the admin console, or the idlest online device. If you do fill it in, it must be the ID of a B-side device that is **currently online** (check it under "online B-side devices" on the `/status/` page; appearing only under "devices with certificates on file" does not mean online). When the named device is offline the server hands the task to **the idlest online B-side** instead (the real-device layer allows another B side to stand in) and records the actual assignment in the log — in that case the certificate chain you get is that stand-in's, so do not treat an offline ID as a target.
+After that, attestation / signing / decryption requests on the A side go through the configured relay and are executed by the real TEE of an online B-side device. Leaving `device_id` empty is the default: the server uses the default device ID from the admin console, or the idlest online device. If you do fill it in, it must be the ID of a B-side device that is **currently online** (check it under "online B-side devices" on the `/status/` page; appearing only under "devices with certificates on file" does not mean online). When the named device is offline the server hands the task to **the idlest online B-side** instead (the real-device layer allows another B side to stand in) and records the actual assignment in the log — in that case the certificate chain you get is that stand-in's, so do not treat an offline ID as a target.
 
 ## Self-hosting
 
@@ -127,13 +126,12 @@ merely compiles the test binaries (`--no-run`) and running them on a real device
 A light pre-commit hook additionally checks the format of whichever workspace was touched; the scripts
 live in `.cargo-husky/hooks/` at the repository root.
 
-Local A-side development needs two extra things, without which it will not compile:
+Local A-side development requires `protoc`. The build script uses prost to generate code from
+`proto/storage.proto` into `src/proto/`. Generated code is excluded from version control.
 
-- `protoc`: `build.rs` uses prost to generate `proto/storage.proto` into `src/proto/` (the generated code is not committed)
-- `a-side/source/ommega-injector/assets/soter_ask.pem`: the local-fallback ASK private key. It is
-  excluded by the `.gitignore` rule `**/*.pem` and never enters the repository, but the injector's
-  `include_bytes!` requires it to be present. CI generates a throwaway key on the spot to satisfy the
-  compiler; it takes no part in any release artifact
+The local SOTER fallback generates its default ATTK on the device and retains it across module
+upgrades. A custom ATTK takes precedence. Apps using an old build's embedded ATTK may need to
+prepare their ASK again on the first upgrade to a device-generated key.
 
 ## Credits
 

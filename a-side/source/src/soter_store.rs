@@ -1,12 +1,110 @@
 //! SOTER state files served by maintenance RPC.
 
 use kmr_common::soter_store as store;
-use std::io;
+use openssl::pkey::{Id, PKey, Private};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Mutex;
 
 /// 数据根：料库和那几份小件都在这个目录里。
 pub const DATA_ROOT: &str = "/data/misc/keystore/ommega";
+pub const ATTK_STATE_NAME: &str = "soter_attk.pem";
+
+/// Imports can include metadata lines such as `cpu_id`. OpenSSL accepts both
+/// PKCS#8 and PKCS#1 PEM after those lines are removed.
+pub fn parse_rsa_private_key(pem: &str) -> Option<PKey<Private>> {
+    let mut block = String::with_capacity(pem.len());
+    let mut inside = false;
+    for line in pem.lines() {
+        if line.contains("-----BEGIN") {
+            inside = true;
+        }
+        if inside {
+            block.push_str(line);
+            block.push('\n');
+        }
+        if line.contains("-----END") {
+            inside = false;
+        }
+    }
+    let key = PKey::private_key_from_pem(block.trim().as_bytes()).ok()?;
+    (key.id() == Id::RSA).then_some(key)
+}
+
+pub(crate) fn effective_attk() -> io::Result<String> {
+    effective_attk_at(Path::new(DATA_ROOT), kmr_common::consts::KEYSTORE_UID)
+}
+
+fn effective_attk_at(root: &Path, owner: u32) -> io::Result<String> {
+    let import = root.join(ATTK_STATE_NAME);
+    match fs::read_to_string(&import) {
+        Ok(pem) if parse_rsa_private_key(&pem).is_some() => return Ok(pem),
+        Ok(_) => log::warn!(
+            "ignoring unusable imported SOTER ATTK at {}",
+            import.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            log::warn!("ignoring unreadable PEM in imported SOTER ATTK: {error}");
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+
+    // The keystore-owned data directory survives upgrades. Its inode also
+    // serializes initial generation if two maintenance servers briefly overlap.
+    let parent = root.join("data");
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&parent)?;
+    let metadata = directory.metadata()?;
+    if metadata.uid() != owner || metadata.mode() & 0o007 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe SOTER ATTK directory permissions",
+        ));
+    }
+    directory.lock()?;
+
+    let path = parent.join("soter_local_attk.pem");
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.uid() != owner || metadata.mode() & 0o7777 != 0o600 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unsafe SOTER ATTK file permissions",
+                ));
+            }
+            let mut pem = String::new();
+            file.read_to_string(&mut pem)?;
+            return parse_rsa_private_key(&pem).map(|_| pem).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "saved SOTER ATTK is invalid")
+            });
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+
+    let pem = openssl::rsa::Rsa::generate(2048)
+        .and_then(PKey::from_rsa)
+        .and_then(|key| key.private_key_to_pem_pkcs8())
+        .map_err(io::Error::other)?;
+    kmr_common::runtime::fs::atomic_replace_preserving_metadata(
+        &path,
+        &pem,
+        0o600,
+        owner,
+        metadata.gid(),
+    )?;
+    String::from_utf8(pem).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
 
 /// 按名取数据根里的文件路径。只认单层文件名（字母数字和 `. _ -`），`/`、`..` 一律拒。
 pub fn named_path(name: &str) -> Option<std::path::PathBuf> {
@@ -149,6 +247,83 @@ mod tests {
     use kmr_common::soter_store::Change;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_initialization_preserves_the_attk_and_ask_store() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        fs::create_dir(&data).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o770)).unwrap();
+        let owner = data.metadata().unwrap().uid();
+        let barrier = Barrier::new(2);
+        let pem = std::thread::scope(|scope| {
+            let load = || {
+                barrier.wait();
+                effective_attk_at(root.path(), owner).unwrap()
+            };
+            let first = scope.spawn(load);
+            let second = scope.spawn(load);
+            let pem = first.join().unwrap();
+            assert!(pem == second.join().unwrap());
+            pem
+        });
+        let fingerprint = |pem: &str| {
+            let public = parse_rsa_private_key(pem)
+                .unwrap()
+                .public_key_to_pem()
+                .unwrap();
+            hex::encode(openssl::sha::sha256(&public))
+        };
+        let store_path = root.path().join("asks.json");
+        let change = Change::PutAsk {
+            uid: 101,
+            pem: "saved ASK fixture".into(),
+            replace: false,
+        };
+        assert!(store::update(&store_path, &fingerprint(&pem), &change).unwrap());
+        let reloaded = effective_attk_at(root.path(), owner).unwrap();
+        assert!(reloaded == pem);
+        let ask = store::read_entry(
+            &store_path,
+            &fingerprint(&reloaded),
+            store::ASK_SECTION,
+            "101",
+        );
+        assert_eq!(ask.unwrap().as_deref(), Some("saved ASK fixture"));
+        let path = data.join("soter_local_attk.pem");
+        assert_eq!(path.metadata().unwrap().mode() & 0o7777, 0o600);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            effective_attk_at(root.path(), owner).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn imported_attk_takes_priority_and_invalid_saved_attk_is_preserved() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        fs::create_dir(&data).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o770)).unwrap();
+        let owner = data.metadata().unwrap().uid();
+        let path = data.join("soter_local_attk.pem");
+        fs::write(&path, "invalid saved PEM").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let imported = root.path().join(ATTK_STATE_NAME);
+        let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+        let pem = String::from_utf8(rsa.private_key_to_pem().unwrap()).unwrap();
+        let import = format!("cpu_id: fixture\n{pem}");
+        fs::write(&imported, &import).unwrap();
+        assert!(effective_attk_at(root.path(), owner).unwrap() == import);
+
+        fs::write(imported, [0xff]).unwrap();
+        assert_eq!(
+            effective_attk_at(root.path(), owner).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), "invalid saved PEM");
+    }
 
     #[test]
     fn concurrent_updates_keep_both_keys() {

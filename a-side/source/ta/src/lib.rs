@@ -39,7 +39,13 @@ use kmr_wire::{
 };
 use log::{debug, error, info, trace, warn};
 use std::{
-    boxed::Box, collections::BTreeMap, format, string::String, string::ToString, sync::Arc,
+    boxed::Box,
+    collections::BTreeMap,
+    format,
+    string::String,
+    string::ToString,
+    sync::Arc,
+    time::{Duration, Instant},
     vec::Vec,
 };
 
@@ -94,14 +100,6 @@ struct UseCount {
     key_id: KeyId,
     count: u64,
 }
-
-/// Last begin time for a key, used by `MIN_SECONDS_BETWEEN_OPS`.
-struct AccessTime {
-    key_id: KeyId,
-    at_ms: u64,
-}
-
-const MAX_RATE_LIMITED_KEYS: usize = 32;
 
 /// Attestation chain information.
 struct AttestationChainInfo {
@@ -190,8 +188,8 @@ pub struct KeyMintTa {
     /// Use counts for keys where this is tracked.
     use_count: [Option<UseCount>; MAX_USE_COUNTED_KEYS],
 
-    /// Last begin time for keys that declare `MIN_SECONDS_BETWEEN_OPS`.
-    access_time: [Option<AccessTime>; MAX_RATE_LIMITED_KEYS],
+    /// Unexpired monotonic deadlines for keys with `MIN_SECONDS_BETWEEN_OPS`.
+    access_deadlines: BTreeMap<KeyId, Instant>,
 
     /// Operation handle of the (single) in-flight operation that requires trusted user presence.
     presence_required_op: Option<OpHandle>,
@@ -359,7 +357,7 @@ impl KeyMintTa {
             // Work around Rust limitation that `vec![None; n]` doesn't work.
             operations: (0..max_operations).map(|_| None).collect(),
             use_count: Default::default(),
-            access_time: Default::default(),
+            access_deadlines: BTreeMap::new(),
             presence_required_op: None,
             shared_secret_params: None,
             hw_info,
@@ -615,44 +613,22 @@ impl KeyMintTa {
         }
     }
 
-    /// AOSP `KeymasterEnforcement::MinTimeBetweenOpsPassed`：没记录过就是通过。
-    fn min_time_between_ops_passed(&self, min_seconds: u32, key_id: &KeyId) -> bool {
-        let Some(now) = self.now_ms() else {
-            return true;
-        };
-        for entry in self.access_time.iter().flatten() {
-            if entry.key_id == *key_id {
-                return now >= entry.at_ms.saturating_add(u64::from(min_seconds) * 1000);
-            }
+    fn check_and_register_access(&mut self, key_id: KeyId, min_seconds: u32) -> Result<(), Error> {
+        let now = Instant::now();
+        if self
+            .access_deadlines
+            .get(&key_id)
+            .is_some_and(|deadline| *deadline > now)
+        {
+            return Err(km_err!(
+                KeyRateLimitExceeded,
+                "operations on this key are rate limited ({min_seconds}s)"
+            ));
         }
-        true
-    }
-
-    /// AOSP `KeymasterEnforcement::RegisterAccessTime`。
-    fn register_access_time(&mut self, key_id: KeyId) {
-        let Some(now) = self.now_ms() else {
-            return;
-        };
-        let mut free = None;
-        let mut oldest: Option<(usize, u64)> = None;
-        for (idx, entry) in self.access_time.iter().enumerate() {
-            match entry {
-                Some(e) if e.key_id == key_id => {
-                    self.access_time[idx] = Some(AccessTime { key_id, at_ms: now });
-                    return;
-                }
-                Some(e) => {
-                    if oldest.map(|(_, at)| e.at_ms < at).unwrap_or(true) {
-                        oldest = Some((idx, e.at_ms));
-                    }
-                }
-                None if free.is_none() => free = Some(idx),
-                None => {}
-            }
-        }
-        if let Some(idx) = free.or(oldest.map(|(idx, _)| idx)) {
-            self.access_time[idx] = Some(AccessTime { key_id, at_ms: now });
-        }
+        self.access_deadlines.retain(|_, deadline| *deadline > now);
+        self.access_deadlines
+            .insert(key_id, now + Duration::from_secs(u64::from(min_seconds)));
+        Ok(())
     }
 
     /// Configure the boot-specific root of trust info.
@@ -941,7 +917,7 @@ impl KeyMintTa {
                 Err(e) => op_error_rsp(AddRngEntropyRequest::CODE, e),
             },
             PerformOpReq::DeviceGenerateKey(req) => {
-                match self.generate_key(&req.key_params, req.attestation_key) {
+                match self.generate_key(req.key_params, req.attestation_key) {
                     Ok(ret) => {
                         op_ok_rsp(PerformOpRsp::DeviceGenerateKey(GenerateKeyResponse { ret }))
                     }
@@ -1008,7 +984,13 @@ impl KeyMintTa {
                 }
             }
             PerformOpReq::DeviceBegin(req) => {
-                match self.begin_operation(req.purpose, &req.key_blob, req.params, req.auth_token) {
+                match self.begin_operation(
+                    req.purpose,
+                    &req.key_blob,
+                    req.params,
+                    req.auth_token,
+                    None,
+                ) {
                     Ok(ret) => op_ok_rsp(PerformOpRsp::DeviceBegin(BeginResponse { ret })),
                     Err(e) => op_error_rsp(BeginRequest::CODE, e),
                 }

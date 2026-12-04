@@ -298,10 +298,9 @@ chmod 1777 "$DATA_ROOT/logs" 2>/dev/null
 # 服务端凭证等于每台新装设备都带一份明文本子。需要时在面板里填。
 if [ ! -f "$DATA_ROOT/config" ]; then
   cat > "$DATA_ROOT/config" <<'OMMEGA_CONF'
-url: http://110.40.170.96:10886
+url:
 token:
 device_id:
-tls_insecure: true
 remote: off
 debug_logging: 1
 OMMEGA_CONF
@@ -319,9 +318,9 @@ chmod 0644 "$DATA_ROOT/config" 2>/dev/null
 if [ -f "$DATA_ROOT/injector.toml" ]; then
   chmod 0644 "$DATA_ROOT/injector.toml" 2>/dev/null
 fi
-# ATTK、cpu_id、包名表是 app 域要读的。ASK 料库不走直读：host 里的 payload
+# cpu_id、包名表是 app 域要读的。ASK 料库不走直读：host 里的 payload
 # 通过 maintenance RPC 读，文件只给 keystore 写。
-for f in soter_attk.pem soter_cpu_id uid_packages foreground target.txt log_flag; do
+for f in soter_cpu_id uid_packages foreground target.txt log_flag; do
   [ -f "$DATA_ROOT/$f" ] && chmod 0644 "$DATA_ROOT/$f" 2>/dev/null
 done
 if [ -f "$DATA_ROOT/soter_asks.json" ]; then
@@ -340,6 +339,3 @@ for f in keybox_tee.xml keybox_strongbox.xml; do
   chmod 0644 "$DATA_ROOT/$f" 2>/dev/null
   chown keystore:keystore "$DATA_ROOT/$f" 2>/dev/null
 done
-# 数据根里不该有 Keymaster 数据库（真库在 keystore 目录）。只清空目录，
-# 万一哪天有东西落进去了也不至于把别人的库一锅端。
-[ -d "$DATA_ROOT/data" ] && rmdir "$DATA_ROOT/data" 2>/dev/null

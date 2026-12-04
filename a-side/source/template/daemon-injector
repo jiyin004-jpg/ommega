@@ -279,7 +279,7 @@ sync_soter_attk() {
   soter_attk_changed=0
   src=$(dirname "$CONF_PATH")/soter_attk.pem
 
-  # 源没了就回到 payload 里编进去的那把。数据根合并后 src 和 dst 是同一个文件，
+  # 源没了就回到设备保存的默认密钥。数据根合并后 src 和 dst 是同一个文件，
   # 拿 dst 存在与否判断没用（都没有）—— 只能看 stamp：它记着「上次生效的是外部那把」，
   # 还在就说明刚才被面板撤了，这一轮才算变化。
   if [ ! -f "$src" ]; then
@@ -287,10 +287,10 @@ sync_soter_attk() {
       rm -f "$CONF_DIR/soter_attk.stamp" 2>/dev/null
       rm -f "$SOTER_ATTK_DST" 2>/dev/null
       # ATTK 里带的 cpu_id 也得跟着没：那是「跟着这把 ATTK 走」的强制值，
-      # 回到内置之后应该重新用真机自己的号。
+      # 回到默认密钥后重新用本机自己的号。
       rm -f "$SOTER_CPU_FORCE_DST" 2>/dev/null
       soter_attk_changed=1
-      log "[injector-daemon] local soter attk removed; back to the built-in key"
+      log "[injector-daemon] local soter attk removed; back to the device key"
     fi
     return 0
   fi
@@ -313,9 +313,8 @@ sync_soter_attk() {
     fi
   fi
 
-  # 640 而不是 644：这是私钥。app 域的 payload 是 uid 1000，靠 system
-  # 组权限读得到，其他 app 就不行了。
-  chown 0:1000 "$SOTER_ATTK_DST" 2>/dev/null
+  # maintenance 和可直接访问该路径的 SOTER 宿主共用同一份私钥。
+  chown 1017:1000 "$SOTER_ATTK_DST" 2>/dev/null
   chmod 0640 "$SOTER_ATTK_DST" 2>/dev/null
   soter_attk_changed=1
   log "[injector-daemon] local soter ask loaded from $src"
@@ -544,9 +543,8 @@ restart_soter_host() {
   return 0
 }
 
-# 本地签名自检：给面板一个「加载就有的结论」—— 用当前生效的 ASK 签一段固定文本
-# 再验一遍。纯本地密码学（微秒级），**不碰网络也不碰 TEE**，所以不会挡任何签名
-# 路径。跑不动（超时/报错/找不到二进制）就当没结论，一声不吐；下次循环再试。
+# 本地签名自检：用当前生效的 ATTK 签一段固定文本再验一遍。默认密钥由本机
+# maintenance 服务加载，无需访问网络或 TEE。失败时下次循环再试。
 run_soter_selftest() {
   sog_bin=${TARGET_INJECTOR:-}
   [ -n "$sog_bin" ] || sog_bin=$(find_module_injector 2>/dev/null)
