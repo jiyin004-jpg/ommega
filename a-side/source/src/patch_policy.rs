@@ -252,7 +252,7 @@ pub fn pif_patchlevel() -> Option<String> {
     crate::pif_profile::load()
         .ok()
         .flatten()
-        .and_then(|loaded| loaded.patch_date().map(str::to_string))
+        .and_then(|loaded| loaded.patch_date())
 }
 /// 把最终值落进 `patch.state`。三行 + 来源，消费方只读这里。
 pub fn write_state(levels: &PatchLevels, source: PatchSource) -> std::io::Result<bool> {

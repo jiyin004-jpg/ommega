@@ -297,7 +297,10 @@ impl PropertyValues {
             incremental: property_string("incremental", &profile.incremental)?,
             build_type: property_string("build_type", &profile.build_type)?,
             tags: property_string("tags", &profile.tags)?,
-            security_patch: property_string("security_patch", &profile.security_patch)?,
+            security_patch: property_string(
+                "security_patch",
+                &pif_common::first_of_month(&profile.security_patch),
+            )?,
             api_level: property_string("api_level", &profile.initial_sdk_int().to_string())?,
         })
     }
@@ -1982,12 +1985,13 @@ mod tests {
                 .to_bytes(),
             b"google/panther_beta/panther:14/AP2A.240905.003/1234567:user/release-keys"
         );
+        // 日期抹成当月 1 号，和证书、系统属性一个形状。
         assert_eq!(
             values
                 .value_for(b"ro.vendor.build.security_patch")
                 .unwrap()
                 .to_bytes(),
-            b"2024-09-05"
+            b"2024-09-01"
         );
         assert_eq!(
             values

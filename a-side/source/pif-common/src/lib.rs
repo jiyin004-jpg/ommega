@@ -252,6 +252,43 @@ pub fn parse_catalog(contents: &[u8]) -> Result<Vec<DeviceEntry>, String> {
     Ok(entries)
 }
 
+/// 补丁日期统一成当月 1 号（安全补丁的惯例）。
+///
+/// PIF 的设备表给的是 `2026-11-05` 这种（Google 每月 5 号发），而我们证书和
+/// 系统属性那边的日一律是 01。进程内伪装必须跟着同一个值，不然 GMS 读属性
+/// 得到 05、证书是 01，一比就露。形状不对的输入原样返回，交给调用方校验。
+pub fn first_of_month(patch: &str) -> String {
+    let text = patch.trim();
+    let mut fields = text.split('-');
+    let (Some(year), Some(month)) = (fields.next(), fields.next()) else {
+        return text.to_string();
+    };
+    if year.len() != 4 || month.len() != 2 || !fields.next().map(|d| d.len() == 2).unwrap_or(true) {
+        return text.to_string();
+    }
+    if year.parse::<u32>().is_err() || month.parse::<u32>().is_err() {
+        return text.to_string();
+    }
+    format!("{year}-{month}-01")
+}
+
+#[cfg(test)]
+mod first_of_month_tests {
+    use super::first_of_month;
+
+    #[test]
+    fn day_is_forced_to_first() {
+        assert_eq!(first_of_month("2026-11-05"), "2026-11-01");
+        assert_eq!(first_of_month("2024-09-01"), "2024-09-01");
+    }
+
+    #[test]
+    fn odd_input_is_left_alone() {
+        assert_eq!(first_of_month("auto"), "auto");
+        assert_eq!(first_of_month("2026-11"), "2026-11");
+    }
+}
+
 pub fn validate_product(value: &str) -> Result<(), String> {
     validate_length_and_ascii("product", value)?;
     let mut bytes = value.bytes();

@@ -34,12 +34,13 @@ impl Loaded {
     ///
     /// `spoof_props` 关掉时返回 `None`：那种配置只伪装 Build 字段，属性里的安全
     /// 补丁还是真值，证书就不能擅自换成 PIF 的日期。
-    pub fn patch_date(&self) -> Option<&str> {
+    pub fn patch_date(&self) -> Option<String> {
         if !self.profile.spoof_props {
             return None;
         }
         let patch = self.profile.security_patch.trim();
-        (!patch.is_empty()).then_some(patch)
+        // 和设备属性、证书那边的形状对齐：日一律 01。
+        (!patch.is_empty()).then(|| pif_common::first_of_month(patch))
     }
 
     /// 状态展示用：开关是否算"已启用"（手机上的 PIF 页面照这个显示）。

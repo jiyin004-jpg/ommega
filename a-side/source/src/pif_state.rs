@@ -197,7 +197,7 @@ fn load_snapshot(base: &dyn Fn() -> PatchLevels, generation: u64) -> Result<PifS
         log::info!("PIF profile has property spoofing disabled; patch levels stay real");
         return Ok(disabled_snapshot(base(), generation));
     }
-    let security_patch = loaded.patch_date().map(str::to_string);
+    let security_patch = loaded.patch_date();
     if security_patch.is_none() {
         log::warn!("PIF profile security_patch is invalid; not overriding patch levels");
     }
