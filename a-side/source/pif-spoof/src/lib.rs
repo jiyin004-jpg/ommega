@@ -371,7 +371,8 @@ fn is_product_property(name: &[u8], field: &[u8]) -> bool {
         b"ro.odm.product.",
     ];
     PROPERTY_PREFIXES.iter().any(|prefix| {
-        let Some(rest) = name.strip_prefix(prefix) else {
+        // `*prefix` 而不是 `prefix`：后者会把泛型推成 `&[u8]`，那个 impl 是 nightly-only。
+        let Some(rest) = name.strip_prefix(*prefix) else {
             return false;
         };
         // 分区级同一字段的 `for_attestation` 变体（Android 14+）也要跟着改：
