@@ -1502,6 +1502,19 @@ fn sync_remote_identity() {
     let Ok(identity) = fs::read_to_string(REMOTE_IDENTITY) else {
         return;
     };
+    // 存档必需是「当前这台服务器、这个装置 ID、这次开机」写下的。配置换过或者
+    // 不是这次开机写的（比如服务器上根本没有 B、链是本地出的），旧值就不能再
+    // 往属性上刷 —— 直接丢掉，回退到伪装值或设备真值。
+    if let Err(reason) = remote_identity_is_current(&identity, &configured) {
+        log(&format!(
+            "remote identity: {reason}; dropping it and falling back to authored/real values"
+        ));
+        let _ = fs::remove_file(REMOTE_IDENTITY);
+        let _ = fs::remove_file(REMOTE_IDENTITY_APPLIED);
+        normalize_boot_patch();
+        lock_down_boot_state();
+        return;
+    }
     // 面板「伪装参数」里手写过身份就以面板为准。
     if fs::read_to_string(PROPS_CONF)
         .ok()
@@ -1584,6 +1597,60 @@ fn lock_down_boot_state() {
     set_prop("ro.boot.vbmeta.device_state", "locked");
     set_prop("ro.boot.flash.locked", "1");
     set_prop("ro.boot.verifiedbootstate", "green");
+}
+
+/// 存档是不是「当前这台服务器、这个装置 ID、这次开机」留下的。
+///
+/// 老版本存档没有这些标记，一律算过期：它可能来自另一台服务器，也可能是上一次
+/// 开机留下的，拿它刷属性就会出现「服务器上根本没有设备，属性却还是旧 B 的值」。
+fn remote_identity_is_current(identity: &str, configured: &str) -> Result<(), &'static str> {
+    let source_url = identity_value(identity, "source_url").ok_or("存档没有来源标记")?;
+    let source_device = identity_value(identity, "source_device_id").ok_or("存档没有来源标记")?;
+    let want_url = config_value(configured, "url").unwrap_or_default().trim();
+    let want_device = config_value(configured, "device_id")
+        .unwrap_or_default()
+        .trim();
+    if source_url.trim() != want_url {
+        return Err("服务器地址改过了");
+    }
+    if source_device.trim() != want_device {
+        return Err("跟随的装置 ID 改过了");
+    }
+    // 新鲜度：内核那次开机的标识能对上最好；没写或读不到就退到写入时间跟
+    // 开机时刻比（时钟刚校准时会误判一次，下一次出证又写回来）。
+    if let (Some(stored), Some(current)) = (identity_value(identity, "boot_id"), read_boot_id()) {
+        return if stored.trim() == current.trim() {
+            Ok(())
+        } else {
+            Err("不是这次开机写的")
+        };
+    }
+    let written = identity_value(identity, "written_at")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .ok_or("存档没有开机标记")?;
+    let boot = boot_epoch().ok_or("读不到开机时刻")?;
+    // 容差给时钟校正留空间，宁可多用一会也不能一开机就误删。
+    if written + 300 < boot {
+        return Err("不是这次开机写的");
+    }
+    Ok(())
+}
+
+/// 本次开机时刻（墙钟秒）。用 uptime 反推，不受时钟被改过的影响。
+fn boot_epoch() -> Option<u64> {
+    let uptime = fs::read_to_string("/proc/uptime").ok()?;
+    let secs: f64 = uptime.split_whitespace().next()?.parse().ok()?;
+    if !(0.0..1e9).contains(&secs) {
+        return None;
+    }
+    Some(unix_now().saturating_sub(secs as u64))
+}
+
+/// 本次开机的标识：内核每次开机换一个，拿它判断存档是不是这次写的。
+fn read_boot_id() -> Option<String> {
+    let text = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let text = text.trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 fn identity_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {

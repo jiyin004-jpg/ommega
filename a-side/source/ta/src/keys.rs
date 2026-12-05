@@ -1473,6 +1473,45 @@ fn remote_identity_text() -> Option<String> {
     Some(text)
 }
 
+/// 存档的来源标记：哪台服务器、哪个装置 ID、哪一次开机写的。
+///
+/// 根侧守护只认「当前配置 + 本次开机」写下的存档；配置换过，或者不是这次开机
+/// 写的，一律当作过期清掉。少了这几个标记，换服务器之后旧 B 的值还会一直被刷
+/// 到属性上。
+fn identity_source_marks() -> String {
+    const CONFIG: &str = "/data/misc/keystore/ommega/config";
+    const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
+    let mut out = String::new();
+    let config = std::fs::read_to_string(CONFIG).unwrap_or_default();
+    for (key, mark) in [("url", "source_url"), ("device_id", "source_device_id")] {
+        let value = config.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            (k.trim() == key).then(|| v.trim())
+        });
+        let Some(value) = value else { continue };
+        if value.is_empty() || value.contains('\n') {
+            continue;
+        }
+        out.push_str(mark);
+        out.push('=');
+        out.push_str(value);
+        out.push('\n');
+    }
+    if let Ok(text) = std::fs::read_to_string(BOOT_ID) {
+        let text = text.trim();
+        if !text.is_empty() && !text.contains('\n') {
+            out.push_str("boot_id=");
+            out.push_str(text);
+            out.push('\n');
+        }
+    }
+    // 拿不到开机标识的时候也要有个时间可判：根侧拿它和开机时刻比。
+    if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        out.push_str(&format!("written_at={}\n", now.as_secs()));
+    }
+    out
+}
+
 /// 把远端叶子里的设备身份写到 state 文件，内容没变就不重写。
 /// TA 只写文件，resetprop 和重启 zygote 由 root 侧 daemon 负责。
 fn persist_remote_identity(leaf_der: &[u8]) {
@@ -1526,6 +1565,7 @@ fn persist_remote_identity(leaf_der: &[u8]) {
     if let Some(patch) = identity.boot_patchlevel {
         out.push_str(&format!("boot_patchlevel={patch}\n"));
     }
+    out.push_str(&identity_source_marks());
     if out.is_empty() {
         return;
     }
