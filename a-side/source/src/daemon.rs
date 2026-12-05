@@ -325,11 +325,19 @@ fn idle_tick(last_sync: &mut std::time::Instant) {
 /// 基线抬到的正好是用户刚保存的那份，这次保存会被吞掉。
 fn watch_props_conf() {
     use std::sync::Mutex;
-    // `None` = 还没取过基线；`Some((内容, mtime))`。
-    static LAST: Mutex<Option<(Option<String>, Option<std::time::SystemTime>)>> = Mutex::new(None);
+    type Stamp = Option<std::time::SystemTime>;
+    /// props.conf 的内容、它的修改时间、PIF profile 的修改时间。
+    type Baseline = (Option<String>, Stamp, Stamp);
+    // `None` = 还没取过基线。
+    static LAST: Mutex<Option<Baseline>> = Mutex::new(None);
 
+    const PIF_PROFILE: &str = "/data/misc/keystore/ommega/data/pif_fingerprint.json";
     let current = fs::read_to_string(PROPS_CONF).ok();
     let mtime = fs::metadata(PROPS_CONF)
+        .and_then(|meta| meta.modified())
+        .ok();
+    // PIF 开关/机型变了也要重算：它优先级最高，面板保存不会碰 props.conf。
+    let pif_mtime = fs::metadata(PIF_PROFILE)
         .and_then(|meta| meta.modified())
         .ok();
     let mut guard = match LAST.lock() {
@@ -339,20 +347,25 @@ fn watch_props_conf() {
     match guard.as_ref() {
         None => {
             // 基线：开机时 normalize_all() 已经按当前内容算过一次。
-            *guard = Some((current, mtime));
+            *guard = Some((current, mtime, pif_mtime));
             return;
         }
-        Some((previous, previous_mtime)) => {
+        Some((previous, previous_mtime, previous_pif)) => {
             let rewritten = match (mtime, previous_mtime) {
                 (Some(now), Some(before)) => now > *before,
                 _ => false,
             };
-            if *previous == current && !rewritten {
+            let pif_rewritten = match (pif_mtime, previous_pif) {
+                (Some(now), Some(before)) => now > *before,
+                // 从无到有（刚启用 PIF）或刚删掉，都算变化。
+                (now, before) => now != *before,
+            };
+            if *previous == current && !rewritten && !pif_rewritten {
                 return;
             }
         }
     }
-    *guard = Some((current, mtime));
+    *guard = Some((current, mtime, pif_mtime));
     drop(guard);
 
     log("props.conf changed; recomputing patch values and restarting keymint");
@@ -1308,12 +1321,44 @@ fn normalize_identity_props() {
     }
 }
 
+/// PIF（内置补丁伪装）当前生效的补丁日期。
+///
+/// 读面板写的那份 profile，和 app 侧/TA 侧同一个文件同一个口径：只有属性伪装开着
+/// 才算数。它是三个补丁的最高优先级 —— PIF 开着就用它的值，关掉或没配置才往下
+/// 降到面板伪装参数、最后才是设备真值。
+fn pif_boot_patchlevel() -> Option<String> {
+    const PROFILE: &str = "/data/misc/keystore/ommega/data/pif_fingerprint.json";
+    let text = fs::read_to_string(PROFILE).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if value.get("spoof_props").and_then(|v| v.as_bool()) == Some(false) {
+        return None;
+    }
+    let patch = value.get("security_patch")?.as_str()?.trim().to_string();
+    clean_patchlevel(patch)
+}
+
+/// 人工指定的 boot 补丁：PIF 开着用 PIF 的，否则用面板伪装参数。
+///
+/// 两者都没有就是 `None`，让调用方继续降到 config.toml / AVB 真值。
+fn authored_boot_patch() -> Option<String> {
+    pif_boot_patchlevel().or_else(props_conf_explicit_boot_patch)
+}
+
 /// os / vendor 补丁清掉伪装后回 build.prop 的真值，每次归一都对一遍。
 fn normalize_patch_props() {
+    // PIF 开着时三个补丁都用它的日期，和证书、上报保持一套。
+    let pif = pif_boot_patchlevel();
     for prop in [
         "ro.build.version.security_patch",
         "ro.vendor.build.security_patch",
     ] {
+        if let Some(value) = pif.as_deref() {
+            if resetprop::read_string_property(prop).as_deref() != Some(value) {
+                set_prop(prop, value);
+                log(&format!("patch level: {prop} set to {value} (PIF)"));
+            }
+            continue;
+        }
         if props_conf_value(prop).is_some() {
             continue;
         }
@@ -1342,7 +1387,7 @@ fn normalize_patch_props() {
 ///      它是 boot 镜像的编译时间，跟安全补丁级别不是一回事，可能差好几个月。
 fn normalize_boot_patch() {
     let (value, source) = match resolve_boot_patch_source(
-        props_conf_explicit_boot_patch(),
+        authored_boot_patch(),
         declared_boot_patchlevel(),
         crate::plat::vbmeta::boot_image_patchlevel_date(),
         resetprop::read_string_property("ro.vendor.build.security_patch"),
@@ -1639,7 +1684,7 @@ fn sync_remote_identity() {
     //
     // 面板手填了就不再拿 B 的值覆盖：patch.state（出证用）记的是伪装值，
     // 两边谁最后跑谁赢，会造成证书和属性各说一套。
-    if props_conf_explicit_boot_patch().is_none() {
+    if authored_boot_patch().is_none() {
         if let Some(boot) = identity_value(&identity, "boot_patchlevel") {
             if boot.len() == 8 && boot.chars().all(|c| c.is_ascii_digit()) {
                 let (y, m, d) = (&boot[0..4], &boot[4..6], &boot[6..8]);
