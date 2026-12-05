@@ -1002,10 +1002,14 @@ impl RemoteRelay {
         // same lock again, and a hot reload waiting for the write lock would
         // deadlock with a nested read held on this thread.
         //
-        // The patch snapshot is installed under the config write lock together
-        // with the matching config, so while this read lock is held it is
-        // exactly the snapshot for this config.  In-memory read only: no file
-        // or property I/O on the attestation path.
+        // The patch snapshot is consistent with `cfg` by construction rather
+        // than by a generation check here: `apply_runtime_config_update`
+        // builds the snapshot from the candidate config and installs it while
+        // holding the config write lock, immediately before publishing that
+        // config.  So any reader holding this read lock observes a snapshot
+        // built from the config it just read — or a *newer* one if a second
+        // publish landed in between, which is still a consistent pair.
+        // In-memory read only: no file or property I/O on the attestation path.
         let (os_version, patch_levels) = {
             let cfg = config::config().read().ok();
             let cfg = cfg.as_deref();
@@ -1046,9 +1050,11 @@ impl RemoteRelay {
                 Value::from(i64::from(record_version)),
             );
         }
-        // Patch levels normally come from the low-frequency PIF/config cache
-        // (an in-memory read); the generation check above already replaced it
-        // with values computed from this request's config snapshot if needed.
+        // Patch levels come from the low-frequency cache: the PIF profile's
+        // date when PIF is enabled, otherwise the config-derived device values.
+        // Both are read straight from the in-memory snapshot installed under
+        // the config write lock (see above), so this path performs no file or
+        // property I/O.
         if let Some(patch) = patch_levels.os {
             ctx.insert("os_patch_level".to_string(), Value::from(patch));
         }
@@ -1207,7 +1213,16 @@ fn patch_property(env: &str, prop: &str) -> Option<String> {
         .or_else(|| crate::plat::resetprop::read_string_property(prop))
 }
 
-/// PIF's single date expanded to the three numeric patch levels.
+/// PIF's single `YYYY-MM-DD` date expanded to the three numeric patch levels.
+///
+/// The PIF profile carries one date, but attestation has three levels:
+/// `os_patch_level` is YYYYMM (tag 706), while `vendor_patch_level` (718) and
+/// `boot_patch_level` (719) are YYYYMMDD. All three must describe the same
+/// patch date, so one date yields `(YYYYMM, YYYYMMDD, YYYYMMDD)`.
+///
+/// This is the single expansion used by both the remote relay (`remote`) and
+/// the local TA (`keymaster::keymint_device`), so a device that mints one
+/// certificate locally and another through the relay reports identical dates.
 pub(crate) fn pif_patch_levels(patch: &str) -> Option<(u32, u32, u32)> {
     Some((
         patch_level_to_yyyymm(patch)?,
@@ -1221,9 +1236,10 @@ pub(crate) fn pif_patch_levels(patch: &str) -> Option<(u32, u32, u32)> {
 /// request.
 ///
 /// Callers pass the config snapshot they are working from rather than letting
-/// this read the live config: the low-frequency PIF cache and the request path
-/// both tag/compare `config::generation()`, so levels and the fields derived
-/// from the same config are always from the same version.
+/// this read the live config.  The PIF cache builds this once per config
+/// publish (under the config write lock) and stores the result in the snapshot,
+/// so the request path reads those numbers from memory instead of hitting
+/// properties here.
 pub(crate) fn current_patch_levels_for_config(
     cfg: &config::Config,
 ) -> (Option<u32>, Option<u32>, Option<u32>) {

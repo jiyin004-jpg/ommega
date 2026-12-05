@@ -1541,18 +1541,21 @@ pub fn localize_auth_token_for_ommega(auth_token: &HardwareAuthToken) -> Result<
 }
 
 /// PIF patch levels used only inside generated attestation certificates.
+///
+/// Returns `None` when PIF is disabled so the TA keeps the device's real
+/// `hal_info`/`boot_info` levels. The date is expanded by the same helper the
+/// remote relay path uses (`remote::pif_patch_levels`), so local and remote
+/// certificates agree on the PIF date.
 fn pif_attestation_patchlevels_from(
     snapshot: &crate::pif_state::PifSnapshot,
 ) -> Option<(u32, u32, u32)> {
     if !snapshot.enabled {
         return None;
     }
-    let patch = snapshot.security_patch.as_deref()?;
-    Some((
-        extract_truncated_patchlevel(patch).ok()?,
-        extract_patchlevel(patch).ok()?,
-        extract_boot_patchlevel(patch).ok()?,
-    ))
+    snapshot
+        .security_patch
+        .as_deref()
+        .and_then(crate::remote::pif_patch_levels)
 }
 
 fn pif_attestation_patchlevels() -> Option<(u32, u32, u32)> {
@@ -1799,6 +1802,23 @@ mod tests {
         assert_eq!(
             pif_attestation_patchlevels_from(&snapshot(true, None)),
             None
+        );
+    }
+
+    /// The local TA and the remote relay must report the same three patch levels
+    /// for the same PIF date, otherwise one certificate would contradict the
+    /// other for the same device. Both now share `remote::pif_patch_levels`.
+    #[test]
+    fn pif_patch_levels_match_the_remote_relay_expansion() {
+        let snapshot = crate::pif_state::PifSnapshot {
+            enabled: true,
+            security_patch: Some("2026-08-05".to_string()),
+            patch_levels: crate::pif_state::PatchLevels::default(),
+            generation: 0,
+        };
+        assert_eq!(
+            pif_attestation_patchlevels_from(&snapshot),
+            crate::remote::pif_patch_levels("2026-08-05")
         );
     }
 
