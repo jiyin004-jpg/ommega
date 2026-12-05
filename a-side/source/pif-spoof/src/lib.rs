@@ -2,7 +2,6 @@ use std::{
     ffi::{CStr, CString},
     fs,
     io::{Read, Write},
-    mem::{align_of, size_of},
     ptr,
     sync::{
         Mutex, OnceLock,
@@ -10,6 +9,9 @@ use std::{
     },
     time::Duration,
 };
+// `align_of`/`size_of` are only read by the aarch64 instruction decoder.
+#[cfg(target_arch = "aarch64")]
+use std::mem::{align_of, size_of};
 
 use jni::{
     JNIEnv,
@@ -43,8 +45,14 @@ const PROPERTY_VALUE_MAX: usize = 92;
 // AOSP prop_info's legacy value for read-only properties that exceed PROP_VALUE_MAX.
 const LONG_LEGACY_ERROR: &CStr = c"Must use __system_property_read_callback() to read";
 const BOARD_FIRST_API_LEVEL: &CStr = c"32";
+// The inline property-callback patch decodes and rewrites AArch64 instructions,
+// so its constants and helper state only exist on aarch64.  Other ABIs fall
+// back to PLT hooks (see `install_inline_property_hook`).
+#[cfg(target_arch = "aarch64")]
 const MAX_CALLBACK_WRAPPER_INSTRUCTIONS: usize = 16;
+#[cfg(target_arch = "aarch64")]
 const INLINE_PATCH_BYTES: usize = 24;
+#[cfg(target_arch = "aarch64")]
 const MAX_DISPATCH_SPAN: usize = 32 * 1024 * 1024;
 
 // The bionic callback API is intentionally kept private here.  The type is
@@ -68,6 +76,8 @@ type PropertyReadLegacy = unsafe extern "C" fn(
     name: *mut c_char,
     value: *mut c_char,
 ) -> libc::c_int;
+// Only `property_read_inline_hook` (aarch64) calls through this private ABI.
+#[cfg(target_arch = "aarch64")]
 type SystemPropertiesReadCallback = unsafe extern "C" fn(
     system_properties: *const c_void,
     property: *const c_void,
@@ -78,9 +88,13 @@ type SystemPropertiesReadCallback = unsafe extern "C" fn(
 static ORIGINAL_PLT_PROPERTY_READ: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ORIGINAL_PLT_PROPERTY_GET: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ORIGINAL_PLT_PROPERTY_READ_LEGACY: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+// Populated and consumed only by the aarch64 inline hook.
+#[cfg(target_arch = "aarch64")]
 static SYSTEM_PROPERTIES_INSTANCE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+#[cfg(target_arch = "aarch64")]
 static SYSTEM_PROPERTIES_READ_CALLBACK: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static PROPERTY_SPOOF: OnceLock<PropertyValues> = OnceLock::new();
+#[cfg(target_arch = "aarch64")]
 static INLINE_PROPERTY_READ_HOOKED: OnceLock<()> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +184,9 @@ impl ZygiskModule for PifSpoofModule {
                     "PIF property table initialization failed: {error}"
                 ));
             });
+            // Only the aarch64 private-property-area path assigns to this; on
+            // other ABIs it stays `false` and the PLT/inline hooks below run.
+            #[allow(unused_mut)]
             let mut private_properties = false;
             #[cfg(target_arch = "aarch64")]
             if let Some(values) = PROPERTY_SPOOF.get() {
@@ -594,6 +611,11 @@ fn resolve_symbol_address(symbol: &CStr) -> Option<*mut c_void> {
     (!address.is_null()).then_some(address)
 }
 
+// The inline property-callback decoder and patch machinery below is AArch64
+// only: it interprets AArch64 instructions and rewrites libc text.  Other ABIs
+// use PLT hooks instead, so these items are compiled out entirely there — which
+// also keeps `-D warnings` (unused items) clean on non-aarch64 builds.
+#[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RegisterValue {
     Unknown,
@@ -601,6 +623,7 @@ enum RegisterValue {
     Address(usize),
 }
 
+#[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PropertyReadDispatch {
     instance: usize,
@@ -608,6 +631,7 @@ struct PropertyReadDispatch {
     wrapper_bytes: usize,
 }
 
+#[cfg(target_arch = "aarch64")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MemoryMapping {
     start: usize,
@@ -621,6 +645,7 @@ struct MemoryMapping {
     mte: bool,
 }
 
+#[cfg(target_arch = "aarch64")]
 impl MemoryMapping {
     fn contains(&self, address: usize, length: usize) -> bool {
         address >= self.start
@@ -642,6 +667,7 @@ impl MemoryMapping {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 fn decode_property_read_dispatch(
     instructions: &[u32],
     base_address: usize,
@@ -706,6 +732,7 @@ fn decode_property_read_dispatch(
     Err("property callback wrapper has no recognized tail branch".to_string())
 }
 
+#[cfg(target_arch = "aarch64")]
 fn is_ignored_wrapper_instruction(instruction: u32) -> bool {
     matches!(
         instruction,
@@ -717,6 +744,7 @@ fn is_ignored_wrapper_instruction(instruction: u32) -> bool {
     )
 }
 
+#[cfg(target_arch = "aarch64")]
 fn decode_move_register(instruction: u32) -> Option<(usize, usize)> {
     if instruction & 0xffe0_ffe0 != 0xaa00_03e0 {
         return None;
@@ -726,6 +754,7 @@ fn decode_move_register(instruction: u32) -> Option<(usize, usize)> {
     (destination < 31 && source < 31).then_some((destination, source))
 }
 
+#[cfg(target_arch = "aarch64")]
 fn decode_add_immediate(instruction: u32) -> Option<(usize, usize, usize)> {
     if instruction & 0xff80_0000 != 0x9100_0000 {
         return None;
@@ -742,6 +771,7 @@ fn decode_add_immediate(instruction: u32) -> Option<(usize, usize, usize)> {
         .map(|immediate| (destination, source, immediate))
 }
 
+#[cfg(target_arch = "aarch64")]
 fn decode_adr(instruction: u32, pc: usize) -> Option<(usize, usize)> {
     let opcode = instruction & 0x9f00_0000;
     if opcode != 0x1000_0000 && opcode != 0x9000_0000 {
@@ -761,6 +791,7 @@ fn decode_adr(instruction: u32, pc: usize) -> Option<(usize, usize)> {
     add_signed(base, offset).map(|address| (destination, address))
 }
 
+#[cfg(target_arch = "aarch64")]
 fn decode_unconditional_branch(instruction: u32, pc: usize) -> Option<usize> {
     if instruction & 0xfc00_0000 != 0x1400_0000 {
         return None;
@@ -769,10 +800,12 @@ fn decode_unconditional_branch(instruction: u32, pc: usize) -> Option<usize> {
     add_signed(pc, immediate)
 }
 
+#[cfg(target_arch = "aarch64")]
 fn sign_extend(value: u64, bits: u32) -> i64 {
     ((value << (64 - bits)) as i64) >> (64 - bits)
 }
 
+#[cfg(target_arch = "aarch64")]
 fn add_signed(base: usize, offset: i64) -> Option<usize> {
     if offset >= 0 {
         base.checked_add(offset as usize)
@@ -781,6 +814,7 @@ fn add_signed(base: usize, offset: i64) -> Option<usize> {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 fn parse_smaps_mappings(contents: &str) -> Vec<MemoryMapping> {
     let mut mappings = Vec::new();
     let mut current = None;
@@ -806,6 +840,7 @@ fn parse_smaps_mappings(contents: &str) -> Vec<MemoryMapping> {
     mappings
 }
 
+#[cfg(target_arch = "aarch64")]
 fn parse_memory_mapping_header(line: &str) -> Option<MemoryMapping> {
     let mut fields = line.split_whitespace();
     let (start, end) = fields.next()?.split_once('-')?;
@@ -846,6 +881,7 @@ fn parse_memory_mapping_header(line: &str) -> Option<MemoryMapping> {
     })
 }
 
+#[cfg(target_arch = "aarch64")]
 fn mapping_containing(
     mappings: &[MemoryMapping],
     address: usize,
@@ -950,6 +986,7 @@ fn resolve_property_read_dispatch(
     Ok((dispatch, target_mapping.clone()))
 }
 
+#[cfg(target_arch = "aarch64")]
 fn is_call_compatible_landing_pad(instruction: u32) -> bool {
     matches!(
         instruction,
@@ -960,6 +997,7 @@ fn is_call_compatible_landing_pad(instruction: u32) -> bool {
     )
 }
 
+#[cfg(target_arch = "aarch64")]
 fn patch_page_range(address: usize, length: usize, page_size: usize) -> Option<(usize, usize)> {
     if length == 0 || !page_size.is_power_of_two() {
         return None;
@@ -1236,6 +1274,7 @@ unsafe extern "C" fn property_read_plt_hook(
     );
 }
 
+#[cfg(target_arch = "aarch64")]
 unsafe extern "C" fn property_read_inline_hook(
     property: *const c_void,
     callback: Option<PropertyCallback>,
@@ -2058,6 +2097,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn decodes_android_15_property_callback_wrapper() {
         let instructions = [
@@ -2079,6 +2119,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn decodes_bti_and_adrp_property_callback_wrapper() {
         // The instruction PC is in a different 4 KiB subpage of its 16 KiB
@@ -2106,6 +2147,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn rejects_unknown_or_incorrect_callback_wrappers() {
         let base = 0x2000usize;
@@ -2135,6 +2177,7 @@ mod tests {
         assert!(decode_property_read_dispatch(&call, base).is_err());
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn parses_smaps_security_flags_and_permissions() {
         let mappings = parse_smaps_mappings(concat!(
@@ -2161,6 +2204,7 @@ mod tests {
         assert!(mapping_containing(&mappings, 0x3ff0, 0x11).is_none());
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn computes_4k_and_16k_patch_page_ranges() {
         assert_eq!(patch_page_range(0x1ff0, 24, 4096), Some((0x1000, 0x2000)));
@@ -2177,6 +2221,7 @@ mod tests {
         assert!(patch_page_range(0x1000, 24, 6000).is_none());
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn recognizes_only_call_compatible_bti_landings() {
         for instruction in [0xd503_245f, 0xd503_24df, 0xd503_233f, 0xd503_237f] {
@@ -2236,6 +2281,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn encode_adr(destination: u32, pc: usize, target: usize) -> u32 {
         let delta = target as i64 - pc as i64;
         assert!((-(1 << 20)..(1 << 20)).contains(&delta));
@@ -2246,6 +2292,7 @@ mod tests {
             | destination
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn encode_adrp(destination: u32, pc: usize, target: usize) -> u32 {
         let pc_page = pc & !0xfff;
         let target_page = target & !0xfff;
@@ -2258,11 +2305,13 @@ mod tests {
             | destination
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn encode_add_immediate(destination: u32, source: u32, immediate: usize) -> u32 {
         assert!(immediate < 4096);
         0x9100_0000 | ((immediate as u32) << 10) | (source << 5) | destination
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn encode_branch(pc: usize, target: usize) -> u32 {
         let delta = target as i64 - pc as i64;
         assert_eq!(delta % 4, 0);

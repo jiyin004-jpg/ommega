@@ -55,6 +55,10 @@ jobs:
           if [ -n "${{ matrix.target }}" ]; then
             rustup target add "${{ matrix.target }}"
           fi
+          # a-side 的 PIF 载荷按 x86_64 也打一份，单独一步 clippy 会用它。
+          if [ "${{ matrix.name }}" = "a-side" ]; then
+            rustup target add x86_64-linux-android
+          fi
 
       # a-side 的 build.rs 用 prost 把 proto/storage.proto 编译成 Rust 代码，
       # 得有 protoc 在手边（prost-build 0.11 起不再自带）。
@@ -112,6 +116,17 @@ jobs:
           else
             cargo clippy --workspace --all-targets -- -D warnings
           fi
+
+      # PIF 的 Zygisk 载荷按两个 ABI 打包（arm64-v8a / x86_64），但上面的
+      # matrix 每个 crate 只编一个目标，x86_64 的「aarch64 专属项在别的架构上
+      # 变成死代码」这类问题不会被发现。这里把另一个 ABI 也按 -D warnings 过一遍。
+      - name: clippy (PIF 载荷，另一个 ABI)
+        if: matrix.name == 'a-side'
+        working-directory: ${{ matrix.ws }}
+        run: |
+          set -euo pipefail
+          cargo clippy -p pif-spoof -p pif-common --target x86_64-linux-android \
+            --all-targets -- -D warnings
 
       # 必须排在 clippy 后面：a-side 的 build.rs 会把 proto/storage.proto 生成到
       # src/proto/，而那里被 src/.gitignore 排除、不进仓库 —— rustfmt 解析
