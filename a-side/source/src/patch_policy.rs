@@ -102,10 +102,11 @@ pub struct Candidates {
 pub fn resolve(c: &Candidates) -> (PatchLevels, PatchSource) {
     if let Some(pif) = c.pif.as_deref().and_then(clean) {
         // PIF 一档管三个补丁：证书、属性、上报必须同一套日期。
+        // 日一律抹成 01（见 `normalize_*`），和下面几档口径一致。
         let levels = PatchLevels {
-            os: Some(pif.clone()),
-            vendor: Some(pif.clone()),
-            boot: Some(pif),
+            os: normalize_os(&pif),
+            vendor: normalize_day(&pif),
+            boot: normalize_day(&pif),
         };
         return (levels, PatchSource::Pif);
     }
@@ -133,6 +134,10 @@ pub fn resolve(c: &Candidates) -> (PatchLevels, PatchSource) {
     let (os, os_source) = pick(&c.authored_os, &c.declared_os, &c.truth_os);
     let (vendor, vendor_source) = pick(&c.authored_vendor, &c.declared_vendor, &c.truth_vendor);
     let (boot, boot_source) = pick(&c.authored_boot, &c.declared_boot, &c.truth_boot);
+    // 统一形状：os 只到月（tag 706 本来就是 YYYYMM），vendor/boot 的日固定 01。
+    let os = os.and_then(|value| normalize_os(&value));
+    let vendor = vendor.and_then(|value| normalize_day(&value));
+    let boot = boot.and_then(|value| normalize_day(&value));
     let source = [os_source, vendor_source, boot_source]
         .into_iter()
         .max_by_key(|s| s.rank())
@@ -160,6 +165,48 @@ fn clean(value: &str) -> Option<String> {
         _ => false,
     };
     shaped.then(|| text.to_string())
+}
+
+/// 补丁日期拆成 (年, 月, 日)；输入支持 `YYYY-MM-DD`、`YYYYMMDD`、`YYYY-MM`。
+fn parts(value: &str) -> Option<(u32, u32, u32)> {
+    let text = value.trim();
+    if !text.contains('-') {
+        if text.len() != 8 {
+            return None;
+        }
+        return Some((
+            text[0..4].parse().ok()?,
+            text[4..6].parse().ok()?,
+            text[6..8].parse().ok()?,
+        ));
+    }
+    let mut fields = text.split('-');
+    let year: u32 = fields.next()?.parse().ok()?;
+    let month: u32 = fields.next()?.parse().ok()?;
+    let day: u32 = fields.next().and_then(|d| d.parse().ok()).unwrap_or(1);
+    if fields.next().is_some() {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+/// 补丁日期统一成 `YYYY-MM-01`：日一律取 01（安全补丁的惯例）。
+///
+/// 出证时按 tag 各自截断：706 只要 `YYYYMM`，718/719 用 `YYYYMMDD`；属性那边
+/// 保持完整的 `YYYY-MM-DD`，和 ROM 里的写法一致。
+fn normalize_os(value: &str) -> Option<String> {
+    let (year, month, _) = parts(value)?;
+    (1..=12)
+        .contains(&month)
+        .then(|| format!("{year:04}-{month:02}-01"))
+}
+
+/// 同 `normalize_os`，用于厂商/启动补丁（718/719）。
+fn normalize_day(value: &str) -> Option<String> {
+    let (year, month, _) = parts(value)?;
+    (1..=12)
+        .contains(&month)
+        .then(|| format!("{year:04}-{month:02}-01"))
 }
 
 /// 采集 daemon 侧的全部候选值（读文件、读属性、读 AVB）。
@@ -334,6 +381,18 @@ mod tests {
         assert_eq!(levels.vendor.as_deref(), Some("2026-04-01"));
         assert_eq!(levels.os.as_deref(), Some("2026-02-01"));
         assert_eq!(source, PatchSource::Authored);
+    }
+
+    #[test]
+    fn patch_days_are_normalized_to_first() {
+        let mut candidates = c(None);
+        candidates.authored_boot = Some("2026-09-15".into());
+        candidates.truth_vendor = Some("2026-08-07".into());
+        candidates.truth_os = Some("2026-07-23".into());
+        let (levels, _) = resolve(&candidates);
+        assert_eq!(levels.boot.as_deref(), Some("2026-09-01"));
+        assert_eq!(levels.vendor.as_deref(), Some("2026-08-01"));
+        assert_eq!(levels.os.as_deref(), Some("2026-07-01"));
     }
 
     #[test]
