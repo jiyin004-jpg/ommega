@@ -310,7 +310,43 @@ fn idle_tick(last_sync: &mut std::time::Instant) {
         *last_sync = std::time::Instant::now();
         sync_remote_identity();
     }
+    watch_props_conf();
     sleep(TICK);
+}
+
+/// props.conf（面板「伪装参数」）变化后就重算 boot 补丁并重启 keymint。
+///
+/// 面板保存只写 props.conf，不会即时改运行时；以前必须手动重启守护才生效。
+/// 这里按内容轮询（1 秒一拍，一次读文件，开销可忽略），发现内容变了就
+/// `normalize_boot_patch()` 重算 patch.state + 属性，再落 `restart.keymint`
+/// 让 keymint 带着新值重起。比较内容而不是 mtime：面板保存同名值也会刷新
+/// mtime，那种情况不该白重启一次。
+fn watch_props_conf() {
+    use std::sync::Mutex;
+    // `None` = 还没取过基线；`Some(x)` = 上一次看到的内容（文件不存在时是 Some(None)）。
+    static LAST: Mutex<Option<Option<String>>> = Mutex::new(None);
+
+    let current = fs::read_to_string(PROPS_CONF).ok();
+    let mut guard = match LAST.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    match guard.as_ref() {
+        None => {
+            // 基线：开机时 normalize_all() 已经按当前内容算过一次。
+            *guard = Some(current);
+            return;
+        }
+        Some(previous) if *previous == current => return,
+        Some(_) => {}
+    }
+    *guard = Some(current);
+    drop(guard);
+
+    log("props.conf changed; recomputing boot patch and restarting keymint");
+    normalize_boot_patch();
+    // 让主循环那一拍看到重启请求：会 kill 掉旧 keymint，下一轮带着新 patch.state 重拉。
+    let _ = fs::write(RESTART_FILE, b"");
 }
 
 /// 独立 HAL 在启动阶段反复失败时，两次尝试中间最长停多久。
@@ -1063,20 +1099,82 @@ fn spawn_script(role: &str, script: &str, args: &[&str]) -> std::io::Result<Chil
 /// 把出证要用的几个属性写进 `run/keymint.env`，HAL 启动时自己读。
 /// 不走环境变量：`/proc/<pid>/environ` root 一句 `tr` 就能看，里面的
 /// `OMMEGA_BOOT_HASH` 这类名字等于把菜单贴在门上。
+///
+/// boot 补丁这一项**不与属性同源**：`ro.boot.*` 落在 bootloader_prop 属性区，
+/// init 随时可能把它刷回 bootloader 上报的原始值（实测写进去后会被打回）。
+/// 本地 TA 读的是 `patch.state`，远程出证要跟它一致，所以这里也以 patch.state
+/// 为准；属性只在读不到状态文件时才退回。
+///
+/// 同一个 `OMMEGA_*` 名字只保留一条（`KEYMINT_ENV` 里 boot 有两个候选属性，
+/// 都映射到 `OMMEGA_PATCH_BOOT`）。
 fn write_env_file(_target: &Path) {
-    let mut text = String::new();
+    let patch_state_boot = read_patch_state_boot();
+    let mut props: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
     for name in KEYMINT_ENV {
         if let Some(value) = resetprop::read_string_property(name) {
-            text.push_str(env_name_for(name));
-            text.push('=');
-            text.push_str(&value);
-            text.push('\n');
+            props.insert(name, value);
         }
     }
+    let text = build_env_text(patch_state_boot, &props);
     let path = format!("{RUN_DIR}/keymint.env");
     if fs::write(&path, text).is_ok() {
         let _ = fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
     }
+}
+
+/// 组装 `keymint.env` 的正文（纯函数，便于单测）。
+///
+/// boot 补丁以 `patch_state_boot` 为准；它缺失时才用属性里的值。同名只保留
+/// 一条（`KEYMINT_ENV` 里 boot 有两个候选属性，都映射到 `OMMEGA_PATCH_BOOT`）。
+fn build_env_text(
+    patch_state_boot: Option<String>,
+    props: &std::collections::HashMap<&str, String>,
+) -> String {
+    fn upsert(entries: &mut Vec<(&'static str, String)>, name: &'static str, value: String) {
+        match entries.iter_mut().find(|(existing, _)| *existing == name) {
+            Some(slot) => slot.1 = value,
+            None => entries.push((name, value)),
+        }
+    }
+
+    let mut entries: Vec<(&'static str, String)> = Vec::new();
+    for name in KEYMINT_ENV {
+        let env_name = env_name_for(name);
+        if env_name == "OMMEGA_PATCH_BOOT" {
+            if let Some(value) = patch_state_boot.as_deref() {
+                upsert(&mut entries, env_name, value.to_string());
+                continue;
+            }
+        }
+        if let Some(value) = props.get(name) {
+            upsert(&mut entries, env_name, value.clone());
+        }
+    }
+    if let Some(value) = patch_state_boot {
+        if !entries.iter().any(|(name, _)| *name == "OMMEGA_PATCH_BOOT") {
+            entries.push(("OMMEGA_PATCH_BOOT", value));
+        }
+    }
+
+    let mut text = String::new();
+    for (name, value) in entries {
+        text.push_str(name);
+        text.push('=');
+        text.push_str(&value);
+        text.push('\n');
+    }
+    text
+}
+
+/// 读 `/data/misc/keystore/ommega/patch.state` 里 daemon 算好的 boot 补丁值。
+fn read_patch_state_boot() -> Option<String> {
+    let text = fs::read_to_string("/data/misc/keystore/ommega/patch.state").ok()?;
+    text.lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "boot_patchlevel").then(|| value.trim().to_string())
+        })
+        .filter(|value| !value.is_empty())
 }
 
 fn env_name_for(prop: &str) -> &'static str {
@@ -1197,34 +1295,32 @@ fn normalize_patch_props() {
     }
 }
 
-/// 开机把三个 boot 补丁属性变体统一到 boot 分区的真值上。
+/// 开机把三个 boot 补丁属性变体统一到同一个来源上。
+///
+/// 优先级与出证路径（`plat::vbmeta::resolve_patch_levels`）保持一致：
+///   1. props.conf（面板「伪装参数」手填的）
+///   2. config.toml `[trust] boot_patchlevel` 的显式值
+///   3. boot 分区内嵌 vbmeta 里的补丁日期（真值，随 OTA 更新）
+///   4. vendor 的补丁日期（AVB 读不到时退它，跟出证侧兜底一致）
+///   5. `ro.bootimage.build.date.utc` 换算出来的编译日期 —— **只作最后兜底**：
+///      它是 boot 镜像的编译时间，跟安全补丁级别不是一回事，可能差好几个月。
 fn normalize_boot_patch() {
-    // 优先级：props.conf 里的伪装 > config.toml 的显式值 > boot 分区真值。
-    // 有伪装时要把三个变体都刷成伪装值，面板保存时那次 resetprop 不一定每条都写成。
-    let (value, source) = match props_conf_explicit_boot_patch() {
-        Some(value) => (value, "props.conf"),
-        None => match declared_boot_patchlevel() {
-            Some(value) => (value, "config.toml"),
-            None => match crate::plat::vbmeta::boot_image_patchlevel_date() {
-                Ok(value) => (value, "boot image"),
-                Err(error) => {
-                    // AVB 读不到就退 vendor，跟出链侧的兜底一致；bootloader 那份
-                    // boot 属性不随 OTA 更新，不作为来源。
-                    match resetprop::read_string_property("ro.vendor.build.security_patch") {
-                        Some(v) if !v.trim().is_empty() => (v.trim().to_string(), "vendor"),
-                        _ => {
-                            log(&format!(
-                                "boot patch: cannot read boot image metadata: {error:#}"
-                            ));
-                            return;
-                        }
-                    }
-                }
-            },
-        },
+    let (value, source) = match resolve_boot_patch_source(
+        props_conf_explicit_boot_patch(),
+        declared_boot_patchlevel(),
+        crate::plat::vbmeta::boot_image_patchlevel_date(),
+        resetprop::read_string_property("ro.vendor.build.security_patch"),
+        crate::plat::vbmeta::bootimage_date_patchlevel(),
+    ) {
+        Some(resolved) => resolved,
+        None => {
+            log("boot patch: no source available (props.conf/config.toml/AVB/vendor/build date all failed)");
+            return;
+        }
     };
     write_patch_state(&value, source);
     let mut changed = false;
+    let mut stuck = Vec::new();
     for prop in BOOT_PATCH_PROPS {
         if resetprop::read_string_property(prop).as_deref() == Some(value.as_str()) {
             continue;
@@ -1232,10 +1328,56 @@ fn normalize_boot_patch() {
         if set_prop(prop, &value) {
             changed = true;
         }
+        // 回读确认。`ro.boot.*` 落在 bootloader_prop 属性区，init 的属性服务
+        // 可能把值刷回 bootloader 上报的原始值；写不进去必须留痕，否则属性
+        // 和证书会悄悄分叉。
+        if resetprop::read_string_property(prop).as_deref() != Some(value.as_str()) {
+            stuck.push(*prop);
+        }
     }
     if changed {
         log(&format!("boot patch: properties set to {value} ({source})"));
     }
+    if !stuck.is_empty() {
+        log(&format!(
+            "boot patch: {value} ({source}) did not stick for [{}]; readers must use patch.state, not the property",
+            stuck.join(", ")
+        ));
+    }
+}
+
+/// boot 补丁的取值来源决策（纯函数，便于单测）。
+///
+/// 顺序与出证路径一致：props.conf → config.toml → boot 分区 AVB 真值 →
+/// vendor → `ro.bootimage.build.date.utc` 编译日期（仅最后兜底）。
+fn resolve_boot_patch_source(
+    props_conf: Option<String>,
+    declared: Option<String>,
+    boot_image: Result<String, String>,
+    vendor: Option<String>,
+    bootimage_date: Option<String>,
+) -> Option<(String, &'static str)> {
+    if let Some(value) = props_conf {
+        return Some((value, "props.conf"));
+    }
+    if let Some(value) = declared {
+        return Some((value, "config.toml"));
+    }
+    match boot_image {
+        Ok(value) => return Some((value, "boot image")),
+        Err(error) => {
+            log(&format!(
+                "boot patch: cannot read boot image metadata: {error:#}"
+            ));
+        }
+    }
+    if let Some(value) = vendor
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        return Some((value, "vendor"));
+    }
+    bootimage_date.map(|value| (value, "bootimage build date"))
 }
 
 /// props.conf 里手写的 boot 补丁（伪装参数那页）。三个变体任一有值即算。
@@ -1519,6 +1661,95 @@ mod tests {
         assert_eq!(epoch_from_ymd("1970", "01", "01"), Some(0));
         assert_eq!(epoch_from_ymd("2025", "08", "01"), Some(1_754_006_400));
         assert_eq!(epoch_from_ymd("2025", "13", "01"), None);
+    }
+
+    #[test]
+    fn boot_patch_prefers_authored_value_over_bootloader_facts() {
+        // 伪装参数填了 9 月，优先级最高，压过 AVB/vendor/编译日期。
+        assert_eq!(
+            resolve_boot_patch_source(
+                Some("2026-09-01".into()),
+                Some("2026-07-01".into()),
+                Ok("2026-06-01".into()),
+                Some("2026-05-01".into()),
+                Some("2026-04-01".into()),
+            ),
+            Some(("2026-09-01".to_string(), "props.conf"))
+        );
+        // 没有 props.conf 时用 config.toml。
+        assert_eq!(
+            resolve_boot_patch_source(
+                None,
+                Some("2026-07-01".into()),
+                Ok("2026-06-01".into()),
+                Some("2026-05-01".into()),
+                Some("2026-04-01".into()),
+            ),
+            Some(("2026-07-01".to_string(), "config.toml"))
+        );
+    }
+
+    #[test]
+    fn boot_patch_uses_build_date_only_as_last_resort() {
+        // 有 AVB 真值：绝不用编译日期。
+        assert_eq!(
+            resolve_boot_patch_source(
+                None,
+                None,
+                Ok("2026-06-01".into()),
+                Some("2026-05-01".into()),
+                Some("2026-04-01".into()),
+            ),
+            Some(("2026-06-01".to_string(), "boot image"))
+        );
+        // AVB 读不到：退 vendor，仍不用编译日期。
+        assert_eq!(
+            resolve_boot_patch_source(
+                None,
+                None,
+                Err("no avb".into()),
+                Some("2026-05-01".into()),
+                Some("2026-04-01".into()),
+            ),
+            Some(("2026-05-01".to_string(), "vendor"))
+        );
+        // 全都没有：才用编译日期兜底。
+        assert_eq!(
+            resolve_boot_patch_source(
+                None,
+                None,
+                Err("no avb".into()),
+                None,
+                Some("2026-04-01".into()),
+            ),
+            Some(("2026-04-01".to_string(), "bootimage build date"))
+        );
+        // 什么都没有：放弃（返回 None，不改任何属性）。
+        assert_eq!(
+            resolve_boot_patch_source(None, None, Err("no avb".into()), None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn env_file_boot_patch_comes_from_patch_state() {
+        use std::collections::HashMap;
+        let mut props = HashMap::new();
+        // 属性里是 bootloader 的 11 月（会被 init 打回的那个）。
+        props.insert(
+            "ro.boot.image.build.security_patch",
+            "2026-11-05".to_string(),
+        );
+        props.insert("ro.boot.build.security_patch", "2026-11-05".to_string());
+        props.insert("ro.build.version.security_patch", "2026-08-01".to_string());
+        let text = build_env_text(Some("2026-09-01".to_string()), &props);
+        // OMMEGA_PATCH_BOOT 只有一个，取 patch.state 的 9 月。
+        assert_eq!(text.matches("OMMEGA_PATCH_BOOT=").count(), 1);
+        assert!(text.contains("OMMEGA_PATCH_BOOT=2026-09-01"));
+        assert!(!text.contains("2026-11-05"));
+        // patch.state 缺失时才退回属性。
+        let text = build_env_text(None, &props);
+        assert!(text.contains("OMMEGA_PATCH_BOOT=2026-11-05"));
     }
 
     #[test]

@@ -305,9 +305,9 @@ pub(crate) fn resolve_patch_levels(trust: &RawTrustConfig) -> Result<ResolvedPat
 
 /// `ro.bootimage.build.date.utc` 的 epoch 秒转成 YYYYMMDD。
 ///
-/// AVB 里没给 boot 补丁级别时用它当近似值：检测器拿这个属性跟链上的 boot 补丁级别比，
-/// 差一个月以上就报警。
-fn bootimage_date_patchlevel() -> Option<String> {
+/// boot 镜像的**编译日期**，跟安全补丁级别不是一回事，可能差好几个月。只在
+/// 读不到真实补丁日期（props.conf / config.toml / AVB / vendor）时才拿来兜底。
+pub(crate) fn bootimage_date_patchlevel() -> Option<String> {
     let raw = resetprop::read_string_property("ro.bootimage.build.date.utc")?;
     let secs: i64 = raw.trim().parse().ok()?;
     if secs <= 0 {
