@@ -1332,7 +1332,7 @@ fn normalize_boot_patch() {
         // 可能把值刷回 bootloader 上报的原始值；写不进去必须留痕，否则属性
         // 和证书会悄悄分叉。
         if resetprop::read_string_property(prop).as_deref() != Some(value.as_str()) {
-            stuck.push(*prop);
+            stuck.push(prop);
         }
     }
     if changed {
@@ -1353,7 +1353,7 @@ fn normalize_boot_patch() {
 fn resolve_boot_patch_source(
     props_conf: Option<String>,
     declared: Option<String>,
-    boot_image: Result<String, String>,
+    boot_image: Result<String, anyhow::Error>,
     vendor: Option<String>,
     bootimage_date: Option<String>,
 ) -> Option<(String, &'static str)> {
@@ -1707,7 +1707,7 @@ mod tests {
             resolve_boot_patch_source(
                 None,
                 None,
-                Err("no avb".into()),
+                Err(anyhow::anyhow!("no avb")),
                 Some("2026-05-01".into()),
                 Some("2026-04-01".into()),
             ),
@@ -1718,7 +1718,7 @@ mod tests {
             resolve_boot_patch_source(
                 None,
                 None,
-                Err("no avb".into()),
+                Err(anyhow::anyhow!("no avb")),
                 None,
                 Some("2026-04-01".into()),
             ),
@@ -1726,7 +1726,7 @@ mod tests {
         );
         // 什么都没有：放弃（返回 None，不改任何属性）。
         assert_eq!(
-            resolve_boot_patch_source(None, None, Err("no avb".into()), None, None),
+            resolve_boot_patch_source(None, None, Err(anyhow::anyhow!("no avb")), None, None),
             None
         );
     }
