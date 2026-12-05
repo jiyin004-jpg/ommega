@@ -997,13 +997,27 @@ impl RemoteRelay {
         // teeEnforced authorization list. Software attestations that omit these
         // two tags are flagged as tampered by self-check apps (e.g. 密钥认证
         // 1.7's `checkTagOrderMisordered` requires 704/705/706 all present).
-        // 配置在本次请求里只读一次：四处开关来自同一快照。
-        let cfg = config::config().read().ok();
-        let os_version = match cfg.as_ref() {
-            Some(g) => (g.trust.os_version.max(0) as u32) * 10000,
-            None => {
-                (kmr_common::android_version::android_major_version().unwrap_or(16) as u32) * 10000
-            }
+        // Read the config once for the fields this request needs, then release
+        // the lock immediately: `device_id()` / `get_client()` below take the
+        // same lock again, and a hot reload waiting for the write lock would
+        // deadlock with a nested read held on this thread.
+        //
+        // The patch snapshot is installed under the config write lock together
+        // with the matching config, so while this read lock is held it is
+        // exactly the snapshot for this config.  In-memory read only: no file
+        // or property I/O on the attestation path.
+        let (os_version, patch_levels) = {
+            let cfg = config::config().read().ok();
+            let cfg = cfg.as_deref();
+            let os_version = match cfg {
+                Some(g) => (g.trust.os_version.max(0) as u32) * 10000,
+                None => {
+                    (kmr_common::android_version::android_major_version().unwrap_or(16) as u32)
+                        * 10000
+                }
+            };
+            let patch_levels = crate::pif_state::snapshot().patch_levels;
+            (os_version, patch_levels)
         };
         if os_version > 0 {
             ctx.insert("os_version".to_string(), Value::from(os_version));
@@ -1032,54 +1046,16 @@ impl RemoteRelay {
                 Value::from(i64::from(record_version)),
             );
         }
-        let os_patch_level = cfg
-            .as_ref()
-            .map(|g| patch_level_to_yyyymm(&g.trust.os_patchlevel))
-            .unwrap_or_default()
-            .or_else(|| {
-                patch_property("OMMEGA_PATCH_SECURITY", "ro.build.version.security_patch")
-                    .as_deref()
-                    .and_then(patch_level_to_yyyymm)
-            });
-        if let Some(patch) = os_patch_level {
+        // Patch levels normally come from the low-frequency PIF/config cache
+        // (an in-memory read); the generation check above already replaced it
+        // with values computed from this request's config snapshot if needed.
+        if let Some(patch) = patch_levels.os {
             ctx.insert("os_patch_level".to_string(), Value::from(patch));
         }
-        // KeyMint 3.0+ also carries per-partition patch levels
-        // (KM_TAG_VENDOR_PATCH_LEVEL 707 / KM_TAG_BOOT_PATCH_LEVEL 708).
-        // Real TEE attestations include them; omitting them makes the server
-        // keybox layer fail STRONG integrity checks that expect them.
-        // Prefer the device's real partition patch props; the resolved config
-        // `[trust]` values can be stale/malformed (e.g. a bogus "2026-30").
-        // 718 / 719 是 YYYYMMDD（带日），别再过 patch_level_to_yyyymm —— 那会把
-        // 2026-08-01 截成 202608，A 本地出的链和走远程的链就对不上。
-        let vendor_patch_level =
-            patch_property("OMMEGA_PATCH_VENDOR", "ro.vendor.build.security_patch")
-                .as_deref()
-                .and_then(patch_level_to_yyyymmdd)
-                .or_else(|| match cfg.as_ref() {
-                    Some(g) => patch_level_to_yyyymmdd(&g.trust.vendor_patchlevel),
-                    None => None,
-                })
-                .or(os_patch_level);
-        if let Some(patch) = vendor_patch_level {
+        if let Some(patch) = patch_levels.vendor {
             ctx.insert("vendor_patch_level".to_string(), Value::from(patch));
         }
-        // 719 跟本地链用同一个来源，两边补丁日期必须一致。
-        // 顺序与 plat::vbmeta::resolve_patch_levels 一致：`OMMEGA_PATCH_BOOT` → 属性 →
-        // 面板显式值 → os_patch_level。
-        let boot_patch_level =
-            patch_property("OMMEGA_PATCH_BOOT", "ro.boot.image.build.security_patch")
-                .or_else(|| patch_property("OMMEGA_PATCH_BOOT", "ro.boot.build.security_patch"))
-                .or_else(|| match cfg.as_ref() {
-                    Some(g) if !matches!(g.trust.boot_patchlevel.trim(), "auto" | "latest") => {
-                        Some(g.trust.boot_patchlevel.clone())
-                    }
-                    _ => None,
-                })
-                .as_deref()
-                .and_then(patch_level_to_yyyymmdd)
-                .or(os_patch_level);
-        if let Some(patch) = boot_patch_level {
+        if let Some(patch) = patch_levels.boot {
             ctx.insert("boot_patch_level".to_string(), Value::from(patch));
         }
         // MODULE_HASH (KeyMint tag 724): the local software keybox path already
@@ -1229,6 +1205,52 @@ fn patch_property(env: &str, prop: &str) -> Option<String> {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .or_else(|| crate::plat::resetprop::read_string_property(prop))
+}
+
+/// PIF's single date expanded to the three numeric patch levels.
+pub(crate) fn pif_patch_levels(patch: &str) -> Option<(u32, u32, u32)> {
+    Some((
+        patch_level_to_yyyymm(patch)?,
+        patch_level_to_yyyymmdd(patch)?,
+        patch_level_to_yyyymmdd(patch)?,
+    ))
+}
+
+/// Read the normal (non-PIF) three patch levels from `cfg`, using the same
+/// sources and precedence the remote attestation context used to read on every
+/// request.
+///
+/// Callers pass the config snapshot they are working from rather than letting
+/// this read the live config: the low-frequency PIF cache and the request path
+/// both tag/compare `config::generation()`, so levels and the fields derived
+/// from the same config are always from the same version.
+pub(crate) fn current_patch_levels_for_config(
+    cfg: &config::Config,
+) -> (Option<u32>, Option<u32>, Option<u32>) {
+    patch_levels_from_config(cfg)
+}
+
+fn patch_levels_from_config(cfg: &config::Config) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let os = patch_level_to_yyyymm(&cfg.trust.os_patchlevel).or_else(|| {
+        patch_property("OMMEGA_PATCH_SECURITY", "ro.build.version.security_patch")
+            .as_deref()
+            .and_then(patch_level_to_yyyymm)
+    });
+    let vendor = patch_property("OMMEGA_PATCH_VENDOR", "ro.vendor.build.security_patch")
+        .as_deref()
+        .and_then(patch_level_to_yyyymmdd)
+        .or_else(|| patch_level_to_yyyymmdd(&cfg.trust.vendor_patchlevel))
+        .or(os);
+    let boot = patch_property("OMMEGA_PATCH_BOOT", "ro.boot.image.build.security_patch")
+        .or_else(|| patch_property("OMMEGA_PATCH_BOOT", "ro.boot.build.security_patch"))
+        .or_else(|| {
+            (!matches!(cfg.trust.boot_patchlevel.trim(), "auto" | "latest"))
+                .then(|| cfg.trust.boot_patchlevel.clone())
+        })
+        .as_deref()
+        .and_then(patch_level_to_yyyymmdd)
+        .or(os);
+    (os, vendor, boot)
 }
 
 /// Convert a "YYYY-MM-DD" patch level string to the YYYYMM integer the relay

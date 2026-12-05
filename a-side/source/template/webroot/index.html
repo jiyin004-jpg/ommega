@@ -269,7 +269,7 @@
   .runtime-card b{display:block;font-size:14px;overflow-wrap:anywhere}
   .runtime-state{display:flex;align-items:center;gap:7px;margin:4px 0 0;color:var(--dim);font-size:12px;line-height:1.4}
   .runtime-state span{min-width:0;overflow-wrap:anywhere}
-  .settings-tabs{position:sticky;z-index:1;top:var(--safe-top);display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;padding:4px;
+  .settings-tabs{position:sticky;z-index:1;top:var(--safe-top);display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;padding:4px;
       margin-bottom:16px;border:1px solid var(--btn-line);border-radius:var(--radius-pill);background:var(--surface);
       box-shadow:0 4px 10px var(--sticky-shadow),inset 0 1px 0 var(--card-rim-highlight)}
   .settings-tabs button{min-height:42px;border:1px solid transparent;border-radius:var(--radius-pill);padding:6px 4px;
@@ -355,6 +355,28 @@
   button.btn.primary{background:var(--primary-sheen) var(--primary-bg);border-color:var(--btn-line);color:var(--accent-ink);box-shadow:0 4px 12px var(--primary-shadow),inset 0 1px 0 var(--card-rim-highlight)}
   button.btn.sm{flex:0 1 auto;min-width:0;min-height:36px;padding:6px 11px;font-size:12px}
   button.btn[disabled]{opacity:.5}
+  .tool-fieldset{min-width:0;margin:0;padding:0;border:0}
+  .tool-fieldset button:disabled,.sw:disabled{opacity:.5}
+  #pif-state-actions[hidden]{display:none}
+  .rkp-section{margin-top:16px;padding-top:12px;border-top:1px solid var(--line)}
+  .rkp-section h3{margin:0 0 8px;font-size:14px;font-weight:650}
+  .rkp-protocols{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .rkp-protocol{display:flex;align-items:center;gap:8px;min-height:46px;padding:8px 10px;
+      border:1px solid var(--btn-line);border-radius:var(--radius-input);background:var(--field-bg);
+      color:var(--fg);font-size:13px;line-height:1.35;overflow-wrap:anywhere;cursor:pointer}
+  .rkp-protocol:has(input:checked){background:var(--selected-glass);color:var(--accent-ink)}
+  .rkp-protocol input{flex:none;width:16px;height:16px;margin:0;accent-color:var(--accent)}
+  .rkp-list{max-height:min(40vh,340px);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+  .rkp-item{padding:10px 0;border-bottom:1px solid var(--line)}
+  .rkp-item:first-child{padding-top:4px}
+  .rkp-item-meta{display:grid;gap:2px;overflow-wrap:anywhere}
+  .rkp-item-meta b{font-size:13px;font-weight:650}
+  .rkp-item-meta span{color:var(--dim);font-size:12px}
+  .rkp-item .acts{margin:8px 0 2px}
+  .rkp-item .acts button{flex:1 1 40%}
+  .rkp-item .acts .danger{color:var(--bad)}
+  .tool-status{color:var(--dim);font-size:13px}
+  .pif-device-actions{display:flex;justify-content:flex-end;margin:0 0 8px}
   .kv{display:flex;gap:10px;font-size:13px;padding:6px 0;border-top:1px solid var(--line)}
   .kv:first-of-type{border-top:0}
   .kv span:first-child{color:var(--dim);flex:0 0 104px}
@@ -450,6 +472,31 @@
   .sheet-head b{flex:1;font-size:15px}
   .sheet-body{padding:14px 16px;overflow:auto}
   .sheet-foot{padding:10px 14px;border-top:1px solid var(--line)}
+  .row .choice-trigger{flex:0 0 46%;min-width:0;min-height:44px;padding:8px 12px;font-size:14px}
+  .choice-trigger span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+  .choice-trigger:disabled{color:var(--dim)}
+  .choice-trigger[aria-expanded="true"]{background:var(--selected-glass);color:var(--accent-ink)}
+  .choice-dialog{width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;
+      padding:max(16px,var(--safe-top)) max(16px,var(--safe-right)) max(16px,var(--safe-bottom)) max(16px,var(--safe-left));
+      color:var(--fg);overflow:hidden}
+  .choice-dialog:not([open]){display:none}
+  .choice-dialog::backdrop{background:transparent}
+  .choice-dialog .sheet{max-width:420px;max-height:min(78vh,100%);min-height:0}
+  .choice-list{min-height:0;padding:8px;overscroll-behavior:contain;scroll-padding:8px;
+      scrollbar-width:thin;scrollbar-color:var(--scroll-thumb) transparent}
+  .choice-option{width:100%;min-height:48px;padding:9px 12px;display:flex;align-items:center;gap:12px;
+      border:1px solid transparent;border-radius:var(--radius-input);background:transparent;color:var(--fg);
+      text-align:left;font:inherit;line-height:1.35}
+  .choice-option + .choice-option{margin-top:2px}
+  .choice-option[aria-selected="true"]{background:var(--selected-glass);border-color:var(--selected-line);color:var(--accent-ink)}
+  :root[data-skin="flat"] .choice-option[aria-selected="true"],
+  :root[data-skin="flat"] .choice-trigger[aria-expanded="true"]{background:var(--surface);color:var(--accent)}
+  .choice-option-text{flex:1;min-width:0;overflow-wrap:anywhere}
+  .choice-option-text b,.choice-option-text small{display:block}
+  .choice-option-text b{font-size:14px;font-weight:650}
+  .choice-option-text small{margin-top:2px;color:var(--dim);font-size:12px}
+  .choice-option[aria-selected="true"]::after{content:"";flex:0 0 auto;width:6px;height:11px;margin-right:4px;
+      border:solid currentColor;border-width:0 2px 2px 0;transform:translateY(-2px) rotate(45deg)}
   /* 选文件 */
   .fp-bar{display:flex;gap:6px;align-items:center;margin-bottom:8px}
   .fp-input{flex:1;min-width:0;font-family:ui-monospace,monospace;font-size:12px;
@@ -674,6 +721,7 @@
         <button type="button" data-open-settings="remote" aria-pressed="true" aria-controls="settings-remote" data-i18n="settings.connection"></button>
         <button type="button" data-open-settings="keys" aria-pressed="false" aria-controls="settings-keys" data-i18n="tab.keys"></button>
         <button type="button" data-open-settings="patch" aria-pressed="false" aria-controls="settings-patch" data-i18n="tab.patch"></button>
+        <button type="button" data-open-settings="pif" aria-pressed="false" aria-controls="settings-pif" data-i18n="tab.pif"></button>
       </div>
 
       <div id="settings-remote" data-settings-pane>
@@ -704,6 +752,40 @@
             <button class="btn sm" id="kb-ommega" data-i18n="act.use"></button></div>
           <div class="row"><div class="name"><b data-i18n="kb.rkp"></b><small data-i18n="kb.rkp.hint"></small></div>
             <button class="btn sm" id="rkp-fix" data-i18n="kb.rkp.btn"></button></div>
+        </div>
+
+        <div class="card">
+          <h2 data-i18n="rkp.title"></h2>
+          <p class="hint" data-i18n="rkp.hint"></p>
+          <div class="row"><div class="name"><b data-i18n="rkp.status"></b><small id="rkp-status" role="status">-</small></div>
+            <button type="button" class="btn sm" id="rkp-check" data-i18n="rkp.check"></button>
+          </div>
+          <p class="hint" data-i18n="rkp.importHint"></p>
+          <fieldset class="tool-fieldset" id="rkp-controls">
+            <section class="rkp-section">
+              <h3 id="rkp-proto-label" data-i18n="rkp.protocol"></h3>
+              <div id="rkp-proto" class="rkp-protocols" role="radiogroup" aria-labelledby="rkp-proto-label">
+                <label class="rkp-protocol"><input type="radio" name="rkp-protocol" value="auto" checked><span data-i18n="rkp.protocol.auto"></span></label>
+                <label class="rkp-protocol"><input type="radio" name="rkp-protocol" value="v2"><span data-i18n="rkp.protocol.v2"></span></label>
+                <label class="rkp-protocol"><input type="radio" name="rkp-protocol" value="v1"><span data-i18n="rkp.protocol.v1"></span></label>
+                <label class="rkp-protocol"><input type="radio" name="rkp-protocol" value="v1-native"><span data-i18n="rkp.protocol.v1Native"></span></label>
+              </div>
+            </section>
+            <section class="rkp-section">
+              <h3 data-i18n="rkp.request"></h3>
+              <div class="row"><div class="name"><b id="label-rkp-fp" data-i18n="rkp.fingerprint"></b><small data-i18n="rkp.fingerprint.hint"></small></div>
+                <button class="sw" type="button" data-key="rkp_fp" id="rkp-fp" role="switch" aria-labelledby="label-rkp-fp" aria-checked="false"></button></div>
+            </section>
+            <section class="rkp-section">
+              <h3 data-i18n="rkp.results"></h3>
+              <p id="rkp-list-status" class="hint tool-status" role="status" hidden></p>
+              <div id="rkp-list" class="rkp-list"></div>
+            </section>
+            <div class="acts">
+              <button type="button" class="btn" id="rkp-refresh" data-i18n="rkp.refresh"></button>
+              <button type="button" class="btn primary" id="rkp-issue" data-i18n="rkp.issue"></button>
+            </div>
+          </fieldset>
         </div>
 
         <div class="card">
@@ -778,6 +860,32 @@
           </div>
         </div>
       </div>
+
+      <div id="settings-pif" data-settings-pane hidden>
+        <div class="card">
+          <h2 data-i18n="pif.title"></h2>
+          <div class="row"><div class="name"><b id="pif-enable-label" data-i18n="pif.enable"></b><small data-i18n="pif.zygisk"></small></div>
+            <button type="button" class="sw" id="pif-enable" data-key="pif_enable" role="switch" aria-labelledby="pif-enable-label" aria-checked="false" disabled></button></div>
+          <fieldset class="tool-fieldset" id="pif-options" hidden>
+            <div id="pif-flags"></div>
+            <div class="row"><div class="name"><b id="pif-device-label" data-i18n="pif.device"></b><small data-i18n="pif.device.hint"></small></div>
+              <button class="lang-pick choice-trigger" type="button" id="pif-device-trigger" data-choice="pif-device" aria-haspopup="dialog" aria-expanded="false" aria-controls="settings-choice" aria-labelledby="pif-device-label pif-device-value" disabled><span id="pif-device-value"></span></button>
+              <select id="pif-device" data-empty="pif.none" hidden></select></div>
+            <div class="pif-device-actions"><button type="button" class="btn sm" id="pif-refresh" data-i18n="pif.refresh"></button></div>
+          </fieldset>
+          <div class="acts">
+            <button type="button" class="btn" id="pif-cancel" data-i18n="pif.cancel" disabled></button>
+            <button type="button" class="btn primary" id="pif-apply" data-i18n="pif.apply" disabled></button>
+          </div>
+        </div>
+        <div class="card">
+          <h2 data-i18n="pif.current"></h2>
+          <div class="kv"><span data-i18n="pif.state"></span><span id="pif-state">-</span></div>
+          <div class="kv"><span data-i18n="pif.model"></span><span id="pif-model">-</span></div>
+          <div class="kv"><span data-i18n="pif.fingerprint"></span><span id="pif-fp">-</span></div>
+          <div class="acts" id="pif-state-actions" hidden><button type="button" class="btn sm" id="pif-state-retry" data-i18n="pif.retry"></button></div>
+        </div>
+      </div>
     </div>
   </section>
   </div>
@@ -838,6 +946,14 @@
 </div>
 
 <div id="toast" role="status"></div>
+
+<dialog id="settings-choice" class="modal choice-dialog" aria-labelledby="settings-choice-title">
+  <div class="sheet">
+    <div class="sheet-head"><b id="settings-choice-title"></b>
+      <button class="quiet-btn" type="button" id="settings-choice-close" data-i18n="common.close"></button></div>
+    <div class="sheet-body choice-list" id="settings-choice-list" role="listbox" aria-labelledby="settings-choice-title"></div>
+  </div>
+</dialog>
 <!-- 应用行「接管方式」的共用浮层菜单 -->
 <div id="apick" class="apick hidden"><div id="apick-menu" class="apick-menu"></div></div>
 
@@ -916,6 +1032,86 @@ var LANG = "zh-CN";
       "patch.model.hint": "ro.product.model",
       "patch.serial": "Serial",
       "patch.serial.hint": "ro.serialno"
+    }
+  };
+  Object.keys(extra).forEach(function(lang){
+    if (!I18N[lang]) return;
+    Object.keys(extra[lang]).forEach(function(k){
+      if (!(k in I18N[lang])) I18N[lang][k] = extra[lang][k];
+    });
+  });
+})();
+
+/* PIF 与本地 RKP 签发。其它语言没写就回落到 zh-CN（t() 的既有行为）。 */
+(function(){
+  var extra = {
+    "zh-CN": {
+      "tab.pif": "PIF",
+      "pif.title": "内置 PIF（Play Integrity Fix）",
+      "pif.enable": "启用 PIF", "pif.current": "当前配置",
+      "pif.state": "当前状态", "pif.model": "机型", "pif.fingerprint": "指纹",
+      "pif.device": "目标机型", "pif.device.hint": "从 PlayIntegrityFix 的每日设备表里选一台 Pixel",
+      "f.pif_build": "伪装 Build 字段", "f.pif_build.hint": "在 GMS 进程内替换 android.os.Build 的机型/品牌等字段",
+      "f.pif_props": "伪装系统属性", "f.pif_props.hint": "在 GMS 进程内替换 ro.build.* / ro.product.* 的读取结果",
+      "f.pif_vending": "伪装 Play 商店 Build", "f.pif_vending.hint": "同时也对 com.android.vending 进程生效",
+      "pif.refresh": "刷新列表", "pif.apply": "应用", "pif.cancel": "取消更改", "pif.retry": "重试",
+      "pif.stateFail": "读取当前配置失败",
+      "pif.zygisk": "需另行启用 Zygisk Next。首次使用 PIF 时，若刚启用 Zygisk Next 或安装、更新模块，需重启手机一次。应用后，系统会按需重新拉起 GMS 和 Play 商店的相关进程。",
+      "pif.enabled": "已启用", "pif.disabled": "未启用", "pif.none": "未选择机型",
+      "pif.applied": "PIF 已应用：{model}", "pif.disabledToast": "PIF 已关闭",
+      "pif.noDevice": "先选择目标机型", "pif.fetchFail": "读取 PIF 设备表失败：{msg}",
+      "pif.abi": "当前 ABI 没有 PIF 载荷（仅支持 arm64-v8a / x86_64）",
+      "rkp.title": "本机 RKP Keybox 签发",
+      "rkp.hint": "签发结果先暂存在本机。选择导入后才会替换当前 Keybox。",
+      "rkp.status": "前置条件", "rkp.protocol": "签发协议", "rkp.protocol.auto": "自动选择",
+      "rkp.protocol.v2": "V2 原生接口", "rkp.protocol.v1": "V1 AIDL", "rkp.protocol.v1Native": "V1 原生接口",
+      "rkp.request": "签名请求", "rkp.results": "暂存结果",
+      "rkp.fingerprint": "附带系统指纹", "rkp.fingerprint.hint": "把本机 build fingerprint 作为非认证元数据一并提交",
+      "rkp.check": "检查环境", "rkp.issue": "签发证书", "rkp.refresh": "刷新列表",
+      "rkp.listLoading": "正在读取暂存结果…", "rkp.listFail": "读取暂存结果失败：{msg}",
+      "rkp.importHint": "导入会替换 keybox_tee.xml，并使绑定旧 keybox 的密钥失效；操作前请确认。",
+      "rkp.none": "暂无暂存结果", "rkp.created": "时间", "rkp.import": "导入", "rkp.remove": "删除",
+      "rkp.broken": "损坏的记录（只能删除）",
+      "rkp.issueConfirm": "将向 Google 提交一次 RKP 请求，确认签发？",
+      "rkp.importConfirm": "导入会替换当前 keybox_tee.xml，并让旧 keybox 绑定的密钥失效。继续？",
+      "rkp.removeConfirm": "删除这条暂存结果？已安装的 keybox 不受影响。",
+      "rkp.issued": "已签发，结果已暂存", "rkp.imported": "已导入 keybox_tee.xml",
+      "rkp.removed": "已删除暂存结果", "rkp.ready": "前置条件满足", "rkp.blocked": "缺少：{list}",
+      "rkp.busy": "正在签发…", "rkp.fail": "RKP 操作失败：{msg}"
+    },
+    "en": {
+      "tab.pif": "PIF",
+      "pif.title": "Built-in PIF (Play Integrity Fix)",
+      "pif.enable": "Enable PIF", "pif.current": "Current configuration",
+      "pif.state": "State", "pif.model": "Model", "pif.fingerprint": "Fingerprint",
+      "pif.device": "Target device", "pif.device.hint": "Pick a Pixel from the daily PlayIntegrityFix device catalog",
+      "f.pif_build": "Spoof Build fields", "f.pif_build.hint": "Replace android.os.Build fields in the GMS process",
+      "f.pif_props": "Spoof system properties", "f.pif_props.hint": "Replace ro.build.* / ro.product.* reads in the GMS process",
+      "f.pif_vending": "Spoof Play Store Build", "f.pif_vending.hint": "Also applies to the com.android.vending process",
+      "pif.refresh": "Refresh list", "pif.apply": "Apply", "pif.cancel": "Discard changes", "pif.retry": "Retry",
+      "pif.stateFail": "Unable to load the current configuration",
+      "pif.zygisk": "Requires Zygisk Next. Before first using PIF, reboot once if you just enabled Zygisk Next or installed or updated the module. After applying, Android restarts the affected Play services and Play Store processes as needed.",
+      "pif.enabled": "Enabled", "pif.disabled": "Disabled", "pif.none": "No device selected",
+      "pif.applied": "PIF applied: {model}", "pif.disabledToast": "PIF disabled",
+      "pif.noDevice": "Select a target device first", "pif.fetchFail": "Failed to load the PIF catalog: {msg}",
+      "pif.abi": "No PIF payload for this ABI (only arm64-v8a / x86_64)",
+      "rkp.title": "Local RKP Keybox issuance",
+      "rkp.hint": "Results are staged on the device. Importing a result replaces the current Keybox.",
+      "rkp.status": "Prerequisites", "rkp.protocol": "Issuance protocol", "rkp.protocol.auto": "Automatic",
+      "rkp.protocol.v2": "Native V2", "rkp.protocol.v1": "AIDL V1", "rkp.protocol.v1Native": "Native V1",
+      "rkp.request": "Signing request", "rkp.results": "Staged results",
+      "rkp.fingerprint": "Include build fingerprint", "rkp.fingerprint.hint": "Submit this device's build fingerprint as unauthenticated metadata",
+      "rkp.check": "Check environment", "rkp.issue": "Issue certificate", "rkp.refresh": "Refresh list",
+      "rkp.listLoading": "Loading staged results…", "rkp.listFail": "Unable to load staged results: {msg}",
+      "rkp.importHint": "Importing replaces keybox_tee.xml and retires keys bound to the old keybox. Confirm before proceeding.",
+      "rkp.none": "No staged results", "rkp.created": "Created", "rkp.import": "Import", "rkp.remove": "Delete",
+      "rkp.broken": "Corrupt entry (delete only)",
+      "rkp.issueConfirm": "This submits one RKP request to Google. Continue?",
+      "rkp.importConfirm": "Importing replaces the current keybox_tee.xml and retires keys bound to the old keybox. Continue?",
+      "rkp.removeConfirm": "Delete this staged result? The installed keybox is untouched.",
+      "rkp.issued": "Issued and staged", "rkp.imported": "keybox_tee.xml imported",
+      "rkp.removed": "Staged result deleted", "rkp.ready": "Prerequisites met", "rkp.blocked": "Missing: {list}",
+      "rkp.busy": "Issuing…", "rkp.fail": "RKP operation failed: {msg}"
     }
   };
   Object.keys(extra).forEach(function(lang){
@@ -1854,10 +2050,38 @@ function wireTabs(){
   var pages = document.getElementById("pages");
   selectPage(activeTab);
   window.addEventListener("resize", relayoutActivePage);
+  var settingsPage = document.getElementById("page-settings");
+  var settingsTabs = document.querySelectorAll(".settings-tabs button");
+  var settingsPanes = document.querySelectorAll("[data-settings-pane]");
+  var settingsRefreshFrame = 0;
+
+  function queueSettingsRefresh(pane){
+    cancelAnimationFrame(settingsRefreshFrame);
+    settingsRefreshFrame = 0;
+    if (pane.id !== "settings-pif" && pane.id !== "settings-keys") return;
+    // Let WebView paint the new pane before issuing any calls through its bridge.
+    settingsRefreshFrame = requestAnimationFrame(function(){
+      settingsRefreshFrame = requestAnimationFrame(function(){
+        settingsRefreshFrame = 0;
+        if (activeTab !== 2 || pane.hidden) return;
+        if (pane.id === "settings-pif"){
+          refreshPifState().catch(function(){});
+          loadPifDevices().catch(function(e){
+            if (!pane.hidden && activeTab === 2) toast(t("pif.fetchFail", {msg: e.message}), true);
+          });
+        } else {
+          refreshRkpStatus().catch(function(){});
+          refreshRkpList().catch(function(){});
+        }
+      });
+    });
+  }
 
   function selectTab(index, speed){
+    var openingSettings = index === 2 && activeTab !== 2;
     resetDrag();
     selectPage(index, true, speed);
+    if (openingSettings) queueSettingsRefresh(settingsPage.querySelector("[data-settings-pane]:not([hidden])"));
   }
   tabButtons.forEach(function(tb){
     tb.onclick = function(){ selectTab(Number(tb.dataset.tab)); };
@@ -1865,14 +2089,20 @@ function wireTabs(){
   document.querySelectorAll("[data-open-settings]").forEach(function(btn){
     btn.onclick = function(){
       var pane = document.getElementById("settings-" + btn.dataset.openSettings);
-      document.querySelectorAll("[data-settings-pane]").forEach(function(node){ node.hidden = node !== pane; });
-      document.querySelectorAll(".settings-tabs button").forEach(function(tab){
-        tab.setAttribute("aria-pressed", String(tab.dataset.openSettings === btn.dataset.openSettings));
-      });
-      document.getElementById("page-settings").scrollTop = 0;
-      if (activeTab !== 2){
+      var openingSettings = activeTab !== 2;
+      var paneChanged = pane.hidden;
+      settingsPage.scrollTop = 0;
+      if (paneChanged){
+        settingsPanes.forEach(function(node){ node.hidden = node !== pane; });
+        settingsTabs.forEach(function(tab){
+          tab.setAttribute("aria-pressed", String(tab.dataset.openSettings === btn.dataset.openSettings));
+        });
+      }
+      if (openingSettings){
         selectTab(2);
         document.querySelector('.settings-tabs button[aria-pressed="true"]').focus({preventScroll:true});
+      } else if (paneChanged){
+        queueSettingsRefresh(pane);
       }
     };
   });
@@ -2952,6 +3182,373 @@ async function httpGetText(url, budget){
 function shQuote(s){
   return "'" + String(s).replace(/'/g, "'\\''") + "'";
 }
+
+/* One themed sheet for the two settings fields. The selects still hold their values. */
+function paintSettingChoice(select){
+  var trigger = document.getElementById(select.id + "-trigger");
+  var label = trigger.firstElementChild;
+  var option = select.selectedOptions[0];
+  var key = option ? option.dataset.i18n : select.dataset.empty;
+  if (key) setT(label, key);
+  else {
+    delete label.dataset.i18nKey;
+    label.textContent = option ? option.textContent : "";
+  }
+  trigger.disabled = !select.options.length;
+  var dialog = document.getElementById("settings-choice");
+  if (dialog.open && dialog.dataset.choice === select.id){
+    if (trigger.disabled) dialog.close();
+    else renderSettingChoices(dialog, select).focus();
+  }
+}
+function renderSettingChoices(dialog, select){
+  var list = document.getElementById("settings-choice-list");
+  var selected = null;
+  list.textContent = "";
+  Array.from(select.options).forEach(function(option){
+    var row = el("button", "choice-option");
+    row.type = "button";
+    row.tabIndex = -1;
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", String(option.selected));
+    if (option.selected) selected = row;
+    var text = el("span", "choice-option-text");
+    var title = el("b", null, option.textContent);
+    if (option.dataset.i18n) setT(title, option.dataset.i18n);
+    text.appendChild(title);
+    if (option.dataset.detail) text.appendChild(el("small", null, option.dataset.detail));
+    row.appendChild(text);
+    row.onclick = function(){
+      var changed = select.value !== option.value;
+      select.value = option.value;
+      dialog.close();
+      paintSettingChoice(select);
+      if (changed) select.dispatchEvent(new Event("change", {bubbles: true}));
+    };
+    list.appendChild(row);
+  });
+  var focus = selected || list.firstElementChild;
+  focus.tabIndex = 0;
+  return focus;
+}
+function bindSettingChoices(){
+  var dialog = document.getElementById("settings-choice");
+  var list = document.getElementById("settings-choice-list");
+  document.querySelectorAll("[data-choice]").forEach(function(trigger){
+    var select = document.getElementById(trigger.dataset.choice);
+    paintSettingChoice(select);
+    trigger.onclick = function(){
+      dialog.dataset.choice = select.id;
+      var label = document.getElementById(select.id + "-label");
+      setT(document.getElementById("settings-choice-title"), label.dataset.i18n);
+      var focus = renderSettingChoices(dialog, select);
+      dialog.showModal();
+      trigger.setAttribute("aria-expanded", "true");
+      focus.focus();
+    };
+  });
+  document.getElementById("settings-choice-close").onclick = function(){ dialog.close(); };
+  dialog.onclick = function(ev){ if (ev.target === dialog) dialog.close(); };
+  dialog.addEventListener("close", function(){
+    var trigger = document.getElementById(dialog.dataset.choice + "-trigger");
+    delete dialog.dataset.choice;
+    if (trigger){
+      trigger.setAttribute("aria-expanded", "false");
+      trigger.focus({preventScroll:true});
+    }
+  });
+  list.addEventListener("keydown", function(ev){
+    var rows = Array.from(list.children);
+    var i = rows.indexOf(ev.target), next;
+    if (i < 0) return;
+    switch (ev.key){
+      case "ArrowDown": next = Math.min(i + 1, rows.length - 1); break;
+      case "ArrowUp": next = Math.max(i - 1, 0); break;
+      case "Home": next = 0; break;
+      case "End": next = rows.length - 1; break;
+      default: return;
+    }
+    ev.preventDefault();
+    rows[i].tabIndex = -1;
+    rows[next].tabIndex = 0;
+    rows[next].focus();
+  });
+}
+
+/* ---------------------- 面板一次性命令（PIF / RKP） ---------------------- */
+var __moduleBin = null;
+function moduleBin(){
+  if (__moduleBin) return __moduleBin;
+  __moduleBin = exec("abi=$(getprop ro.product.cpu.abi 2>/dev/null); [ -n \"$abi\" ] || abi=$(uname -m); echo \"$abi\"")
+    .then(function(r){
+      var abi = (r.stdout || "").trim();
+      var dir = "";
+      if (abi.indexOf("arm64") === 0 || abi.indexOf("aarch64") === 0) dir = "arm64-v8a";
+      else if (abi.indexOf("armeabi") === 0 || abi.indexOf("armv7") === 0) dir = "armeabi-v7a";
+      else if (abi === "x86_64") dir = "x86_64";
+      else if (abi === "x86" || abi === "i686" || abi === "i386") dir = "x86";
+      if (!dir) throw new Error(t("pif.abi"));
+      return MOD + "/libs/" + dir + "/ommega-inject";
+    }).catch(function(error){
+      __moduleBin = null;
+      throw error;
+    });
+  return __moduleBin;
+}
+function runCli(args){
+  return moduleBin().then(function(bin){
+    return exec(shQuote(bin) + " " + args.map(shQuote).join(" "));
+  });
+}
+function cliValue(r){
+  if (r.errno !== 0) {
+    var msg = ((r.stderr || "") + (r.stdout || "")).trim();
+    throw new Error(msg || ("errno " + r.errno));
+  }
+  var text = (r.stdout || "").trim();
+  if (!text) return null;
+  try { return JSON.parse(text); } catch (e){ return text; }
+}
+function pifSwitch(key){
+  return document.querySelector('.sw[data-key="' + key + '"]');
+}
+function pifSwitchOn(key){
+  var sw = pifSwitch(key);
+  return !!sw && sw.getAttribute("aria-checked") === "true";
+}
+var PIF_FIELDS = {pif_build: "spoof_build", pif_vending: "spoof_vending_build", pif_props: "spoof_props"};
+var pifState = null;
+var pifDraftDirty = false;
+var pifBusy = false;
+var pifStateRequest = 0;
+function syncPifControls(){
+  var ready = pifState !== null;
+  var enabled = pifSwitchOn("pif_enable");
+  var options = document.getElementById("pif-options");
+  options.hidden = !ready || !enabled;
+  options.disabled = pifBusy;
+  document.getElementById("pif-enable").disabled = !ready || pifBusy;
+  document.getElementById("pif-cancel").disabled = !pifDraftDirty || pifBusy;
+  document.getElementById("pif-apply").disabled = !ready || pifBusy ||
+    (enabled ? !document.getElementById("pif-device").value : !pifState.enabled);
+}
+function editPifDraft(){
+  pifDraftDirty = true;
+  syncPifControls();
+}
+function restorePifDraft(){
+  var on = pifState.enabled;
+  document.getElementById("pif-enable").setAttribute("aria-checked", String(on));
+  var sel = document.getElementById("pif-device");
+  if (on && pifState.product){
+    var option = Array.from(sel.options).find(function(opt){ return opt.value === pifState.product; });
+    if (!option){
+      option = el("option", null, pifState.model || pifState.product);
+      option.value = pifState.product;
+      option.dataset.saved = "1";
+      if (pifState.model && pifState.model !== pifState.product) option.dataset.detail = pifState.product;
+      sel.appendChild(option);
+    }
+    sel.value = pifState.product;
+  } else {
+    sel.selectedIndex = sel.options.length ? 0 : -1;
+  }
+  Object.keys(PIF_FIELDS).forEach(function(key){
+    var enabled = on ? !!pifState[PIF_FIELDS[key]] : key !== "pif_vending";
+    pifSwitch(key).setAttribute("aria-checked", String(enabled));
+  });
+  pifDraftDirty = false;
+  paintSettingChoice(sel);
+  syncPifControls();
+}
+function paintPifState(st, restoreDraft){
+  if (!st || typeof st.enabled !== "boolean") throw new Error(t("pif.stateFail"));
+  pifState = st;
+  var on = st.enabled;
+  setT(document.getElementById("pif-state"), on ? "pif.enabled" : "pif.disabled");
+  document.getElementById("pif-model").textContent = on ? (st.model || "-") : "-";
+  document.getElementById("pif-fp").textContent = on ? (st.fingerprint || "-") : "-";
+  document.getElementById("pif-state-actions").hidden = true;
+  if (restoreDraft || !pifDraftDirty) restorePifDraft();
+  else syncPifControls();
+}
+function refreshPifState(){
+  if (pifBusy) return Promise.resolve();
+  var request = ++pifStateRequest;
+  return runCli(["--webui-get-pif-fingerprint-state"]).then(function(r){
+    if (request === pifStateRequest) paintPifState(cliValue(r));
+  }).catch(function(error){
+    if (request === pifStateRequest){
+      if (!pifState) setT(document.getElementById("pif-state"), "pif.stateFail");
+      document.getElementById("pif-state-actions").hidden = false;
+    }
+    throw error;
+  });
+}
+var pifDevicesReady = false;
+var pifDevicesPending = null;
+function loadPifDevices(refresh){
+  if (pifDevicesPending) return pifDevicesPending;
+  if (pifDevicesReady && !refresh) return Promise.resolve();
+  pifDevicesPending = runCli(["--webui-list-pif-devices"]).then(function(r){
+    var list = cliValue(r);
+    var sel = document.getElementById("pif-device");
+    var keep = sel.value;
+    var options = document.createDocumentFragment();
+    (list || []).forEach(function(dev){
+      var opt = document.createElement("option");
+      opt.value = dev.product;
+      opt.textContent = dev.model || dev.product;
+      if (dev.model && dev.model !== dev.product) opt.dataset.detail = dev.product;
+      options.appendChild(opt);
+    });
+    var applied = sel.selectedOptions[0];
+    // The saved profile may have been removed from the current catalog.
+    if (applied && applied.dataset.saved && !Array.from(options.children).some(function(opt){ return opt.value === keep; })){
+      options.appendChild(applied.cloneNode(true));
+    }
+    sel.replaceChildren(options);
+    if (Array.from(sel.options).some(function(opt){ return opt.value === keep; })) sel.value = keep;
+    paintSettingChoice(sel);
+    syncPifControls();
+    pifDevicesReady = true;
+  }).finally(function(){
+    pifDevicesPending = null;
+  });
+  return pifDevicesPending;
+}
+function applyPif(){
+  var product = document.getElementById("pif-device").value;
+  if (!product) { toast(t("pif.noDevice"), true); return Promise.resolve(); }
+  var args = ["--webui-apply-pif-fingerprint", product,
+    pifSwitchOn("pif_build") ? "1" : "0",
+    pifSwitchOn("pif_props") ? "1" : "0",
+    pifSwitchOn("pif_vending") ? "1" : "0"];
+  return runCli(args).then(function(r){
+    var st = cliValue(r);
+    paintPifState(st, true);
+    toast(t("pif.applied", {model: (st && (st.model || product)) || product}));
+  });
+}
+function disablePif(){
+  return runCli(["--webui-disable-pif-fingerprint"]).then(function(r){
+    paintPifState(cliValue(r), true);
+    toast(t("pif.disabledToast"));
+  });
+}
+function paintRkpStatus(st){
+  var elx = document.getElementById("rkp-status");
+  if (!st) { elx.textContent = "-"; return; }
+  if (st.prerequisites_met) {
+    elx.textContent = t("rkp.ready");
+  } else {
+    elx.textContent = t("rkp.blocked", {list: (st.blockers || []).join(", ") || "-"});
+  }
+}
+function refreshRkpStatus(){
+  return runCli(["--webui-rkp-status"]).then(function(r){ paintRkpStatus(cliValue(r)); });
+}
+var rkpListRequest = 0;
+function refreshRkpList(){
+  var request = ++rkpListRequest;
+  var status = document.getElementById("rkp-list-status");
+  status.hidden = false;
+  setT(status, "rkp.listLoading");
+  return runCli(["--webui-rkp-list"]).then(function(r){
+    var data = cliValue(r);
+    if (request !== rkpListRequest) return;
+    renderRkpList((data && data.artifacts) || []);
+    status.hidden = true;
+  }).catch(function(error){
+    if (request === rkpListRequest) setT(status, "rkp.listFail", {msg: error.message});
+    throw error;
+  });
+}
+function runRkpWrite(action){
+  var controls = document.getElementById("rkp-controls");
+  if (controls.disabled) return Promise.resolve();
+  controls.disabled = true;
+  return Promise.resolve().then(action).finally(function(){ controls.disabled = false; });
+}
+function renderRkpList(items){
+  var box = document.getElementById("rkp-list");
+  box.textContent = "";
+  if (!items.length) { box.appendChild(setT(el("p", "hint"), "rkp.none")); return; }
+  items.forEach(function(item){
+    var broken = !!item.broken;
+    var row = el("article", "rkp-item");
+    var meta = el("div", "rkp-item-meta");
+    var date = item.created_at ? new Date(item.created_at * 1000).toLocaleString() : "";
+    meta.appendChild(broken ? setT(el("b"), "rkp.broken") : el("b", null, date || item.id.slice(0, 8)));
+    if (broken || date) meta.appendChild(el("span", null, item.id.slice(0, 8)));
+    (item.chain_subjects || []).forEach(function(subject){ meta.appendChild(el("span", null, subject)); });
+    row.appendChild(meta);
+    var actions = el("div", "acts");
+    var imp = setT(el("button", "btn sm"), "rkp.import");
+    imp.type = "button";
+    imp.disabled = broken;
+    imp.onclick = function(){
+      if (!confirm(t("rkp.importConfirm"))) return;
+      runRkpWrite(function(){
+        return runCli(["--webui-rkp-import", item.id, "--confirm-replace"]).then(function(r){
+          cliValue(r);
+          toast(t("rkp.imported"));
+          refreshKeyboxStatus().catch(function(){});
+          return refreshRkpList().catch(function(){});
+        });
+      }).catch(function(e){ toast(t("rkp.fail", {msg: e.message}), true); });
+    };
+    var rem = setT(el("button", "btn sm danger"), "rkp.remove");
+    rem.type = "button";
+    rem.onclick = function(){
+      if (!confirm(t("rkp.removeConfirm"))) return;
+      runRkpWrite(function(){
+        return runCli(["--webui-rkp-remove", item.id, "--confirm-remove"]).then(function(r){
+          cliValue(r);
+          toast(t("rkp.removed"));
+          return refreshRkpList().catch(function(){});
+        });
+      }).catch(function(e){ toast(t("rkp.fail", {msg: e.message}), true); });
+    };
+    actions.appendChild(imp);
+    actions.appendChild(rem);
+    row.appendChild(actions);
+    box.appendChild(row);
+  });
+}
+function issueRkp(){
+  if (!confirm(t("rkp.issueConfirm"))) return Promise.resolve();
+  var proto = document.querySelector('#rkp-proto input:checked').value;
+  var args = ["--webui-rkp-issue", "--confirm-issuance", proto];
+  if (pifSwitchOn("rkp_fp")) args.push("--include-fingerprint");
+  return runCli(args).then(function(r){
+    cliValue(r);
+    toast(t("rkp.issued"));
+    refreshRkpStatus().catch(function(){});
+    return refreshRkpList().catch(function(){});
+  });
+}
+function buildPifSwitch(key, on){
+  var row = el("div", "row");
+  var name = el("div", "name");
+  var label = setT(el("b"), "f." + key);
+  label.id = "label-" + key;
+  name.appendChild(label);
+  name.appendChild(setT(el("small"), "f." + key + ".hint"));
+  row.appendChild(name);
+  var sw = el("button", "sw");
+  sw.type = "button";
+  sw.dataset.key = key;
+  sw.setAttribute("role", "switch");
+  sw.setAttribute("aria-labelledby", label.id);
+  sw.setAttribute("aria-checked", on ? "true" : "false");
+  sw.onclick = function(){
+    sw.setAttribute("aria-checked", sw.getAttribute("aria-checked") === "true" ? "false" : "true");
+    editPifDraft();
+  };
+  row.appendChild(sw);
+  return row;
+}
 async function fetchStatus(){
   var base = serverBase();
   if (!base) throw new Error(t("toast.noUrl"));
@@ -3606,6 +4203,7 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
     renderRemote(parseKV(curConfText, true));
 
     propsToPatchFields();
+    bindSettingChoices();
 
     /* 关于 / 文件选择器 */
     document.getElementById("about-btn").onclick = function(){ document.getElementById("about-modal").className = "modal"; };
@@ -3734,6 +4332,45 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
         });
       });
     };
+    /* PIF 页 */
+    (function(){
+      var flags = document.getElementById("pif-flags");
+      Object.keys(PIF_FIELDS).forEach(function(key){ flags.appendChild(buildPifSwitch(key, key !== "pif_vending")); });
+      document.getElementById("pif-enable").onclick = function(){
+        this.setAttribute("aria-checked", String(!pifSwitchOn("pif_enable")));
+        editPifDraft();
+      };
+      document.getElementById("pif-device").addEventListener("change", editPifDraft);
+      document.getElementById("pif-cancel").onclick = restorePifDraft;
+      document.getElementById("pif-state-retry").onclick = function(){
+        runBusy("pif-state-retry", t("kb.auto.working"), refreshPifState);
+      };
+      document.getElementById("pif-refresh").onclick = function(){
+        runBusy("pif-refresh", t("kb.auto.working"), function(){
+          return loadPifDevices(true);
+        });
+      };
+      document.getElementById("pif-apply").onclick = function(){
+        pifBusy = true;
+        pifStateRequest++;
+        syncPifControls();
+        runBusy("pif-apply", t("kb.auto.working"), pifSwitchOn("pif_enable") ? applyPif : disablePif)
+          .then(function(){ pifBusy = false; syncPifControls(); });
+      };
+      document.getElementById("rkp-check").onclick = function(){
+        runBusy("rkp-check", t("kb.auto.working"), refreshRkpStatus);
+      };
+      document.getElementById("rkp-refresh").onclick = function(){
+        runBusy("rkp-refresh", t("rkp.listLoading"), refreshRkpList);
+      };
+      document.getElementById("rkp-issue").onclick = function(){
+        runBusy("rkp-issue", t("rkp.busy"), function(){ return runRkpWrite(issueRkp); });
+      };
+      var rkpFp = document.getElementById("rkp-fp");
+      if (rkpFp) rkpFp.onclick = function(){
+        rkpFp.setAttribute("aria-checked", rkpFp.getAttribute("aria-checked") === "true" ? "false" : "true");
+      };
+    })();
     document.getElementById("sk-file").onclick = function(){ fpOpen("attk"); };
     document.getElementById("sk-clear").onclick = function(){
       exec("rm -f " + ATTK_PEM).then(function(){ toast(t("toast.skCleared")); refreshAttk(); });

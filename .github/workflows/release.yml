@@ -3,9 +3,7 @@
 # 产物一共五样：A 端 zip、B 端 zip、b-app 的 APK、服务端 Linux(musl) 二进制、
 # 服务端 Windows 二进制。以前后两样得在自己电脑上单独编，现在一起在这儿出。
 #
-# 本地兜底 SOTER 的 ATTK 不再内置固定材料：build.py 每次构建现生成一把自签
-# RSA（带生成时间），编进 injector；ASK 由运行时按 uid 现生成、落盘复用。
-# 所以 CI 不需要任何 ASK secret，也不会把固定私钥发进包里。
+# 本地兜底 SOTER 的默认 ATTK 与各 UID 的 ASK 均由设备运行时生成并保存。
 #
 # b-app 的签名还是得固定：debug.keystore 被 .gitignore 排除（里面有私钥），但从 secret
 # `B_APP_KEYSTORE_B64` 还原，保证每次发出来的 APK 签名一致，能覆盖升级。

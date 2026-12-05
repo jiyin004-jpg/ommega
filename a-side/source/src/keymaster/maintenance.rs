@@ -598,6 +598,14 @@ impl IMaintenanceService for MaintenanceManager {
             // 平铺 config 里的开关（global_scope / debug）payload 要读，token 不需要。
             return Ok(crate::soter_store::read_named(name).map(strip_secrets));
         }
+        if name == crate::soter_store::ATTK_STATE_NAME {
+            return crate::soter_store::effective_attk()
+                .map(Some)
+                .map_err(|error| {
+                    log::warn!("failed to load the local SOTER ATTK: {error}");
+                    rsbinder::StatusCode::FailedTransaction.into()
+                });
+        }
         Ok(crate::soter_store::read_named(name))
     }
 
@@ -643,7 +651,7 @@ fn read_only(name: &str) -> bool {
             | "soter_app_serve"
             | "soter_host_state"
             | "soter_cpu_id.force"
-            | "soter_attk.pem"
+            | crate::soter_store::ATTK_STATE_NAME
             | "soter_asks.json"
             | "soter_platform"
             | "patch.state"

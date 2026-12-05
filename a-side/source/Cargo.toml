@@ -47,6 +47,14 @@ goblin = "0.10.7"
 openssl = { version = "0.10", features = ["vendored"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
 android_logger = "0.15.1"
+ring = "0.17"
+p256 = { version = "0.14", features = ["ecdsa"] }
+p384 = { version = "0.14", features = ["ecdsa"] }
+ed25519-dalek = "2.2"
+zeroize = "1.9"
+x509-parser = { version = "0.18", features = ["verify"] }
+libloading = "0.8"
+pif-common = { path = "pif-common", version = "0.1.0" }
 
 [profile.dev]
 incremental = true
@@ -70,6 +78,8 @@ members = [
   "watchdog",
   "ommega-injector",
   "resetprop",
+  "pif-common",
+  "pif-spoof",
   "vendor/rsbinder",
   "vendor/prop-rs",
   "vendor/prop-rs-android",

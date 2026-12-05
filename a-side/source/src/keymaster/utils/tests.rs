@@ -326,20 +326,24 @@ fn tags_without_wire_variants_are_dropped() {
 }
 
 #[test]
-fn min_seconds_between_ops_is_accepted_and_dropped() {
-    for value in [
-        KeyParameterValue::Integer(30),
-        KeyParameterValue::Blob(vec![1]),
-    ] {
-        assert!(matches!(
-            KmKeyParameter {
-                tag: Tag::MIN_SECONDS_BETWEEN_OPS,
-                value,
-            }
-            .to_km_optional(KeyMintDevice::KEY_MINT_V5),
-            Ok(None)
-        ));
-    }
+fn min_seconds_between_ops_survives_wire_conversion() {
+    let tag = Tag::MIN_SECONDS_BETWEEN_OPS;
+    assert!(matches!(
+        KmKeyParameter {
+            tag,
+            value: KeyParameterValue::Integer(30)
+        }
+        .to_km_optional(KeyMintDevice::KEY_MINT_V5),
+        Ok(Some(KeyParam::MinSecondsBetweenOps(30)))
+    ));
+    assert!(matches!(
+        KmKeyParameter {
+            tag,
+            value: KeyParameterValue::Blob(vec![1])
+        }
+        .to_km_optional(KeyMintDevice::KEY_MINT_V5),
+        Err(ValueNotRecognized::Integer)
+    ));
 }
 
 #[test]

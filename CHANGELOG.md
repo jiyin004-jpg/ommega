@@ -1,5 +1,21 @@
 # A 端模块更新日志
 
+## 未发布
+
+### 中文
+
+- 新增内置 PIF：可在面板里从每日设备表选择 Pixel，只在 GMS unstable 与 Play Store 进程内伪装机型、品牌和系统指纹。需要自行启用 Zygisk Next。
+- 新增本机 RKP Keybox 签发：通过设备自身的硬件 RKP（AIDL V1 / 高通 native V1、V2）向 Google 申请证书链，结果先暂存，确认后导入 `keybox_tee.xml`。
+- 导入 RKP 结果时会重新校验 Google 根、有效期、私钥匹配与 CA 约束。
+- WebUI 设置页新增 PIF 分页与 RKP 签发卡片。
+
+### English
+
+- Added built-in PIF: pick a Pixel from the daily device catalog and spoof the model, brand and build fingerprint only inside GMS unstable and Play Store. Requires Zygisk Next.
+- Added local RKP Keybox issuance: obtains a certificate chain from Google through the device's hardware RKP (AIDL V1, Qualcomm native V1/V2). Results are staged first and imported into `keybox_tee.xml` after confirmation.
+- Import revalidates the Google root, validity dates, private-key match and CA constraints.
+- The WebUI settings page gained a PIF tab and an RKP issuance card.
+
 ## 1.8.1
 
 ### 中文

@@ -24,13 +24,21 @@ except ModuleNotFoundError:
 
 
 REPO_ROOT = Path(__file__).resolve().parent
-TARGET_ROOT = REPO_ROOT / "target"
+# Honor CARGO_TARGET_DIR: on Windows a repository path containing non-ASCII
+# characters breaks the mingw linker used for host proc-macros, so builds must
+# put their target tree on an ASCII path.
+_target_dir_env = os.environ.get("CARGO_TARGET_DIR")
+if _target_dir_env:
+    TARGET_ROOT = Path(_target_dir_env).expanduser()
+    if not TARGET_ROOT.is_absolute():
+        TARGET_ROOT = (REPO_ROOT / TARGET_ROOT).resolve()
+else:
+    TARGET_ROOT = REPO_ROOT / "target"
 
 # 版本号唯一来源：仓库根的 VERSION（三端同号，b-app 跟 B 端一起走）。
 VERSION_FILE = REPO_ROOT.parent.parent / "VERSION"
 
 # 构建时现生成的本地兜底 ATTK（PKCS#8 PEM，不要提交，*.pem 已被 .gitignore 排掉）。
-SOTER_ATTK_PATH = REPO_ROOT / "ommega-injector" / "assets" / "soter_attk.pem"
 
 
 def ensure_cargo_config() -> None:
@@ -80,11 +88,18 @@ RESETPROP_PACKAGE = "ommega-resetprop"
 RESETPROP_BIN = "resetprop"
 RESETPROP_TARGET_DIR = TARGET_ROOT / "resetprop"
 
+# Zygisk PIF payload. Only 64-bit ABIs are packaged; 32-bit Zygisk builds are
+# not part of the supported matrix (customize.sh tolerates a missing payload).
+PIF_SPOOF_PACKAGE = "pif-spoof"
+PIF_SPOOF_LIBRARY = "libpif_spoof.so"
+PIF_SPOOF_ABIS = ("arm64-v8a", "x86_64")
+
 REQUIRED_TEMPLATE_FILES = (
     "customize.sh",
     "daemon-injector",
     "injector.toml",
     "layout.sh",
+    "ommega-cli.sh",
     "module.prop",
     "post-fs-data.sh",
     "service.sh",
@@ -107,6 +122,7 @@ MODULE_TEXT_FILES = (
     "keybox_strongbox.xml",
     "layout.sh",
     "module.prop",
+    "ommega-cli.sh",
     "post-fs-data.sh",
     "sepolicy.rule",
     "sepolicy_apply.sh",
@@ -321,6 +337,37 @@ def copy_binary(binary: Path, output_name: str, abi: str, stage_dir: Path) -> No
     dest_path = dest_dir / output_name
     shutil.copy2(binary, dest_path)
     print(f"Copied {binary} to {dest_path}")
+
+
+def build_pif_spoof(*, abi: str, target: str, release: bool) -> Path:
+    """Build the Zygisk PIF cdylib for one ABI."""
+    build_type = "release" if release else "debug"
+    print(f"Building {PIF_SPOOF_PACKAGE} for {abi} ({target}, {build_type})...")
+    cmd = [
+        "cargo",
+        "build",
+        "--target",
+        target,
+        "-p",
+        PIF_SPOOF_PACKAGE,
+        "--lib",
+    ]
+    if release:
+        cmd.append("--release")
+    run(cmd)
+    library_path = TARGET_ROOT / target / build_type / PIF_SPOOF_LIBRARY
+    if not library_path.exists():
+        raise FileNotFoundError(f"Built PIF cdylib not found at {library_path}")
+    return library_path
+
+
+def copy_zygisk_payload(library: Path, abi: str, stage_dir: Path) -> None:
+    payload_dir = stage_dir / "zygisk"
+    payload_dir.mkdir(parents=True, exist_ok=True)
+    destination = payload_dir / f"{abi}.so"
+    shutil.copy2(library, destination)
+    os.chmod(destination, 0o755)
+    print(f"Copied {library} to {destination}")
 
 
 def build_policy_tool(abi: str) -> Path:
@@ -567,6 +614,11 @@ def build_package_for_abi(
                 bin_name=spec["bin"],
             )
         built_binaries["resetprop"] = build_resetprop(abi=abi, target=target, release=release)
+        pif_payload = (
+            build_pif_spoof(abi=abi, target=target, release=release)
+            if abi in PIF_SPOOF_ABIS
+            else None
+        )
 
         if abi in ("arm64-v8a", "arm64"):
             verify_pathmask_kos()
@@ -585,6 +637,8 @@ def build_package_for_abi(
         copy_policy_tool(stage_dir, abi)
         if abi == ADBRD_ABI:
             copy_adbrd(stage_dir)
+        if pif_payload is not None:
+            copy_zygisk_payload(pif_payload, abi, stage_dir)
 
         modify_module_prop(stage_dir, version, vcode, git_hash)
         normalize_module_text_files(stage_dir)
@@ -644,6 +698,12 @@ def build_combined_package(
                 target=ABI_TO_TARGET[abi],
                 release=release,
             )
+            if abi in PIF_SPOOF_ABIS:
+                compiled["pif-spoof"] = build_pif_spoof(
+                    abi=abi,
+                    target=ABI_TO_TARGET[abi],
+                    release=release,
+                )
             return abi, compiled
 
         # Different ABIs land in disjoint target/<triple>/ directories with their
@@ -679,6 +739,8 @@ def build_combined_package(
             # resetprop 不在 BINARY_SPECS 里（它是独立 crate），得单独拷。
             copy_binary(built[abi]["resetprop"], "resetprop", abi, stage_dir)
             copy_policy_tool(stage_dir, abi)
+            if "pif-spoof" in built[abi]:
+                copy_zygisk_payload(built[abi]["pif-spoof"], abi, stage_dir)
         if ADBRD_ABI in abis:
             copy_adbrd(stage_dir)
 
@@ -695,41 +757,6 @@ def build_combined_package(
     finally:
         if stage_dir.exists():
             shutil.rmtree(stage_dir)
-
-
-def ensure_soter_attk() -> None:
-    """每次构建现生成一把 ATTK（PKCS#8 RSA-2048），编进 injector。
-
-    以前是从 CI secret 还原一把固定的 ASK 编进二进制；现在不内置固定材料：
-    ATTK 每次发版构建时按当时时间重新生成一把自签的，进了二进制就不再变（除非
-    设备上手动换 ATTK 文件）；ASK 由运行时按 uid 现生成、落盘复用。
-    """
-    path = SOTER_ATTK_PATH
-    path.parent.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds")
-    tmp = path.with_name(path.name + ".tmp")
-    run(
-        [
-            "openssl",
-            "genpkey",
-            "-algorithm",
-            "RSA",
-            "-pkeyopt",
-            "rsa_keygen_bits:2048",
-            "-out",
-            os.fspath(tmp),
-        ]
-    )
-    # 生成完当场验一遍，坏钥匙宁可构建失败也不要编进包里。
-    run(["openssl", "pkey", "-in", os.fspath(tmp), "-noout", "-check"])
-    body = tmp.read_text(encoding="ascii")
-    tmp.unlink()
-    with path.open("w", encoding="ascii", newline="\n") as fh:
-        fh.write(f"# ommega local ATTK, generated at {stamp}\n")
-        fh.write(body)
-        if not body.endswith("\n"):
-            fh.write("\n")
-    print(f"Generated a fresh self-signed ATTK at {path} ({stamp})")
 
 
 def main() -> None:
@@ -782,7 +809,6 @@ def main() -> None:
     args = parser.parse_args()
 
     ensure_cargo_config()
-    ensure_soter_attk()
 
     version = get_version()
     vcode = str(args.version_code) if args.version_code else version_code(version)

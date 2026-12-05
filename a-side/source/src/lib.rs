@@ -33,11 +33,18 @@ pub mod inproc;
 pub mod keybox;
 pub mod keymaster;
 pub mod keymint;
+pub mod local_rkp;
+pub mod local_rkp_artifacts;
 pub mod logging;
 pub mod macros;
+pub mod ommega_data;
+pub mod pif_spoof;
+pub mod pif_state;
 pub mod plat;
 pub mod proto;
 pub mod remote;
+pub mod rkp_aidl;
+pub mod rkp_exchange;
 pub mod selinux;
 pub mod soter_cpu_id;
 pub mod soter_host_health;
@@ -46,6 +53,7 @@ pub mod soter_store;
 pub mod stealth;
 pub mod utils;
 pub mod watchdog;
+pub mod webui_cli;
 
 include!(concat!(env!("OUT_DIR"), "/aidl.rs"));
 // include!( "./aidl.rs"); // for development only
@@ -216,19 +224,21 @@ pub(crate) fn prepare_android_storage() {
 
         // keybox 是密钥材料（只有 keystore 域用），其余是共享数据：`config*` /
         // `injector.toml` 给面板和注入器读，日志给 app 域读。
-        let mode = if file.ends_with(".xml") {
-            0o600
+        let (mode, gid) = if file == root_path!("soter_attk.pem") {
+            (0o640, kmr_common::consts::AID_SYSTEM)
+        } else if file.ends_with(".xml") {
+            (0o600, KEYSTORE_GID)
         } else if file.contains("/logs/") {
-            0o666
+            (0o666, KEYSTORE_GID)
         } else {
-            0o644
+            (0o644, KEYSTORE_GID)
         };
 
         if let Err(e) = std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)) {
             storage_warn(format!("Failed to chmod ommega file {file}: {e:?}"));
         }
 
-        if let Err(e) = chown_path(file, KEYSTORE_UID, KEYSTORE_GID) {
+        if let Err(e) = chown_path(file, KEYSTORE_UID, gid) {
             storage_warn(format!("Failed to chown ommega file {file}: {e:?}"));
         }
     }
@@ -679,6 +689,10 @@ fn run() -> Result<()> {
     } else {
         info!("OMMEGA_KEEP_ROOT=1: staying root (skroot fallback)");
     }
+
+    // Cache the panel's PIF state/patch once and keep it fresh off the
+    // attestation path (file watcher + slow periodic refresh).
+    crate::pif_state::start();
 
     crate::keymaster::metrics_store::update_keystore_crash_count();
 

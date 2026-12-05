@@ -362,6 +362,12 @@ fn log_runtime_identity(role: &str) {
 }
 
 fn main() {
+    // 面板的一次性命令（PIF / RKP）：必须在自举和注入器逻辑之前处理，否则会被
+    // 当成 daemon 或把自己隐藏掉，WebUI 拿不到 stdout。
+    if let Some(code) = ommega::webui_cli::try_run() {
+        std::process::exit(code);
+    }
+
     // 独立 HAL / 守护 / 启动器模式转给 KeyMint 本体，判据还要带 `daemon_mode()`。
     if ommega::stealth::daemon_mode()
         || std::env::args().any(|arg| {
@@ -379,8 +385,6 @@ fn main() {
     // 成功的话这里不会返回。
     hide::hide_self("injector");
 
-    /* 自检模式：用当前生效的 ASK 签一段固定文本再验一遍，给面板一个结论。
-    纯本地密码学（微秒级，不碰网络也不碰 TEE），不会挡任何签名路径。 */
     if let Some(arg) = std::env::args().find(|arg| arg.starts_with("--soterta-serve")) {
         logging::init_logger_fallback(LevelFilter::Debug);
         let driver = if arg.ends_with("=vnd") {
@@ -396,6 +400,7 @@ fn main() {
             }
         }
     }
+    // 自检用当前生效的 ATTK 签一段固定文本再验签。
     if std::env::args().any(|arg| arg == "--soter-selftest") {
         match crate::hook::soter_local::selftest() {
             Ok(()) => {

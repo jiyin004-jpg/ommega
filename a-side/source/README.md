@@ -18,6 +18,26 @@ relay_server.
   are forwarded too. Falls back to local when the relay is unreachable
   (`fallback_local`).
 
+## Built-in PIF and local RKP issuance
+
+The WebUI settings now include two panel-driven features, both served by the
+module's own `ommega-inject` one-shot commands:
+
+- **PIF**: pick a Pixel from the daily KOWX712/PlayIntegrityFix device catalog.
+  The spoof applies only inside `com.google.android.gms.unstable` and
+  `com.android.vending`: `android.os.Build`, `ro.build.*` and `ro.product.*`.
+  The user must enable **Zygisk Next**; the module ships only the
+  `zygisk/<abi>.so` payload, not Zygisk itself. Payloads are packaged for
+  arm64-v8a and x86_64; other ABIs are told PIF is unavailable at install time
+  and everything else still works.
+- **Local RKP Keybox issuance**: uses the device's own hardware RKP (AIDL V1 or
+  the Qualcomm native V1/V2 path) to obtain a real certificate chain from
+  Google. Results are staged under
+  `/data/misc/keystore/ommega/data/rkp-artifacts/` and imported into
+  `keybox_tee.xml` only after confirmation. Import revalidates the Google root,
+  validity dates, private-key match and CA constraints; keys bound to the old
+  keybox are retired.
+
 ## Install and configure
 
 **Android 12 or above required.**

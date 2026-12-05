@@ -1,0 +1,381 @@
+//! Panel-side Play Integrity Fix profile management.
+//!
+//! Downloads the device catalog and a single Pixel profile from the fixed
+//! PlayIntegrityFix feed, validates it, and stores the canonical JSON that the
+//! bundled Zygisk module reads from the companion process.  The module itself
+//! only spoofs properties inside the GMS unstable and Play Store processes.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Read,
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    path::Path,
+    time::Duration,
+};
+
+use anyhow::{anyhow, bail, Context, Result};
+use kmr_common::{
+    consts::{KEYSTORE_GID, KEYSTORE_UID},
+    runtime::fs::atomic_replace_preserving_metadata,
+};
+use pif_common::{
+    parse_catalog, validate_product, DeviceEntry, PifProfile, MAX_CATALOG_BYTES, MAX_PROFILE_BYTES,
+    MAX_PROP_BYTES,
+};
+use serde::Serialize;
+
+use crate::ommega_data;
+
+const PROFILE_RELATIVE: &str = "pif_fingerprint.json";
+const PRIMARY_BASE: &str = "https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot";
+const FALLBACK_BASE: &str = "https://fastly.jsdelivr.net/gh/KOWX712/PlayIntegrityFix@bot";
+const JSDELIVR_HOST: &str = "fastly.jsdelivr.net";
+const RAW_HOST: &str = "raw.githubusercontent.com";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const PROCESS_NAMES: [&str; 2] = ["com.google.android.gms.unstable", "com.android.vending"];
+
+#[derive(Debug, Clone)]
+enum FeedResource {
+    Catalog,
+    Profile(String),
+}
+
+impl FeedResource {
+    fn relative_path(&self) -> String {
+        match self {
+            Self::Catalog => "device_list.json".to_string(),
+            Self::Profile(product) => format!("device_prop/{product}.prop"),
+        }
+    }
+
+    fn max_bytes(&self) -> usize {
+        match self {
+            Self::Catalog => MAX_CATALOG_BYTES,
+            Self::Profile(_) => MAX_PROP_BYTES,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Catalog => "PIF device catalog",
+            Self::Profile(_) => "PIF device profile",
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct DisabledState {
+    enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct EnabledState<'a> {
+    enabled: bool,
+    model: &'a str,
+    product: &'a str,
+    fingerprint: &'a str,
+    security_patch: &'a str,
+    device_initial_sdk_int: i32,
+    spoof_build: bool,
+    spoof_props: bool,
+    spoof_vending_build: bool,
+}
+
+pub fn list_devices() -> Result<String> {
+    let entries = download_catalog()?;
+    serde_json::to_string(&entries).context("serialize PIF device catalog")
+}
+
+pub fn fingerprint_state() -> Result<String> {
+    state_json(load_profile(&profile_path())?.as_ref())
+}
+
+pub fn apply_fingerprint(
+    product: &str,
+    spoof_build: bool,
+    spoof_props: bool,
+    spoof_vending_build: bool,
+) -> Result<String> {
+    validate_product(product).map_err(anyhow::Error::msg)?;
+    let catalog = download_catalog()?;
+    let selected = catalog
+        .iter()
+        .find(|entry| entry.product == product)
+        .ok_or_else(|| anyhow!("selected product is not present in the current PIF catalog"))?;
+    let contents = download_feed(&FeedResource::Profile(product.to_string()))?;
+    let mut profile = PifProfile::from_source(selected, contents.as_bytes())
+        .map_err(anyhow::Error::msg)
+        .context("downloaded PIF profile failed validation")?;
+    profile.spoof_build = spoof_build;
+    profile.spoof_props = spoof_props;
+    profile.spoof_vending_build = spoof_vending_build;
+
+    let _lock = ommega_data::lock_data_operation(true)?;
+    persist_profile(&profile)?;
+    ommega_data::kill_processes_matching(&PROCESS_NAMES)
+        .context("refresh processes after PIF update")?;
+    state_json(Some(&profile))
+}
+
+pub fn disable_fingerprint() -> Result<String> {
+    let _lock = ommega_data::lock_data_operation(true)?;
+    remove_profile()?;
+    ommega_data::kill_processes_matching(&PROCESS_NAMES)
+        .context("refresh processes after PIF update")?;
+    state_json(None)
+}
+
+fn profile_path() -> std::path::PathBuf {
+    ommega_data::data_path(PROFILE_RELATIVE)
+}
+
+fn download_catalog() -> Result<Vec<DeviceEntry>> {
+    let contents = download_feed(&FeedResource::Catalog)?;
+    parse_catalog(contents.as_bytes()).map_err(anyhow::Error::msg)
+}
+
+fn download_feed(resource: &FeedResource) -> Result<String> {
+    let relative = resource.relative_path();
+    let primary = format!("{PRIMARY_BASE}/{relative}");
+    let fallback = format!("{FALLBACK_BASE}/{relative}");
+    match fetch_text(&primary, resource) {
+        Ok(contents) => Ok(contents),
+        Err(primary_error) => fetch_text(&fallback, resource).with_context(|| {
+            format!("both PIF feed sources failed; primary source error: {primary_error:#}")
+        }),
+    }
+}
+
+fn fetch_text(url: &str, resource: &FeedResource) -> Result<String> {
+    validate_feed_url(url, resource)?;
+    let client = reqwest::blocking::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(REQUEST_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .user_agent("ommegaclient-a/1.3")
+        .build()
+        .context("build PIF feed client")?;
+    let response = client
+        .get(url)
+        .send()
+        .with_context(|| format!("fetch {}", resource.label()))?;
+    if !response.status().is_success() {
+        bail!(
+            "{} fetch returned HTTP {}",
+            resource.label(),
+            response.status().as_u16()
+        );
+    }
+    let limit = resource.max_bytes() as u64;
+    let mut bytes = Vec::new();
+    response
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read {}", resource.label()))?;
+    if bytes.len() > resource.max_bytes() {
+        bail!("{} exceeds its size limit", resource.label());
+    }
+    String::from_utf8(bytes).with_context(|| format!("{} is not valid UTF-8", resource.label()))
+}
+
+fn validate_feed_url(url: &str, resource: &FeedResource) -> Result<()> {
+    let parsed = reqwest::Url::parse(url).context("parse PIF feed URL")?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.port().is_some_and(|port| port != 443)
+    {
+        bail!("{} URL is outside the fixed feed path", resource.label());
+    }
+    let relative = resource.relative_path();
+    let host = parsed.host_str().unwrap_or_default();
+    let jsdelivr_path = format!("/gh/KOWX712/PlayIntegrityFix@bot/{relative}");
+    let raw_path = format!("/KOWX712/PlayIntegrityFix/bot/{relative}");
+    let allowed = (host.eq_ignore_ascii_case(JSDELIVR_HOST) && parsed.path() == jsdelivr_path)
+        || (host.eq_ignore_ascii_case(RAW_HOST) && parsed.path() == raw_path);
+    if !allowed {
+        bail!("{} URL is outside the fixed feed path", resource.label());
+    }
+    Ok(())
+}
+
+fn state_json(profile: Option<&PifProfile>) -> Result<String> {
+    match profile {
+        Some(profile) => {
+            profile.validate().map_err(anyhow::Error::msg)?;
+            serde_json::to_string(&EnabledState {
+                enabled: true,
+                model: &profile.model,
+                product: &profile.product,
+                fingerprint: &profile.fingerprint,
+                security_patch: &profile.security_patch,
+                device_initial_sdk_int: profile.initial_sdk_int(),
+                spoof_build: profile.spoof_build,
+                spoof_props: profile.spoof_props,
+                spoof_vending_build: profile.spoof_vending_build,
+            })
+        }
+        None => serde_json::to_string(&DisabledState { enabled: false }),
+    }
+    .context("serialize PIF fingerprint state")
+}
+
+fn load_profile(path: &Path) -> Result<Option<PifProfile>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspect PIF profile {}", path.display()))
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        bail!("PIF profile path is not a regular file: {}", path.display());
+    }
+    if metadata.len() > MAX_PROFILE_BYTES as u64 {
+        bail!("PIF profile exceeds the 4 KiB limit");
+    }
+    let contents =
+        fs::read(path).with_context(|| format!("read PIF profile {}", path.display()))?;
+    let profile = PifProfile::from_json(&contents).map_err(anyhow::Error::msg)?;
+    let canonical = profile.to_canonical_json().map_err(anyhow::Error::msg)?;
+    if contents != canonical.as_bytes() {
+        bail!("PIF profile is not canonical JSON");
+    }
+    Ok(Some(profile))
+}
+
+fn persist_profile(profile: &PifProfile) -> Result<()> {
+    let contents = profile.to_canonical_json().map_err(anyhow::Error::msg)?;
+    let path = profile_path();
+    validate_profile_target(&path)?;
+    atomic_replace_preserving_metadata(
+        &path,
+        contents.as_bytes(),
+        0o600,
+        KEYSTORE_UID,
+        KEYSTORE_GID,
+    )
+    .with_context(|| format!("atomically replace PIF profile {}", path.display()))?;
+    validate_profile_target(&path)?;
+    enforce_profile_metadata(&path)?;
+    let saved = load_profile(&path)?.ok_or_else(|| anyhow!("PIF profile vanished after write"))?;
+    if &saved != profile {
+        bail!("PIF profile read-back does not match the requested profile");
+    }
+    Ok(())
+}
+
+fn validate_profile_target(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("PIF profile path has no parent"))?;
+    let parent_metadata = fs::symlink_metadata(parent)
+        .with_context(|| format!("inspect PIF state directory {}", parent.display()))?;
+    if parent_metadata.file_type().is_symlink() || !parent_metadata.file_type().is_dir() {
+        bail!(
+            "PIF state parent is not a real directory: {}",
+            parent.display()
+        );
+    }
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            bail!("PIF profile path is not a regular file: {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+fn enforce_profile_metadata(path: &Path) -> Result<()> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("reopen PIF profile {}", path.display()))?;
+    if unsafe { libc::fchown(file.as_raw_fd(), KEYSTORE_UID, KEYSTORE_GID) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("set PIF profile owner");
+    }
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("set PIF profile mode");
+    }
+    file.sync_all().context("sync PIF profile metadata")?;
+    Ok(())
+}
+
+fn remove_profile() -> Result<()> {
+    let path = profile_path();
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_file() => {
+            bail!("PIF profile path is not a regular file: {}", path.display())
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("inspect PIF profile before removal"),
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("PIF profile path has no parent"))?;
+    fs::remove_file(&path).with_context(|| format!("remove PIF profile {}", path.display()))?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .context("sync PIF state directory after removal")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feed_url_allowlist_rejects_lookalikes() {
+        let catalog = FeedResource::Catalog;
+        assert!(validate_feed_url(
+            "https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_list.json",
+            &catalog
+        )
+        .is_ok());
+        assert!(validate_feed_url(
+            "https://fastly.jsdelivr.net/gh/KOWX712/PlayIntegrityFix@bot/device_list.json",
+            &catalog
+        )
+        .is_ok());
+        for url in [
+            "http://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_list.json",
+            "https://evil.example/KOWX712/PlayIntegrityFix/bot/device_list.json",
+            "https://raw.githubusercontent.com/other/PlayIntegrityFix/bot/device_list.json",
+            "https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_list.json?x=1",
+            "https://user@raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_list.json",
+        ] {
+            assert!(validate_feed_url(url, &catalog).is_err(), "{url}");
+        }
+        let profile = FeedResource::Profile("oriole_beta".to_string());
+        assert!(validate_feed_url(
+            "https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_prop/oriole_beta.prop",
+            &profile
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn process_names_match_only_exact_and_subprocesses() {
+        assert!(ommega_data::process_name_matches(
+            "com.android.vending",
+            "com.android.vending"
+        ));
+        assert!(ommega_data::process_name_matches(
+            "com.android.vending:background",
+            "com.android.vending"
+        ));
+        assert!(!ommega_data::process_name_matches(
+            "com.android.vending.evil",
+            "com.android.vending"
+        ));
+        assert!(!ommega_data::process_name_matches(
+            "com.google.android.gms",
+            "com.google.android.gms.unstable"
+        ));
+    }
+}

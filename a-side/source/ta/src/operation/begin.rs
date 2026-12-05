@@ -37,24 +37,14 @@ use log::{info, warn};
 use std::vec::Vec;
 
 impl crate::KeyMintTa {
-    /// 当前墙钟时间（毫秒）。
-    ///
-    /// 时间类授权（ACTIVE/EXPIRE_DATETIME）按规范就是「毫秒数」对齐墙钟，所以不能用
-    /// `imp.clock`（那是签 auth token 用的安全时钟，跟墙钟有偏差；拿它比对会把
-    /// `ACTIVE_DATETIME = 当前时间` 这种正当请求判成「未来」）。
-    pub(crate) fn now_ms(&self) -> Option<u64> {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .map(|d| d.as_millis() as u64)
-    }
-
-    pub(crate) fn begin_operation(
+    /// The optional legacy limit comes from the authorized key's Keystore metadata.
+    pub fn begin_operation(
         &mut self,
         purpose: KeyPurpose,
         key_blob: &[u8],
         params: Vec<KeyParam>,
         auth_token: Option<HardwareAuthToken>,
+        legacy_min_seconds: Option<u32>,
     ) -> Result<InternalBeginResult, Error> {
         let op_idx = self.new_operation_index()?;
 
@@ -68,7 +58,7 @@ impl crate::KeyMintTa {
         // Validate parameters.
         let key_chars = characteristics_at(&characteristics, self.hw_info.security_level)?;
         check_begin_params(key_chars, purpose, &params)?;
-        self.check_begin_auths(key_chars, key_blob)?;
+        self.check_begin_auths(key_chars, key_blob, legacy_min_seconds)?;
 
         let trusted_conf_data = if purpose == KeyPurpose::Sign
             && get_bool_tag_value!(key_chars, TrustedConfirmationRequired)?
@@ -394,7 +384,12 @@ impl crate::KeyMintTa {
     }
 
     /// Check TA-specific key authorizations on `begin()`.
-    fn check_begin_auths(&mut self, key_chars: &[KeyParam], key_blob: &[u8]) -> Result<(), Error> {
+    fn check_begin_auths(
+        &mut self,
+        key_chars: &[KeyParam],
+        key_blob: &[u8],
+        legacy_min_seconds: Option<u32>,
+    ) -> Result<(), Error> {
         if self.dev.bootloader.done() && get_bool_tag_value!(key_chars, BootloaderOnly)? {
             return Err(km_err!(
                 InvalidKeyBlob,
@@ -413,22 +408,17 @@ impl crate::KeyMintTa {
         // 以前为了在 TA 里也查一份，把这些 tag 往 TEE 组塞，结果证书的
         // hardwareEnforced 里多出一组 AOSP 不会有的时间授权，已经拆了。
 
+        // AOSP `AuthorizeBegin`：先查距上次 begin 是否够久，通过了才把这次记下来。
+        let min_seconds = get_opt_tag_value!(key_chars, MinSecondsBetweenOps)?
+            .copied()
+            .or(legacy_min_seconds);
+        if let Some(min_seconds) = min_seconds.filter(|seconds| *seconds != 0) {
+            let key_id = self.key_id(key_blob)?;
+            self.check_and_register_access(key_id, min_seconds)?;
+        }
         if let Some(max_uses) = get_opt_tag_value!(key_chars, MaxUsesPerBoot)? {
-            // Track the use count for this key.
             let key_id = self.key_id(key_blob)?;
             self.update_use_count(key_id, *max_uses)?;
-        }
-        // AOSP `AuthorizeBegin`：先查距上次 begin 是否够久，通过了才把这次记下来。
-        if let Some(min_seconds) = get_opt_tag_value!(key_chars, MinSecondsBetweenOps)? {
-            let key_id = self.key_id(key_blob)?;
-            if !self.min_time_between_ops_passed(*min_seconds, &key_id) {
-                return Err(km_err!(
-                    KeyRateLimitExceeded,
-                    "operations on this key are rate limited ({}s)",
-                    min_seconds
-                ));
-            }
-            self.register_access_time(key_id);
         }
         Ok(())
     }
