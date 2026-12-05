@@ -366,7 +366,9 @@
       color:var(--fg);font-size:13px;line-height:1.35;overflow-wrap:anywhere;cursor:pointer}
   .rkp-protocol:has(input:checked){background:var(--selected-glass);color:var(--accent-ink)}
   .rkp-protocol input{flex:none;width:16px;height:16px;margin:0;accent-color:var(--accent)}
-  .rkp-list{max-height:min(40vh,340px);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+  /* 不再自己开洞：嵌套的 overflow:auto 在 WebView 里手势经常抢不过来（这个列表滑不动）。
+     条目多了就让整页变长，靠页面自己的纵向滚动，稳得多。 */
+  .rkp-list{display:flex;flex-direction:column}
   .rkp-item{padding:10px 0;border-bottom:1px solid var(--line)}
   .rkp-item:first-child{padding-top:4px}
   .rkp-item-meta{display:grid;gap:2px;overflow-wrap:anywhere}
