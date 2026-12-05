@@ -1363,10 +1363,14 @@ fn resolve_boot_patch_source(
     vendor: Option<String>,
     bootimage_date: Option<String>,
 ) -> Option<(String, &'static str)> {
-    if let Some(value) = props_conf {
+    // 手填值先过一道格式校验：脏值（带注释、少一位、写成 latest 之类）如果直接
+    // 落进 patch.state，出证侧会解析失败，连 KeyMint 都起不来。宁可不采用这一档，
+    // 落到下面的真值上。
+    let authored_present = props_conf.is_some() || declared.is_some();
+    if let Some(value) = props_conf.and_then(clean_patchlevel) {
         return Some((value, "props.conf"));
     }
-    if let Some(value) = declared {
+    if let Some(value) = declared.and_then(clean_patchlevel) {
         return Some((value, "config.toml"));
     }
     match boot_image {
@@ -1377,6 +1381,10 @@ fn resolve_boot_patch_source(
             ));
         }
     }
+    // 伪装值写了但不合法时，上面会落到真值；留一条日志免得看着像没生效。
+    if authored_present {
+        log("boot patch: authored value is not YYYY-MM-DD/YYYYMMDD; using the real one");
+    }
     if let Some(value) = vendor
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
@@ -1384,6 +1392,20 @@ fn resolve_boot_patch_source(
         return Some((value, "vendor"));
     }
     bootimage_date.map(|value| (value, "bootimage build date"))
+}
+
+/// 补丁级别只认 `YYYY-MM-DD` / `YYYYMMDD` 两种形状（以及 `2026-09` 这种只到月的）。
+fn clean_patchlevel(value: String) -> Option<String> {
+    let text = value.trim();
+    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+    let shaped = matches!(text.len(), 7 | 8 | 10)
+        && digits.len() == text.len() - text.chars().filter(|c| *c == '-').count();
+    let dashed = text.len() == 10
+        && text.as_bytes().get(4) == Some(&b'-')
+        && text.as_bytes().get(7) == Some(&b'-');
+    let compact = text.len() == 8;
+    let monthly = text.len() == 7 && text.as_bytes().get(4) == Some(&b'-');
+    (shaped && (dashed || compact || monthly)).then(|| text.to_string())
 }
 
 /// props.conf 里手写的 boot 补丁（伪装参数那页）。三个变体任一有值即算。
@@ -1402,7 +1424,12 @@ fn write_patch_state(value: &str, source: &str) {
     }
     if let Err(error) = fs::write(path, body.as_bytes()) {
         log(&format!("boot patch: cannot write {path}: {error}"));
+        return;
     }
+    // keystore 域要读这份；守护的 umask 若是 077，写出来就是 0600 root，
+    // TA 读不到会静默退回 AVB 值，两边又不一致。
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
 }
 
 /// config.toml `[trust] boot_patchlevel` 里手写的值（auto/latest 不算）。
