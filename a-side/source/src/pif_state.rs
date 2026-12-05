@@ -190,6 +190,12 @@ fn load_snapshot(base: PatchLevels, generation: u64) -> Result<PifSnapshot> {
     let contents =
         fs::read(path).with_context(|| format!("read PIF profile {}", path.display()))?;
     let profile = PifProfile::from_json(&contents).map_err(anyhow::Error::msg)?;
+    // 属性伪装关掉时（面板只让改 Build 字段），属性里的安全补丁还是真值；
+    // 证书这边就不能擅自换成 PIF 的补丁，否则应用读到的属性和证书自相矛盾。
+    if !profile.spoof_props {
+        log::info!("PIF profile has property spoofing disabled; patch levels stay real");
+        return Ok(disabled_snapshot(base, generation));
+    }
     let security_patch = if crate::config::is_security_patch_date(&profile.security_patch) {
         Some(profile.security_patch)
     } else {

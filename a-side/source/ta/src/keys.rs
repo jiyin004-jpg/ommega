@@ -1572,9 +1572,17 @@ fn persist_remote_identity(leaf_der: &[u8]) {
     if std::fs::read_to_string(PATH).ok().as_deref() == Some(out.as_str()) {
         return;
     }
-    match std::fs::write(PATH, out.as_bytes()) {
+    // 先写临时文件再 rename：根侧读到的要么是完整的旧档、要么是完整的新档。
+    // 直接截断重写的话，守护可能刚好读到只写了一半、少了末尾标记的那份，
+    // 把它当成过期存档删掉。
+    let tmp = format!("{PATH}.tmp");
+    let written = std::fs::write(&tmp, out.as_bytes()).and_then(|()| std::fs::rename(&tmp, PATH));
+    match written {
         Ok(()) => log::info!("remote device identity updated ({} bytes)", out.len()),
-        Err(e) => log::warn!("write {PATH} failed: {e}"),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            log::warn!("write {PATH} failed: {e}");
+        }
     }
 }
 

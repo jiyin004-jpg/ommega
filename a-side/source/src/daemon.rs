@@ -126,6 +126,8 @@ pub fn run(extra: Vec<String>) -> ! {
     // 独立 HAL 起不来时的退避：它要是每次都在启动阶段就死，别每 100 秒重拉一次。
     let mut hal_backoff = Duration::ZERO;
     loop {
+        // props.conf 变化与 inproc 健不健康无关，每拍都看一次（内部按内容比对，很便宜）。
+        watch_props_conf();
         let inproc_wanted = inproc_keymint_enabled();
         let healthy = inproc_wanted && inproc_healthy();
 
@@ -310,7 +312,6 @@ fn idle_tick(last_sync: &mut std::time::Instant) {
         *last_sync = std::time::Instant::now();
         sync_remote_identity();
     }
-    watch_props_conf();
     sleep(TICK);
 }
 
@@ -343,7 +344,12 @@ fn watch_props_conf() {
     *guard = Some(current);
     drop(guard);
 
-    log("props.conf changed; recomputing boot patch and restarting keymint");
+    log("props.conf changed; recomputing patch values and restarting keymint");
+    // 所有归一都重跑：面板上「清空某一项」也走这里，只重算 boot 的话其余项会
+    // 一直停在开机时写的旧值上，用户以为清掉了。
+    normalize_vbmeta_digest();
+    normalize_patch_props();
+    normalize_identity_props();
     normalize_boot_patch();
     // 让主循环那一拍看到重启请求：会 kill 掉旧 keymint，下一轮带着新 patch.state 重拉。
     let _ = fs::write(RESTART_FILE, b"");
@@ -1506,20 +1512,24 @@ fn sync_remote_identity() {
     // 不是这次开机写的（比如服务器上根本没有 B、链是本地出的），旧值就不能再
     // 往属性上刷 —— 直接丢掉，回退到伪装值或设备真值。
     if let Err(reason) = remote_identity_is_current(&identity, &configured) {
+        // 删之前再看一眼：刚写完的文件可能刚好被重写，这轮先放过。
+        if fs::read_to_string(REMOTE_IDENTITY).ok().as_deref() != Some(identity.as_str()) {
+            return;
+        }
         log(&format!(
             "remote identity: {reason}; dropping it and falling back to authored/real values"
         ));
         let _ = fs::remove_file(REMOTE_IDENTITY);
         let _ = fs::remove_file(REMOTE_IDENTITY_APPLIED);
+        // 身份和摘要也跟着回真实值，不然删了档证书对上了、属性还停在旧 B 上。
+        normalize_identity_props();
+        normalize_vbmeta_digest();
         normalize_boot_patch();
         lock_down_boot_state();
         return;
     }
-    // 面板「伪装参数」里手写过身份就以面板为准。
-    if fs::read_to_string(PROPS_CONF)
-        .ok()
-        .is_some_and(|text| config_value(&text, "ro.product.model").is_some())
-    {
+    // 面板手写过身份就以面板为准。
+    if props_conf_value("ro.product.model").is_some() {
         lock_down_boot_state();
         return;
     }
@@ -1568,15 +1578,24 @@ fn sync_remote_identity() {
     }
 
     // boot 补丁日期：链里是 YYYYMMDD（tag 708），和面板那套属性对齐。
-    if let Some(boot) = identity_value(&identity, "boot_patchlevel") {
-        if boot.len() == 8 && boot.chars().all(|c| c.is_ascii_digit()) {
-            let (y, m, d) = (&boot[0..4], &boot[4..6], &boot[6..8]);
-            let text = format!("{y}-{m}-{d}");
-            for prop in BOOT_PATCH_PROPS {
-                set_prop(prop, &text);
-            }
-            if let Some(epoch) = epoch_from_ymd(y, m, d) {
-                set_prop("ro.bootimage.build.date.utc", &epoch.to_string());
+    //
+    // 面板手填了就不再拿 B 的值覆盖：patch.state（出证用）记的是伪装值，
+    // 两边谁最后跑谁赢，会造成证书和属性各说一套。
+    if props_conf_explicit_boot_patch().is_none() {
+        if let Some(boot) = identity_value(&identity, "boot_patchlevel") {
+            if boot.len() == 8 && boot.chars().all(|c| c.is_ascii_digit()) {
+                let (y, m, d) = (&boot[0..4], &boot[4..6], &boot[6..8]);
+                let text = format!("{y}-{m}-{d}");
+                // 同一台机器上这几个属性可能写不进去，每 10 秒重试一轮会把日志和
+                // resetprop 都刷满；同一个值一分钟内只试一次就够。
+                if boot_patch_write_due(&text) {
+                    for prop in BOOT_PATCH_PROPS {
+                        set_prop(prop, &text);
+                    }
+                    if let Some(epoch) = epoch_from_ymd(y, m, d) {
+                        set_prop("ro.bootimage.build.date.utc", &epoch.to_string());
+                    }
+                }
             }
         }
     }
@@ -1590,6 +1609,27 @@ fn sync_remote_identity() {
         // 只落标记，不自动重启 zygote。
         let _ = fs::write(REMOTE_IDENTITY_UPDATED, format!("{brand}/{model}\n"));
     }
+}
+
+/// boot 补丁属性的重试节流：同一个值一分钟内只写一轮。
+///
+/// 这几个属性在不少 ROM 上写不进去或被 init 刷回原值，不节流就是每 10 秒一轮
+/// resetprop（每轮还要试几个候选二进制），日志和 fork 都撑不住。
+fn boot_patch_write_due(value: &str) -> bool {
+    use std::sync::Mutex;
+    const RETRY: Duration = Duration::from_secs(60);
+    static LAST: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+    let mut guard = match LAST.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some((previous, at)) = guard.as_ref() {
+        if previous == value && at.elapsed() < RETRY {
+            return false;
+        }
+    }
+    *guard = Some((value.to_string(), std::time::Instant::now()));
+    true
 }
 
 /// 证书那边固定声明「已锁定 + 已验证」，属性必须同一口径 —— 不看 B 自报的状态。
