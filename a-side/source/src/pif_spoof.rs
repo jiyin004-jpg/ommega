@@ -27,6 +27,10 @@ use serde::Serialize;
 use crate::ommega_data;
 
 const PROFILE_RELATIVE: &str = "pif_fingerprint.json";
+/// 设备表缓存：面板打开时先读这份，网络差也不会卡在等 GitHub 上。
+const CATALOG_CACHE_RELATIVE: &str = "pif_catalog_cache.json";
+/// 单个机型的源 profile 缓存：网络不通时退到上次下到的那份。
+const PROFILE_CACHE_PREFIX: &str = "pif_profile_cache_";
 const PRIMARY_BASE: &str = "https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot";
 const FALLBACK_BASE: &str = "https://fastly.jsdelivr.net/gh/KOWX712/PlayIntegrityFix@bot";
 const JSDELIVR_HOST: &str = "fastly.jsdelivr.net";
@@ -82,8 +86,12 @@ struct EnabledState<'a> {
     spoof_vending_build: bool,
 }
 
-pub fn list_devices() -> Result<String> {
-    let entries = download_catalog()?;
+pub fn list_devices(refresh: bool) -> Result<String> {
+    // 不刷新时优先用缓存：打开面板不该为了一个每天才变的列表去连 GitHub。
+    let entries = match (refresh, cached_catalog()) {
+        (false, Some(entries)) => entries,
+        _ => download_catalog()?,
+    };
     serde_json::to_string(&entries).context("serialize PIF device catalog")
 }
 
@@ -98,12 +106,27 @@ pub fn apply_fingerprint(
     spoof_vending_build: bool,
 ) -> Result<String> {
     validate_product(product).map_err(anyhow::Error::msg)?;
-    let catalog = download_catalog()?;
+    // 选中的机型必须在设备表里；缓存里没有就联网重拉一次。
+    let catalog = match cached_catalog() {
+        Some(entries) if entries.iter().any(|entry| entry.product == product) => entries,
+        _ => download_catalog()?,
+    };
     let selected = catalog
         .iter()
         .find(|entry| entry.product == product)
         .ok_or_else(|| anyhow!("selected product is not present in the current PIF catalog"))?;
-    let contents = download_feed(&FeedResource::Profile(product.to_string()))?;
+    // 源 profile 每次都试最新的；连不上时退到上次缓存的那份，面板不至于“点应用就报错”。
+    let contents = match download_feed(&FeedResource::Profile(product.to_string())) {
+        Ok(contents) => {
+            if let Err(error) = write_cache(&profile_cache_relative(product), &contents) {
+                log::warn!("PIF profile cache not written: {error:#}");
+            }
+            contents
+        }
+        Err(error) => cached_profile_source(product).with_context(|| {
+            format!("download PIF profile and no cached copy available: {error:#}")
+        })?,
+    };
     let mut profile = PifProfile::from_source(selected, contents.as_bytes())
         .map_err(anyhow::Error::msg)
         .context("downloaded PIF profile failed validation")?;
@@ -132,7 +155,32 @@ fn profile_path() -> std::path::PathBuf {
 
 fn download_catalog() -> Result<Vec<DeviceEntry>> {
     let contents = download_feed(&FeedResource::Catalog)?;
-    parse_catalog(contents.as_bytes()).map_err(anyhow::Error::msg)
+    let entries = parse_catalog(contents.as_bytes()).map_err(anyhow::Error::msg)?;
+    // 落一份缓存：设备表一天一变，没必要每次打开面板都联网。
+    if let Err(error) = write_cache(CATALOG_CACHE_RELATIVE, &contents) {
+        log::warn!("PIF catalog cache not written: {error:#}");
+    }
+    Ok(entries)
+}
+
+fn cached_catalog() -> Option<Vec<DeviceEntry>> {
+    let path = ommega_data::data_path(CATALOG_CACHE_RELATIVE);
+    parse_catalog(&fs::read(path).ok()?).ok()
+}
+
+fn profile_cache_relative(product: &str) -> String {
+    format!("{PROFILE_CACHE_PREFIX}{product}.json")
+}
+
+fn cached_profile_source(product: &str) -> Option<String> {
+    let path = ommega_data::data_path(&profile_cache_relative(product));
+    String::from_utf8(fs::read(path).ok()?).ok()
+}
+
+/// 缓存放数据根：只给面板自己的命令行读，不参与出证。
+fn write_cache(relative: &str, contents: &str) -> Result<()> {
+    let path = ommega_data::data_path(relative);
+    fs::write(&path, contents).with_context(|| format!("write PIF cache {}", path.display()))
 }
 
 fn download_feed(resource: &FeedResource) -> Result<String> {

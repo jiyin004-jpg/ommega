@@ -16,7 +16,12 @@ pub fn try_run() -> Option<i32> {
         "--webui-get-pif-fingerprint-state" => {
             no_args(&mut args).and_then(|()| pif_spoof::fingerprint_state())
         }
-        "--webui-list-pif-devices" => no_args(&mut args).and_then(|()| pif_spoof::list_devices()),
+        "--webui-list-pif-devices" => {
+            no_args(&mut args).and_then(|()| pif_spoof::list_devices(false))
+        }
+        "--webui-refresh-pif-devices" => {
+            no_args(&mut args).and_then(|()| pif_spoof::list_devices(true))
+        }
         "--webui-apply-pif-fingerprint" => apply_pif(&mut args),
         "--webui-disable-pif-fingerprint" => {
             no_args(&mut args).and_then(|()| pif_spoof::disable_fingerprint())

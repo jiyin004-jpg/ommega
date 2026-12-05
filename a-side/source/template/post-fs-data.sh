@@ -163,6 +163,14 @@ mkdir -p "$TARGET_DIR"
 # owner 也不在 keystore 组，落在 other 位，没有 x 就进不去、读不到 config。
 chmod 0771 "$TARGET_DIR"
 chown 1017:1017 "$TARGET_DIR"
+# 首次装上时带一份 PIF 设备表快照：面板打开那个页不用先等 GitHub（国内常常要
+# 十几到二十几秒）。面板点「刷新列表」或者后台拉到新的会把这个盖掉。
+PIF_CACHE=$TARGET_DIR/data/pif_catalog_cache.json
+if [ ! -f "$PIF_CACHE" ] && [ -f "$MODDIR/pif_catalog_cache.json" ]; then
+  mkdir -p "$TARGET_DIR/data" 2>/dev/null
+  cp "$MODDIR/pif_catalog_cache.json" "$PIF_CACHE" 2>/dev/null
+  chown 1017:1017 "$PIF_CACHE" 2>/dev/null
+fi
 # 「启用调试日志」关着时不要建任何日志目录：以前无条件 mkdir，用户关着日志也会
 # 多出两个空空的 logs 目录。真正的写日志在 `log_line` 里还要再判一次。
 debug_logging_enabled() {

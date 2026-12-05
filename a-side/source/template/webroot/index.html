@@ -2066,8 +2066,12 @@ function wireTabs(){
         if (activeTab !== 2 || pane.hidden) return;
         if (pane.id === "settings-pif"){
           refreshPifState().catch(function(){});
+          // 先用本地缓存的设备表把界面画出来（毫秒级），拿不到缓存才联网。
           loadPifDevices().catch(function(e){
             if (!pane.hidden && activeTab === 2) toast(t("pif.fetchFail", {msg: e.message}), true);
+          }).then(function(){
+            // 后台再拉一次最新的；失败不打扰用户，列表继续用缓存的那份。
+            if (!pane.hidden && activeTab === 2) loadPifDevices(true).catch(function(){});
           });
         } else {
           refreshRkpStatus().catch(function(){});
@@ -3390,7 +3394,7 @@ var pifDevicesPending = null;
 function loadPifDevices(refresh){
   if (pifDevicesPending) return pifDevicesPending;
   if (pifDevicesReady && !refresh) return Promise.resolve();
-  pifDevicesPending = runCli(["--webui-list-pif-devices"]).then(function(r){
+  pifDevicesPending = runCli([refresh ? "--webui-refresh-pif-devices" : "--webui-list-pif-devices"]).then(function(r){
     var list = cliValue(r);
     var sel = document.getElementById("pif-device");
     var keep = sel.value;
