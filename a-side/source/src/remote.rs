@@ -1282,7 +1282,7 @@ fn patch_levels_from_config(cfg: &config::Config) -> (Option<u32>, Option<u32>, 
 }
 /// Convert a "YYYY-MM-DD" patch level string to the YYYYMM integer the relay
 /// expects for KM_TAG_OS_PATCH_LEVEL (706).
-fn patch_level_to_yyyymm(value: &str) -> Option<u32> {
+pub(crate) fn patch_level_to_yyyymm(value: &str) -> Option<u32> {
     let s = value.trim();
     // 属性值不做任何假设：ROM 会写成 "2026-8"，也可能被写进别的东西。直接按字节
     // 切片一旦越界或落在非 char 边界就 panic，而 release 是 panic=abort —— 一笔
@@ -1311,7 +1311,7 @@ fn patch_level_to_yyyymm(value: &str) -> Option<u32> {
 }
 
 /// "YYYY-MM-DD" 的补丁日期转成 relay 要的 YYYYMMDD 整数（718/719 用这个格式，706 是 YYYYMM）。
-fn patch_level_to_yyyymmdd(value: &str) -> Option<u32> {
+pub(crate) fn patch_level_to_yyyymmdd(value: &str) -> Option<u32> {
     let s = value.trim();
     // 带破折号的写法：给了日就用它（哪怕是 05），没给日才补 01。
     if s.as_bytes().get(4) == Some(&b'-') {

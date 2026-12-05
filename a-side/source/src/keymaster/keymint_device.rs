@@ -1567,14 +1567,10 @@ fn pif_attestation_patchlevels() -> Option<(u32, u32, u32)> {
 /// This deliberately leaves `hal_info`/`boot_info` alone: key characteristics,
 /// upgrade checks and RKP keep the device's real patch levels.  `None` on
 /// disable guarantees no PIF values survive in later certificates.
-pub(crate) fn reapply_pif_attestation_patchlevels() -> Result<()> {
+pub(crate) fn apply_attestation_patch_levels(levels: Option<(u32, u32, u32)>) -> Result<()> {
     let _lifecycle = KM_WRAPPER_LIFECYCLE
         .lock()
         .map_err(|_| anyhow!("keymint wrapper lifecycle lock poisoned"))?;
-    // Read the snapshot only after serializing with every other reapply.  A
-    // concurrent disable may have installed `None` after an earlier read; using
-    // that stale value would write the cleared PIF override back to the TA.
-    let levels = pif_attestation_patchlevels();
     if let Some(wrapper) = KM_WRAPPER_TEE.get() {
         wrapper
             .keymint
@@ -1590,6 +1586,14 @@ pub(crate) fn reapply_pif_attestation_patchlevels() -> Result<()> {
             .set_attestation_patchlevels(levels);
     }
     Ok(())
+}
+
+/// 按当前 PIF 快照更新证书里的补丁级别（PIF 关闭时回到 HAL 启动时的值）。
+///
+/// 注意：现在证书的补丁级别统一跟 `patch.state`（见 `pif_state::refresh_and_apply`），
+/// 这个函数只留给"PIF 开关变化、但 patch.state 还没来得及重算"的瞬间兜底。
+pub(crate) fn reapply_pif_attestation_patchlevels() -> Result<()> {
+    apply_attestation_patch_levels(pif_attestation_patchlevels())
 }
 
 pub fn apply_runtime_config_update(

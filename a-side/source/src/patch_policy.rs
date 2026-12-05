@@ -167,6 +167,27 @@ fn clean(value: &str) -> Option<String> {
     shaped.then(|| text.to_string())
 }
 
+/// 落到证书里的三元组：`(os: YYYYMM, vendor: YYYYMMDD, boot: YYYYMMDD)`。
+///
+/// 缺项按相邻档补齐，全缺返回 `None`（调用方保留 HAL 启动时的值）。
+pub fn wire_levels(levels: &PatchLevels) -> Option<(u32, u32, u32)> {
+    let os = levels
+        .os
+        .as_deref()
+        .and_then(crate::remote::patch_level_to_yyyymm);
+    let vendor = levels
+        .vendor
+        .as_deref()
+        .and_then(crate::remote::patch_level_to_yyyymmdd)
+        .or(os);
+    let boot = levels
+        .boot
+        .as_deref()
+        .and_then(crate::remote::patch_level_to_yyyymmdd)
+        .or(vendor);
+    os.zip(vendor).zip(boot).map(|((o, v), b)| (o, v, b))
+}
+
 /// 补丁日期拆成 (年, 月, 日)；输入支持 `YYYY-MM-DD`、`YYYYMMDD`、`YYYY-MM`。
 fn parts(value: &str) -> Option<(u32, u32, u32)> {
     let text = value.trim();

@@ -114,10 +114,17 @@ pub fn refresh_and_apply() -> Result<()> {
         let generation = crate::config::generation();
         snapshot_for_config(&guard, generation)
     };
-    if install(next) {
-        crate::keymaster::keymint_device::reapply_pif_attestation_patchlevels()
-            .context("apply PIF attestation patch levels")?;
-    }
+    install(next);
+    // 证书里的补丁级别统一跟 daemon 落的 `patch.state`：PIF、面板伪装、config.toml、
+    // 设备真值的优先级已经在那边算过一次。daemon 是另一个进程，改了 state 不会通知
+    // 这里，所以每轮都读一次对一遍（10 秒一次，文件很小）。
+    //
+    // 之前只有 PIF 那条覆盖是运行期更新的，PIF 一关就回到 HAL 启动时固化的旧值，
+    // 于是"关掉 PIF 证书还是 PIF 的日期"。
+    let wire = crate::patch_policy::read_state()
+        .and_then(|levels| crate::patch_policy::wire_levels(&levels));
+    crate::keymaster::keymint_device::apply_attestation_patch_levels(wire)
+        .context("apply attestation patch levels")?;
     Ok(())
 }
 

@@ -327,18 +327,23 @@ fn idle_tick(last_sync: &mut std::time::Instant) {
 fn watch_props_conf() {
     use std::sync::Mutex;
     type Stamp = Option<std::time::SystemTime>;
-    /// props.conf 的内容、它的修改时间、PIF profile 的修改时间。
-    type Baseline = (Option<String>, Stamp, Stamp);
+    /// props.conf 的内容、它的修改时间、PIF profile 的修改时间、config.toml 的修改时间。
+    type Baseline = (Option<String>, Stamp, Stamp, Stamp);
     // `None` = 还没取过基线。
     static LAST: Mutex<Option<Baseline>> = Mutex::new(None);
 
-    const PIF_PROFILE: &str = "/data/misc/keystore/ommega/data/pif_fingerprint.json";
+    const PIF_PROFILE: &str = crate::consts::PIF_PROFILE;
     let current = fs::read_to_string(PROPS_CONF).ok();
     let mtime = fs::metadata(PROPS_CONF)
         .and_then(|meta| meta.modified())
         .ok();
     // PIF 开关/机型变了也要重算：它优先级最高，面板保存不会碰 props.conf。
     let pif_mtime = fs::metadata(PIF_PROFILE)
+        .and_then(|meta| meta.modified())
+        .ok();
+    // config.toml 的 [trust] 也是补丁的一档来源：手改它之后 daemon 要重算，
+    // 否则 patch.state 还是旧的，会把 config 里新写的值压回去。
+    let config_mtime = fs::metadata(crate::consts::CONFIG_TOML)
         .and_then(|meta| meta.modified())
         .ok();
     let mut guard = match LAST.lock() {
@@ -348,10 +353,10 @@ fn watch_props_conf() {
     match guard.as_ref() {
         None => {
             // 基线：开机时 normalize_all() 已经按当前内容算过一次。
-            *guard = Some((current, mtime, pif_mtime));
+            *guard = Some((current, mtime, pif_mtime, config_mtime));
             return;
         }
-        Some((previous, previous_mtime, previous_pif)) => {
+        Some((previous, previous_mtime, previous_pif, previous_config)) => {
             let rewritten = match (mtime, previous_mtime) {
                 (Some(now), Some(before)) => now > *before,
                 _ => false,
@@ -361,12 +366,16 @@ fn watch_props_conf() {
                 // 从无到有（刚启用 PIF）或刚删掉，都算变化。
                 (now, before) => now != *before,
             };
-            if *previous == current && !rewritten && !pif_rewritten {
+            let config_rewritten = match (config_mtime, previous_config) {
+                (Some(now), Some(before)) => now > *before,
+                _ => false,
+            };
+            if *previous == current && !rewritten && !pif_rewritten && !config_rewritten {
                 return;
             }
         }
     }
-    *guard = Some((current, mtime, pif_mtime));
+    *guard = Some((current, mtime, pif_mtime, config_mtime));
     drop(guard);
 
     log("props.conf changed; recomputing patch values and restarting keymint");
