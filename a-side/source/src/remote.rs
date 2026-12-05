@@ -1257,16 +1257,40 @@ fn patch_levels_from_config(cfg: &config::Config) -> (Option<u32>, Option<u32>, 
         .and_then(patch_level_to_yyyymmdd)
         .or_else(|| patch_level_to_yyyymmdd(&cfg.trust.vendor_patchlevel))
         .or(os);
-    let boot = patch_property("OMMEGA_PATCH_BOOT", "ro.boot.image.build.security_patch")
-        .or_else(|| patch_property("OMMEGA_PATCH_BOOT", "ro.boot.build.security_patch"))
-        .or_else(|| {
-            (!matches!(cfg.trust.boot_patchlevel.trim(), "auto" | "latest"))
-                .then(|| cfg.trust.boot_patchlevel.clone())
-        })
+    // boot 优先用 daemon 算好的 patch.state（和本机出证同一个来源）：直接读
+    // ro.boot.* 会把上一轮远端证书同步刷上去的值原样发回去，形成自锁：
+    // 远端签 11-05 → 守护刷属性 → 下次上报 11-05 → 远端照做，本机真值永远回不来。
+    let boot = boot_patchlevel_from_state()
         .as_deref()
         .and_then(patch_level_to_yyyymmdd)
+        .or_else(|| {
+            patch_property("OMMEGA_PATCH_BOOT", "ro.boot.image.build.security_patch")
+                .as_deref()
+                .and_then(patch_level_to_yyyymmdd)
+        })
+        .or_else(|| {
+            patch_property("OMMEGA_PATCH_BOOT", "ro.boot.build.security_patch")
+                .as_deref()
+                .and_then(patch_level_to_yyyymmdd)
+        })
+        .or_else(|| {
+            (!matches!(cfg.trust.boot_patchlevel.trim(), "auto" | "latest"))
+                .then(|| patch_level_to_yyyymmdd(&cfg.trust.boot_patchlevel))
+                .flatten()
+        })
         .or(os);
     (os, vendor, boot)
+}
+
+/// daemon 归一后的 boot 补丁（`patch.state`），出证侧读的就是同一份。
+fn boot_patchlevel_from_state() -> Option<String> {
+    let text = std::fs::read_to_string("/data/misc/keystore/ommega/patch.state").ok()?;
+    text.lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "boot_patchlevel").then(|| value.trim().to_string())
+        })
+        .filter(|value| !value.is_empty())
 }
 
 /// Convert a "YYYY-MM-DD" patch level string to the YYYYMM integer the relay
