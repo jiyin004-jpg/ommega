@@ -28,6 +28,7 @@ use zygisk_api::{
 
 use libc::{c_char, c_void};
 
+mod attest_roots;
 #[cfg(target_arch = "aarch64")]
 mod property_area;
 
@@ -36,6 +37,15 @@ const GMS_PROCESS: &str = "com.google.android.gms.unstable";
 const GMS_PACKAGE: &str = "com.google.android.gms";
 const VENDING_PROCESS: &str = "com.android.vending";
 const VENDING_PACKAGE: &str = "com.android.vending";
+/// 资源数组 hook 的作用范围：GMS 整个包、Play 商店、我们自己的测试包。
+const RES_CERT_PACKAGES: [&str; 3] = [GMS_PACKAGE, VENDING_PACKAGE, "dev.ommega.resprobe"];
+/// 设备上真正在用的 keybox（面板/服务端换过 keybox 就是这一份），companion 以
+/// root 身份读它；模块目录里那两个只是随包的模板。
+const KEYBOX_DIR: &str = "/data/misc/keystore/ommega";
+const KEYBOX_FILES: [&str; 2] = ["keybox_tee.xml", "keybox_strongbox.xml"];
+const MAX_CERTS_BYTES: usize = 32 * 1024;
+const CERT_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+const CERT_END: &str = "-----END CERTIFICATE-----";
 const IPC_TIMEOUT: Duration = Duration::from_secs(2);
 const PROPERTY_READ_SYMBOL: &CStr = c"__system_property_read_callback";
 const PROPERTY_FIND_SYMBOL: &CStr = c"__system_property_find";
@@ -141,16 +151,28 @@ impl ZygiskModule for PifSpoofModule {
     ) {
         let process = read_java_string(&mut env, args.nice_name);
         let data_dir = read_java_string(&mut env, args.app_data_dir);
-        let Some(target) = target_process(process.as_deref(), data_dir.as_deref()) else {
+        let pif_target = target_process(process.as_deref(), data_dir.as_deref());
+        let cert_target = resource_cert_target(process.as_deref(), data_dir.as_deref());
+        if pif_target.is_none() && cert_target.is_none() {
             api.set_option(ZygiskOption::DlCloseModuleLibrary);
             return;
-        };
+        }
 
         log_android(&format!(
             "PIF target selected: process={}, data_dir={}",
             process.as_deref().unwrap_or("<unknown>"),
             data_dir.as_deref().unwrap_or("<unknown>")
         ));
+
+        if cert_target.is_some() {
+            install_attestation_roots(&mut api, &mut env);
+        }
+
+        let Some(target) = pif_target else {
+            // 只要资源数组的进程，走到这里就够了。
+            api.set_option(ZygiskOption::ForceDenylistUnmount);
+            return;
+        };
 
         let loaded = match api.with_companion(read_profile_from_companion) {
             Ok(Ok(profile)) => profile,
@@ -263,6 +285,35 @@ impl ZygiskModule for PifSpoofModule {
         if PROPERTY_SPOOF.get().is_some() {
             log_property_probe();
         }
+    }
+}
+
+/// 装资源数组 hook：证书由 companion 从设备在用的那两份 keybox 里取。
+fn install_attestation_roots(api: &mut ZygiskApi<'_, V4>, env: &mut JNIEnv<'_>) {
+    let certs = match api.with_companion(read_certs_from_companion) {
+        Ok(Ok(Some(certs))) => certs,
+        Ok(Ok(None)) => {
+            log_android("attestation roots hook skipped: no certificates");
+            return;
+        }
+        Ok(Err(error)) => {
+            log_android(&format!(
+                "attestation roots hook skipped: certificate read failed: {error}"
+            ));
+            return;
+        }
+        Err(error) => {
+            log_android(&format!(
+                "attestation roots hook skipped: companion failed: {error}"
+            ));
+            return;
+        }
+    };
+    match attest_roots::install(env, certs) {
+        Ok(count) => log_android(&format!(
+            "attestation roots hook installed ({count} certificates appended to array/vendor_required_attestation_certificates)"
+        )),
+        Err(error) => log_android(&format!("attestation roots hook unavailable: {error}")),
     }
 }
 
@@ -1549,6 +1600,28 @@ fn target_process(process: Option<&str>, data_dir: Option<&str>) -> Option<PifTa
     valid_directory.then_some(target)
 }
 
+/// 资源数组 hook 的进程范围：进程名对得上包名，数据目录也得是那个包的。
+fn resource_cert_target(process: Option<&str>, data_dir: Option<&str>) -> Option<&'static str> {
+    let process = process?;
+    let package = RES_CERT_PACKAGES
+        .into_iter()
+        .find(|package| process_in_package(process, package))?;
+    let valid_directory = match data_dir {
+        None | Some("") => true,
+        Some(path) => is_package_data_dir(path, package),
+    };
+    valid_directory.then_some(package)
+}
+
+/// GMS 这类包下面还有 `com.google.android.gms.unstable` 这种点分子进程，资源数组
+/// 要盖住整包，所以 `:` 和 `.` 开头的后缀都算。
+fn process_in_package(process: &str, package: &str) -> bool {
+    process.strip_prefix(package).is_some_and(|suffix| {
+        suffix.is_empty()
+            || (suffix.len() > 1 && (suffix.starts_with(':') || suffix.starts_with('.')))
+    })
+}
+
 fn process_name_matches(process: &str, base: &str) -> bool {
     process == base
         || process
@@ -1599,6 +1672,40 @@ fn read_profile_from_companion(
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
+/// op 2：取要追加到 framework 资源数组里的证书，一行一份 PEM。
+fn read_certs_from_companion(
+    stream: &mut std::os::unix::net::UnixStream,
+) -> std::io::Result<Option<Vec<CString>>> {
+    stream.write_all(&[2])?;
+    stream.set_read_timeout(Some(IPC_TIMEOUT))?;
+    let mut length = [0u8; 4];
+    stream.read_exact(&mut length)?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length == 0 {
+        return Ok(None);
+    }
+    if length > MAX_CERTS_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "companion certificate list exceeds the limit",
+        ));
+    }
+    let mut contents = vec![0u8; length];
+    stream.read_exact(&mut contents)?;
+    let text = String::from_utf8(contents).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "companion certificate list is not UTF-8",
+        )
+    })?;
+    let certs: Vec<CString> = text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| CString::new(line).ok())
+        .collect();
+    Ok((!certs.is_empty()).then_some(certs))
+}
+
 fn companion(stream: &mut std::os::unix::net::UnixStream) {
     if stream.set_read_timeout(Some(IPC_TIMEOUT)).is_err() {
         return;
@@ -1607,13 +1714,19 @@ fn companion(stream: &mut std::os::unix::net::UnixStream) {
     if stream.read_exact(&mut operation).is_err() {
         return;
     }
-    if operation != [1] {
-        return;
-    }
-    let payload = load_profile_for_companion().unwrap_or_else(|error| {
-        log_android(&format!("PIF companion rejected profile: {error}"));
-        Vec::new()
-    });
+    let payload = match operation {
+        [1] => load_profile_for_companion().unwrap_or_else(|error| {
+            log_android(&format!("PIF companion rejected profile: {error}"));
+            Vec::new()
+        }),
+        [2] => load_certs_for_companion().unwrap_or_else(|error| {
+            log_android(&format!(
+                "attestation companion rejected certificates: {error}"
+            ));
+            Vec::new()
+        }),
+        _ => return,
+    };
     let mut frame = Vec::with_capacity(4 + payload.len());
     frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     frame.extend_from_slice(&payload);
@@ -1642,6 +1755,47 @@ fn load_profile_for_companion() -> Result<Vec<u8>, String> {
         return Err("profile file is not canonical JSON".to_string());
     }
     Ok(canonical)
+}
+
+fn load_certs_for_companion() -> Result<Vec<u8>, String> {
+    let mut certs: Vec<String> = Vec::new();
+    for name in KEYBOX_FILES {
+        let path = format!("{KEYBOX_DIR}/{name}");
+        let Ok(contents) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for cert in extract_certificates(&contents) {
+            if !certs.contains(&cert) {
+                certs.push(cert);
+            }
+        }
+    }
+    if certs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let payload = certs.join("\n");
+    if payload.len() > MAX_CERTS_BYTES {
+        return Err("certificate list is too long".to_string());
+    }
+    Ok(payload.into_bytes())
+}
+
+/// 从 keybox xml 里挑出所有证书，每份压成一行（framework 数组里就是这种形状）。
+fn extract_certificates(xml: &str) -> Vec<String> {
+    let mut certs = Vec::new();
+    let mut rest = xml;
+    while let Some(begin) = rest.find(CERT_BEGIN) {
+        let after = &rest[begin + CERT_BEGIN.len()..];
+        let Some(end) = after.find(CERT_END) else {
+            break;
+        };
+        let body: String = after[..end].split_whitespace().collect();
+        if !body.is_empty() {
+            certs.push(format!("{CERT_BEGIN} {body} {CERT_END}"));
+        }
+        rest = &after[end + CERT_END.len()..];
+    }
+    certs
 }
 
 fn apply_build_fields(
@@ -1790,6 +1944,83 @@ zygisk_api::register_companion!(companion);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_one_line_certificates_from_keybox_xml() {
+        let xml = "<Certificate format=\"pem\">\n                -----BEGIN CERTIFICATE-----\n                MIIB\n                AAAA\n                -----END CERTIFICATE-----\n            </Certificate>";
+        assert_eq!(
+            extract_certificates(xml),
+            vec!["-----BEGIN CERTIFICATE----- MIIBAAAA -----END CERTIFICATE-----".to_string()]
+        );
+        assert!(extract_certificates("nothing here").is_empty());
+        assert!(extract_certificates("-----BEGIN CERTIFICATE----- MIIB").is_empty());
+    }
+
+    #[test]
+    fn resource_cert_target_covers_gms_store_and_probe_only() {
+        for (process, directory) in [
+            (
+                "com.google.android.gms",
+                "/data/user/0/com.google.android.gms",
+            ),
+            (
+                "com.google.android.gms.unstable",
+                "/data/user/0/com.google.android.gms",
+            ),
+            (
+                "com.google.android.gms.persistent",
+                "/data/user/0/com.google.android.gms",
+            ),
+            ("com.android.vending", "/data/user/0/com.android.vending"),
+            (
+                "com.android.vending:instant",
+                "/data/user/0/com.android.vending",
+            ),
+            ("dev.ommega.resprobe", "/data/user/0/dev.ommega.resprobe"),
+        ] {
+            assert_eq!(
+                resource_cert_target(Some(process), Some(directory)),
+                Some(directory.rsplit('/').next().unwrap()),
+                "{process}"
+            );
+        }
+        for (process, directory) in [
+            (
+                "com.google.android.gms.evil",
+                "/data/user/0/com.google.android.gms.evil",
+            ),
+            (
+                "com.android.vending.evil",
+                "/data/user/0/com.android.vending.evil",
+            ),
+            ("com.example.app", "/data/user/0/com.example.app"),
+            (
+                "dev.ommega.resprobe.evil",
+                "/data/user/0/dev.ommega.resprobe.evil",
+            ),
+            ("dev.ommega.resprobe", "/data/user/0/com.android.vending"),
+        ] {
+            assert!(
+                resource_cert_target(Some(process), Some(directory)).is_none(),
+                "{process}"
+            );
+        }
+        assert_eq!(
+            resource_cert_target(
+                Some("dev.ommega.resprobe"),
+                Some("/data/user/0/com.android.vending")
+            ),
+            None
+        );
+        assert_eq!(
+            resource_cert_target(
+                Some("dev.ommega.resprobe"),
+                Some("/data/user/0/dev.ommega.resprobe")
+            ),
+            Some("dev.ommega.resprobe")
+        );
+        assert_eq!(resource_cert_target(None, None), None);
+    }
 
     fn test_profile() -> PifProfile {
         PifProfile {
@@ -2039,12 +2270,13 @@ mod tests {
                     .to_bytes(),
                 sdk.to_string().as_bytes()
             );
+            // board 跟 product 走同一个值，写死 32 会和 profile 报的新 sdk 打架。
             assert_eq!(
                 values
                     .value_for(b"ro.board.first_api_level")
                     .unwrap()
                     .to_bytes(),
-                b"32"
+                sdk.to_string().as_bytes()
             );
             assert!(values.value_for(b"ro.vendor.api_level").is_none());
         }
