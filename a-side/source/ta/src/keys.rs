@@ -315,7 +315,7 @@ impl crate::KeyMintTa {
                 }
                 _ => self.aidl_version as i32,
             };
-            let attest_ext = cert::attestation_extension(
+            let attest_ext = cert::attestation_extension_with_patchlevels(
                 ext_version,
                 challenge,
                 app_id,
@@ -326,6 +326,7 @@ impl crate::KeyMintTa {
                 &unique_id,
                 boot_info_ref,
                 &self.additional_attestation_info,
+                self.attestation_patchlevels,
             )?;
             Some(
                 cert::asn1_der_encode(&attest_ext)

@@ -1471,18 +1471,19 @@ fn init_keymint_ta(security_level: SecurityLevel, config: &Config) -> Result<Key
         dev,
         allowed_aidl_versions,
     );
+    // PIF only rewrites the certificate extension; the TA's real HAL/boot
+    // patch levels stay untouched for key characteristics and upgrade checks.
+    ta.set_attestation_patchlevels(pif_attestation_patchlevels());
     bootstrap_auth_token_hmac(&mut ta, &config.crypto)?;
 
-    let (os_patchlevel, vendor_patchlevel, boot_patchlevel_value) =
-        effective_patchlevel_strings(&config.trust);
     let hal_info = populate_hal_info_from(
         &config.trust.os_version.to_string(),
-        &os_patchlevel,
-        &vendor_patchlevel,
+        &config.trust.os_patchlevel,
+        &config.trust.vendor_patchlevel,
     )
     .map_err(anyhow::Error::msg)
     .context(err!("Failed to populate HAL patch levels"))?;
-    let boot_patchlevel = extract_boot_patchlevel(&boot_patchlevel_value)
+    let boot_patchlevel = extract_boot_patchlevel(&config.trust.boot_patchlevel)
         .map_err(anyhow::Error::msg)
         .context(err!("Failed to parse boot patch level"))?;
 
@@ -1539,46 +1540,32 @@ pub fn localize_auth_token_for_ommega(auth_token: &HardwareAuthToken) -> Result<
     get_keymint_wrapper(SecurityLevel::TRUSTED_ENVIRONMENT)?.localize_auth_token(auth_token)
 }
 
-/// Effective OS/vendor/boot patch-level strings for the TA.
-///
-/// PIF wins when the cached snapshot is enabled and carries a valid date; the
-/// attestation path otherwise uses the config-derived values.
-fn effective_patchlevel_strings(trust: &crate::config::ResolvedTrust) -> (String, String, String) {
-    effective_patchlevel_strings_with(trust, &crate::pif_state::snapshot())
-}
-
-fn effective_patchlevel_strings_with(
-    trust: &crate::config::ResolvedTrust,
+/// PIF patch levels used only inside generated attestation certificates.
+fn pif_attestation_patchlevels_from(
     snapshot: &crate::pif_state::PifSnapshot,
-) -> (String, String, String) {
-    if let (true, Some(patch)) = (snapshot.enabled, snapshot.security_patch.as_deref()) {
-        return (patch.to_string(), patch.to_string(), patch.to_string());
+) -> Option<(u32, u32, u32)> {
+    if !snapshot.enabled {
+        return None;
     }
-    (
-        trust.os_patchlevel.clone(),
-        trust.vendor_patchlevel.clone(),
-        trust.boot_patchlevel.clone(),
-    )
+    let patch = snapshot.security_patch.as_deref()?;
+    Some((
+        extract_truncated_patchlevel(patch).ok()?,
+        extract_patchlevel(patch).ok()?,
+        extract_boot_patchlevel(patch).ok()?,
+    ))
 }
 
-/// Push the current effective patch levels into already-created TA instances.
+fn pif_attestation_patchlevels() -> Option<(u32, u32, u32)> {
+    pif_attestation_patchlevels_from(&crate::pif_state::snapshot())
+}
+
+/// Apply/clear the certificate-only PIF patch override on live TA instances.
 ///
-/// Called by the PIF state cache when the profile changes.  It never creates a
-/// TA: if one is created later, `init_keymint_ta` reads the same effective
-/// values.  No file or property I/O happens on the attestation path.
-pub(crate) fn reapply_effective_patchlevels() -> Result<()> {
-    let (os_patchlevel, vendor_patchlevel, boot_patchlevel) = {
-        let guard = config()
-            .read()
-            .map_err(|_| anyhow!("config lock poisoned"))?;
-        let (os_patchlevel, vendor_patchlevel, boot_patchlevel) =
-            effective_patchlevel_strings(&guard.trust);
-        (
-            extract_truncated_patchlevel(&os_patchlevel).map_err(anyhow::Error::msg)?,
-            extract_patchlevel(&vendor_patchlevel).map_err(anyhow::Error::msg)?,
-            extract_boot_patchlevel(&boot_patchlevel).map_err(anyhow::Error::msg)?,
-        )
-    };
+/// This deliberately leaves `hal_info`/`boot_info` alone: key characteristics,
+/// upgrade checks and RKP keep the device's real patch levels.  `None` on
+/// disable guarantees no PIF values survive in later certificates.
+pub(crate) fn reapply_pif_attestation_patchlevels() -> Result<()> {
+    let levels = pif_attestation_patchlevels();
     let _lifecycle = KM_WRAPPER_LIFECYCLE
         .lock()
         .map_err(|_| anyhow!("keymint wrapper lifecycle lock poisoned"))?;
@@ -1587,18 +1574,14 @@ pub(crate) fn reapply_effective_patchlevels() -> Result<()> {
             .keymint
             .lock()
             .map_err(|_| anyhow!("TEE keymint lock poisoned"))?
-            .update_patchlevels(os_patchlevel, vendor_patchlevel, boot_patchlevel)
-            .map_err(|error| anyhow!("{error:?}"))
-            .context(err!("Failed to update TEE patch levels"))?;
+            .set_attestation_patchlevels(levels);
     }
     if let Some(wrapper) = KM_WRAPPER_STRONGBOX.get() {
         wrapper
             .keymint
             .lock()
             .map_err(|_| anyhow!("StrongBox keymint lock poisoned"))?
-            .update_patchlevels(os_patchlevel, vendor_patchlevel, boot_patchlevel)
-            .map_err(|error| anyhow!("{error:?}"))
-            .context(err!("Failed to update StrongBox patch levels"))?;
+            .set_attestation_patchlevels(levels);
     }
     Ok(())
 }
@@ -1609,16 +1592,14 @@ pub fn apply_runtime_config_update(
     security_patch_update: Option<(String, Option<String>)>,
 ) -> Result<()> {
     let patchlevels = if update_patchlevels {
-        let (os_patchlevel, vendor_patchlevel, boot_patchlevel_value) =
-            effective_patchlevel_strings(&candidate.trust);
         let hal_info = populate_hal_info_from(
             &candidate.trust.os_version.to_string(),
-            &os_patchlevel,
-            &vendor_patchlevel,
+            &candidate.trust.os_patchlevel,
+            &candidate.trust.vendor_patchlevel,
         )
         .map_err(anyhow::Error::msg)
         .context(err!("Failed to populate HAL patch levels"))?;
-        let boot_patchlevel = extract_boot_patchlevel(&boot_patchlevel_value)
+        let boot_patchlevel = extract_boot_patchlevel(&candidate.trust.boot_patchlevel)
             .map_err(anyhow::Error::msg)
             .context(err!("Failed to parse boot patch level"))?;
         Some((
@@ -1789,37 +1770,23 @@ mod tests {
     }
 
     #[test]
-    fn pif_snapshot_overrides_all_three_patch_levels() {
-        let trust = crate::config::ResolvedTrust {
-            os_version: 16,
-            security_patch: "auto".to_string(),
-            os_patchlevel: "2025-01-05".to_string(),
-            vendor_patchlevel: "2025-01-05".to_string(),
-            boot_patchlevel: "2025-01-05".to_string(),
-        };
-        let disabled = crate::pif_state::PifSnapshot {
-            enabled: false,
-            security_patch: None,
+    fn pif_attestation_patchlevels_only_apply_when_enabled() {
+        let snapshot = |enabled: bool, patch: Option<&str>| crate::pif_state::PifSnapshot {
+            enabled,
+            security_patch: patch.map(str::to_string),
+            patch_levels: crate::pif_state::PatchLevels::default(),
         };
         assert_eq!(
-            effective_patchlevel_strings_with(&trust, &disabled),
-            (
-                "2025-01-05".to_string(),
-                "2025-01-05".to_string(),
-                "2025-01-05".to_string()
-            )
+            pif_attestation_patchlevels_from(&snapshot(false, Some("2026-08-05"))),
+            None
         );
-        let enabled = crate::pif_state::PifSnapshot {
-            enabled: true,
-            security_patch: Some("2026-08-05".to_string()),
-        };
         assert_eq!(
-            effective_patchlevel_strings_with(&trust, &enabled),
-            (
-                "2026-08-05".to_string(),
-                "2026-08-05".to_string(),
-                "2026-08-05".to_string()
-            )
+            pif_attestation_patchlevels_from(&snapshot(true, Some("2026-08-05"))),
+            Some((202608, 20260805, 20260805))
+        );
+        assert_eq!(
+            pif_attestation_patchlevels_from(&snapshot(true, None)),
+            None
         );
     }
 

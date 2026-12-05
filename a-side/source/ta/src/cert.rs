@@ -680,6 +680,7 @@ enum SecurityLevel {
 }
 
 /// Build an ASN.1 DER-encoded attestation extension.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attestation_extension<'a>(
     keymint_version: i32,
@@ -692,6 +693,39 @@ pub(crate) fn attestation_extension<'a>(
     unique_id: &'a Vec<u8>,
     boot_info: &'a keymint::BootInfo,
     additional_attestation_info: &'a [KeyParam],
+) -> Result<AttestationExtension<'a>, Error> {
+    attestation_extension_with_patchlevels(
+        keymint_version,
+        challenge,
+        app_id,
+        security_level,
+        attestation_ids,
+        params,
+        chars,
+        unique_id,
+        boot_info,
+        additional_attestation_info,
+        None,
+    )
+}
+
+/// Like [`attestation_extension`], but optionally overrides the three patch
+/// levels in the certificate's hardware-enforced list.  The override is stored
+/// on the list and applied during DER encoding, so the caller's parameter /
+/// characteristic lists are never copied.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attestation_extension_with_patchlevels<'a>(
+    keymint_version: i32,
+    challenge: &'a [u8],
+    app_id: &'a [u8],
+    security_level: keymint::SecurityLevel,
+    attestation_ids: Option<&'a crate::AttestationIdInfo>,
+    params: &'a [KeyParam],
+    chars: &'a [KeyCharacteristics],
+    unique_id: &'a Vec<u8>,
+    boot_info: &'a keymint::BootInfo,
+    additional_attestation_info: &'a [KeyParam],
+    patch_override: Option<(u32, u32, u32)>,
 ) -> Result<AttestationExtension<'a>, Error> {
     let mut sw_chars: &[KeyParam] = &[];
     let mut hw_chars: &[KeyParam] = &[];
@@ -725,7 +759,7 @@ pub(crate) fn attestation_extension<'a>(
     )?;
     // 软件强制列表里不放设备 ID：700..717 只落在 teeEnforced 那侧。
     sw_enforced.ids = AttestationIds::default();
-    let hw_enforced = AuthorizationList::new(
+    let mut hw_enforced = AuthorizationList::new(
         hw_chars,
         hw_params,
         attestation_ids,
@@ -733,6 +767,11 @@ pub(crate) fn attestation_extension<'a>(
         None,
         &[],
     )?;
+    if let Some((os, vendor, boot)) = patch_override {
+        hw_enforced.os_patchlevel_override = Some(os);
+        hw_enforced.vendor_patchlevel_override = Some(vendor);
+        hw_enforced.boot_patchlevel_override = Some(boot);
+    }
     let sec_level = SecurityLevel::try_from(security_level as u32)
         .map_err(|_| km_err!(InvalidArgument, "invalid security level {security_level:?}"))?;
     let ext = AttestationExtension {
@@ -809,6 +848,12 @@ pub struct AuthorizationList<'a> {
     pub rot_info: Option<Vec<u8>>,
     pub app_id: Option<Cow<'a, [u8]>>,
     pub module_hash: Option<Cow<'a, [u8]>>,
+    /// Certificate-only patch-level overrides.  Keeping them here (instead of
+    /// cloning the whole authorization list) lets ordinary certificate
+    /// generation stay allocation-free when PIF is enabled.
+    os_patchlevel_override: Option<u32>,
+    vendor_patchlevel_override: Option<u32>,
+    boot_patchlevel_override: Option<u32>,
 }
 
 /// Tags used in `AuthorizationList` in the schema-defined order.
@@ -1048,6 +1093,9 @@ impl<'a> AuthorizationList<'a> {
             rot_info: encoded_rot,
             app_id: app_id.map(Into::into),
             module_hash: module_hash.map(Into::into),
+            os_patchlevel_override: None,
+            vendor_patchlevel_override: None,
+            boot_patchlevel_override: None,
         })
     }
 
@@ -1096,6 +1144,9 @@ impl<'a> AuthorizationList<'a> {
             rot_info: rot,
             app_id: attest_app_id,
             module_hash,
+            os_patchlevel_override: None,
+            vendor_patchlevel_override: None,
+            boot_patchlevel_override: None,
         })
     }
 }
@@ -1123,6 +1174,9 @@ impl<'a> der::DecodeValue<'a> for AuthorizationList<'a> {
                 rot_info: None,
                 app_id: None,
                 module_hash: None,
+                os_patchlevel_override: None,
+                vendor_patchlevel_override: None,
+                boot_patchlevel_override: None,
             });
         }
         if decoder.remaining_len() < header.length() {
@@ -1482,6 +1536,16 @@ macro_rules! asn1_integer {
         }
     }
 }
+/// Like `asn1_integer!`, but an explicit certificate-only override wins.
+macro_rules! asn1_patchlevel {
+    { $params:expr, $override:expr, $variant:ident } => {
+        match $override {
+            Some(value) => Some(ExplicitTaggedValue::new(Tag::$variant, i64::from(value))),
+            None => asn1_integer!($params, $variant),
+        }
+    }
+}
+
 macro_rules! asn1_integer_newtype {
     { $params:expr, $variant:ident } => {
         if let Some(val) = get_opt_tag_value!($params.as_ref(), $variant).map_err(|_e| {
@@ -1606,7 +1670,11 @@ impl EncodeValue for AuthorizationList<'_> {
                 self.rot_info.as_deref(),
             )?)?
             + asn1_len(asn1_integer!(self.auths, OsVersion))?
-            + asn1_len(asn1_integer!(self.auths, OsPatchlevel))?
+            + asn1_len(asn1_patchlevel!(
+                self.auths,
+                self.os_patchlevel_override,
+                OsPatchlevel
+            ))?
             + asn1_len(asn1_octet_string(
                 Tag::AttestationApplicationId,
                 self.app_id.as_deref(),
@@ -1643,8 +1711,16 @@ impl EncodeValue for AuthorizationList<'_> {
                 Tag::AttestationIdModel,
                 self.ids.model.as_deref(),
             )?)?
-            + asn1_len(asn1_integer!(self.auths, VendorPatchlevel))?
-            + asn1_len(asn1_integer!(self.auths, BootPatchlevel))?
+            + asn1_len(asn1_patchlevel!(
+                self.auths,
+                self.vendor_patchlevel_override,
+                VendorPatchlevel
+            ))?
+            + asn1_len(asn1_patchlevel!(
+                self.auths,
+                self.boot_patchlevel_override,
+                BootPatchlevel
+            ))?
             + asn1_len(asn1_null!(self.auths, DeviceUniqueAttestation))?
             + asn1_len(asn1_octet_string(
                 Tag::AttestationIdSecondImei,
@@ -1701,7 +1777,10 @@ impl EncodeValue for AuthorizationList<'_> {
             writer,
         )?;
         asn1_val(asn1_integer!(self.auths, OsVersion), writer)?;
-        asn1_val(asn1_integer!(self.auths, OsPatchlevel), writer)?;
+        asn1_val(
+            asn1_patchlevel!(self.auths, self.os_patchlevel_override, OsPatchlevel),
+            writer,
+        )?;
         // Attestation application ID is a special case (not in key characteristics).
         asn1_val(
             asn1_octet_string(Tag::AttestationApplicationId, self.app_id.as_deref())?,
@@ -1743,8 +1822,18 @@ impl EncodeValue for AuthorizationList<'_> {
             asn1_octet_string(Tag::AttestationIdModel, self.ids.model.as_deref())?,
             writer,
         )?;
-        asn1_val(asn1_integer!(self.auths, VendorPatchlevel), writer)?;
-        asn1_val(asn1_integer!(self.auths, BootPatchlevel), writer)?;
+        asn1_val(
+            asn1_patchlevel!(
+                self.auths,
+                self.vendor_patchlevel_override,
+                VendorPatchlevel
+            ),
+            writer,
+        )?;
+        asn1_val(
+            asn1_patchlevel!(self.auths, self.boot_patchlevel_override, BootPatchlevel),
+            writer,
+        )?;
         asn1_val(asn1_null!(self.auths, DeviceUniqueAttestation), writer)?;
         asn1_val(
             asn1_octet_string(Tag::AttestationIdSecondImei, self.ids.imei2.as_deref())?,

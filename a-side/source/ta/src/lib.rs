@@ -155,6 +155,12 @@ pub struct KeyMintTa {
     /// `IKeyMintDevice::setAdditionalAttestationInfo()`.
     additional_attestation_info: Vec<KeyParam>,
 
+    /// Optional OS/vendor/boot patch-level override for generated attestation
+    /// certificates.  This deliberately does NOT touch `hal_info`/`boot_info`:
+    /// key characteristics, upgrade checks and RKP keep the device's real
+    /// values; only the certificate extension is rewritten.
+    attestation_patchlevels: Option<(u32, u32, u32)>,
+
     /// Attestation chain information, retrieved on first use.
     attestation_chain_info: RefCell<BTreeMap<device::SigningKeyType, AttestationChainInfo>>,
 
@@ -371,7 +377,14 @@ impl KeyMintTa {
             attestation_id_info: RefCell::new(None),
             dice_info: RefCell::new(None),
             additional_attestation_info: Vec::new(),
+            attestation_patchlevels: None,
         }
+    }
+
+    /// Override the OS/vendor/boot patch levels written into generated
+    /// attestation certificates.  `None` restores the device's real values.
+    pub fn set_attestation_patchlevels(&mut self, levels: Option<(u32, u32, u32)>) {
+        self.attestation_patchlevels = levels;
     }
 
     /// Returns key used to sign auth tokens

@@ -197,6 +197,9 @@ fn start() -> Result<HashMap<&'static str, SIBinder>> {
     boot_level_cache.context("failed to initialize boot-level key cache")?;
 
     crate::keybox::initialize().context("failed to initialize keybox runtime")?;
+    // Same low-frequency PIF cache as the standalone HAL path.  `start()` is
+    // idempotent, so both service layouts can call it.
+    crate::pif_state::start();
     crate::repair_ommega_data_files();
     crate::keymaster::metrics_store::update_keystore_crash_count();
 

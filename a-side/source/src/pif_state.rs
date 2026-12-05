@@ -23,16 +23,32 @@ use pif_common::{PifProfile, MAX_PROFILE_BYTES};
 const PROFILE_PATH: &str = "/data/misc/keystore/ommega/data/pif_fingerprint.json";
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Effective numeric patch levels used by the remote attestation context.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PatchLevels {
+    pub os: Option<u32>,
+    pub vendor: Option<u32>,
+    pub boot: Option<u32>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PifSnapshot {
     pub enabled: bool,
     /// `YYYY-MM-DD` from the PIF profile.  `None` when disabled or invalid.
     pub security_patch: Option<String>,
+    /// Cached effective levels: PIF's date when enabled, otherwise the normal
+    /// config/property values.  Remote attestation reads this, never the file.
+    pub patch_levels: PatchLevels,
 }
 
 static SNAPSHOT: RwLock<PifSnapshot> = RwLock::new(PifSnapshot {
     enabled: false,
     security_patch: None,
+    patch_levels: PatchLevels {
+        os: None,
+        vendor: None,
+        boot: None,
+    },
 });
 static REFRESH_LOCK: Mutex<()> = Mutex::new(());
 static STARTED: Once = Once::new();
@@ -91,7 +107,7 @@ pub fn refresh_and_apply() -> Result<()> {
         Ok(snapshot) => snapshot,
         Err(error) => {
             log::warn!("ignoring unusable PIF profile: {error:#}");
-            PifSnapshot::default()
+            disabled_snapshot()
         }
     };
     let changed = {
@@ -111,8 +127,8 @@ pub fn refresh_and_apply() -> Result<()> {
         }
     };
     if changed {
-        crate::keymaster::keymint_device::reapply_effective_patchlevels()
-            .context("apply PIF patch levels to KeyMint")?;
+        crate::keymaster::keymint_device::reapply_pif_attestation_patchlevels()
+            .context("apply PIF attestation patch levels")?;
     }
     Ok(())
 }
@@ -122,7 +138,7 @@ fn load_snapshot() -> Result<PifSnapshot> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PifSnapshot::default())
+            return Ok(disabled_snapshot())
         }
         Err(error) => {
             return Err(error).with_context(|| format!("inspect PIF profile {}", path.display()))
@@ -143,10 +159,35 @@ fn load_snapshot() -> Result<PifSnapshot> {
         log::warn!("PIF profile security_patch is invalid; not overriding patch levels");
         None
     };
+    let patch_levels = match security_patch
+        .as_deref()
+        .and_then(crate::remote::pif_patch_levels)
+    {
+        Some((os, vendor, boot)) => PatchLevels {
+            os: Some(os),
+            vendor: Some(vendor),
+            boot: Some(boot),
+        },
+        None => base_patch_levels(),
+    };
     Ok(PifSnapshot {
         enabled: true,
         security_patch,
+        patch_levels,
     })
+}
+
+fn base_patch_levels() -> PatchLevels {
+    let (os, vendor, boot) = crate::remote::current_patch_levels();
+    PatchLevels { os, vendor, boot }
+}
+
+fn disabled_snapshot() -> PifSnapshot {
+    PifSnapshot {
+        enabled: false,
+        security_patch: None,
+        patch_levels: base_patch_levels(),
+    }
 }
 
 #[cfg(test)]

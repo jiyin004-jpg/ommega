@@ -558,7 +558,15 @@ fn reload_runtime_config(trigger: WatchTrigger) {
         update_patchlevels,
         security_patch_update,
     ) {
-        Ok(()) => log::info!("config updated via {}", trigger.label()),
+        Ok(()) => {
+            log::info!("config updated via {}", trigger.label());
+            // The remote-attestation patch cache depends on the remote switch;
+            // refresh it now so a toggle takes effect without waiting for the
+            // periodic tick.
+            if let Err(error) = crate::pif_state::refresh_and_apply() {
+                log::warn!("failed to refresh PIF cache after config change: {error:#}");
+            }
+        }
         Err(error) => log::error!(
             "failed to apply config update via {}; keeping previous runtime: {error:#}",
             trigger.label()
