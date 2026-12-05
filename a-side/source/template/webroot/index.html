@@ -4355,7 +4355,7 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
     /* PIF 页 */
     (function(){
       var flags = document.getElementById("pif-flags");
-      Object.keys(PIF_FIELDS).forEach(function(key){ flags.appendChild(buildPifSwitch(key, key !== "pif_vending")); });
+      Object.keys(PIF_FIELDS).forEach(function(key){ flags.appendChild(buildPifSwitch(key, true)); });
       document.getElementById("pif-enable").onclick = function(){
         this.setAttribute("aria-checked", String(!pifSwitchOn("pif_enable")));
         editPifDraft();

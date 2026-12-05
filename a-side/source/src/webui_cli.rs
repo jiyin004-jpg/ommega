@@ -70,7 +70,7 @@ fn apply_pif(args: &mut impl Iterator<Item = String>) -> Result<String> {
     })?;
     let flags: Vec<String> = args.collect();
     let (spoof_build, spoof_props, spoof_vending_build) = match flags.as_slice() {
-        [] => (true, true, false),
+        [] => (true, true, true),
         [build, props] if is_bool_flag(build) && is_bool_flag(props) => {
             (build == "1", props == "1", false)
         }

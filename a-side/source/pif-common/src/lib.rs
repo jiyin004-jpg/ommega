@@ -123,7 +123,8 @@ impl PifProfile {
             device_initial_sdk_int: source.device_initial_sdk_int,
             spoof_build: true,
             spoof_props: true,
-            spoof_vending_build: false,
+            // 面板拉一份新 profile 时三个开关默认全开（含 Play 商店）。
+            spoof_vending_build: true,
         };
         profile.validate()?;
         Ok(profile)
@@ -571,6 +572,8 @@ mod tests {
     fn legacy_profiles_remain_canonical_and_default_to_enabled_paths() {
         let mut legacy = PifProfile::from_source(&selected(), PROP.as_bytes()).unwrap();
         legacy.version = 1;
+        // v1 不允许任何扩展选项（含 Play 商店那个），关掉再序列化。
+        legacy.spoof_vending_build = false;
         let json = legacy.to_canonical_json().unwrap();
         assert!(!json.contains("device_initial_sdk_int"));
         assert!(!json.contains("spoof_build"));
@@ -579,7 +582,7 @@ mod tests {
         let loaded = PifProfile::from_json(json.as_bytes()).unwrap();
         assert_eq!(loaded.to_canonical_json().unwrap(), json);
         assert!(loaded.spoof_build && loaded.spoof_props);
-        assert!(!loaded.spoof_vending_build);
+        assert!(loaded.spoof_vending_build);
         assert_eq!(loaded.initial_sdk_int(), 32);
         legacy.spoof_props = false;
         assert!(legacy.validate().is_err());
@@ -607,12 +610,11 @@ mod tests {
     }
 
     #[test]
-    fn profiles_without_store_option_remain_canonical_and_default_to_off() {
+    fn fresh_profiles_default_to_store_spoofing_on() {
         let profile = PifProfile::from_source(&selected(), PROP.as_bytes()).unwrap();
         let json = profile.to_canonical_json().unwrap();
-        assert!(!json.contains("spoof_vending_build"));
         let loaded = PifProfile::from_json(json.as_bytes()).unwrap();
-        assert!(!loaded.spoof_vending_build);
+        assert!(loaded.spoof_vending_build);
         assert_eq!(loaded.to_canonical_json().unwrap(), json);
         for value in ["1", "null", "\"true\""] {
             let invalid = format!(
