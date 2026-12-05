@@ -196,6 +196,10 @@ fn load_snapshot(base: PatchLevels, generation: u64) -> Result<PifSnapshot> {
         log::warn!("PIF profile security_patch is invalid; not overriding patch levels");
         None
     };
+    // Both consumers expand the date through `remote::pif_patch_levels`:
+    // this snapshot's `patch_levels` (read by the remote relay) and the local
+    // TA's `pif_attestation_patchlevels_from`.  A date that fails to expand
+    // therefore falls back to the real values on BOTH paths, never on just one.
     let patch_levels = match security_patch
         .as_deref()
         .and_then(crate::remote::pif_patch_levels)
