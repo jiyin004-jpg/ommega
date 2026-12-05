@@ -1,7 +1,10 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock, RwLock,
+    },
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -20,6 +23,13 @@ use serde::{ser::SerializeStruct, Deserialize, Serialize};
 pub static CONFIG: OnceLock<RwLock<Config>> = OnceLock::new();
 static CONFIG_WATCHER_STARTED: OnceLock<()> = OnceLock::new();
 static CONFIG_FILE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Monotonic version of the live runtime config.  Publishing a config bumps it
+/// while the write lock is held, so a reader holding the read lock sees a
+/// stable value.  Consumers that cache values derived from the config (the PIF
+/// patch cache) tag the cache with this generation and reject it when it does
+/// not match the config they are working from.
+static CONFIG_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 const CONFIG_PATH: &str = "/data/misc/keystore/ommega/config.toml";
 /// Legacy A-side (client-a) flat `key: value` config, and the only source of the remote
@@ -57,6 +67,18 @@ pub fn config() -> &'static RwLock<Config> {
     CONFIG
         .get()
         .expect("CONFIG must be bootstrapped before use")
+}
+
+/// Version of the live runtime config.  Stable while a reader holds
+/// [`config`]'s read lock, because publishing bumps it under the write lock.
+pub fn generation() -> u64 {
+    CONFIG_GENERATION.load(Ordering::Acquire)
+}
+
+/// Record that a new runtime config is being published.  Callers must either
+/// hold the config write lock or be sure no reader can see the config yet.
+pub(crate) fn note_config_published() {
+    CONFIG_GENERATION.fetch_add(1, Ordering::Release);
 }
 
 pub fn config_path() -> &'static str {
@@ -292,6 +314,17 @@ pub fn install_runtime_config(
             .write()
             .map_err(|_| anyhow!("config lock poisoned while installing runtime config"))?;
         *guard = runtime;
+        note_config_published();
+    } else {
+        // First install.  This runs during startup, before any RPC service is
+        // reachable, so no reader can pair this config with the old generation.
+        note_config_published();
+    }
+    // Establish the patch cache before any service can answer an attestation.
+    // The first publish goes through `OnceLock::set`, so it cannot install the
+    // snapshot under the write lock like later reloads do.
+    if let Err(error) = crate::pif_state::refresh_and_apply() {
+        log::warn!("failed to initialize PIF cache: {error:#}");
     }
     start_config_watcher()?;
     Ok(())
@@ -558,19 +591,30 @@ fn reload_runtime_config(trigger: WatchTrigger) {
         update_patchlevels,
         security_patch_update,
     ) {
-        Ok(()) => {
+        Ok(pif_changed) => {
             log::info!("config updated via {}", trigger.label());
-            // The remote-attestation patch cache depends on the remote switch;
-            // refresh it now so a toggle takes effect without waiting for the
-            // periodic tick.
-            if let Err(error) = crate::pif_state::refresh_and_apply() {
-                log::warn!("failed to refresh PIF cache after config change: {error:#}");
+            // `apply_runtime_config_update` installed the matching cache under
+            // the config write lock; only push the PIF certificate override to
+            // the TA when it actually changed.
+            if pif_changed {
+                if let Err(error) =
+                    crate::keymaster::keymint_device::reapply_pif_attestation_patchlevels()
+                {
+                    log::warn!("failed to apply PIF attestation patch levels: {error:#}");
+                }
             }
         }
-        Err(error) => log::error!(
-            "failed to apply config update via {}; keeping previous runtime: {error:#}",
-            trigger.label()
-        ),
+        Err(error) => {
+            log::error!(
+                "failed to apply config update via {}; keeping previous runtime: {error:#}",
+                trigger.label()
+            );
+            // The config and generation are unchanged; refresh only to pick up
+            // a patch source the rejected apply may have written.
+            if let Err(error) = crate::pif_state::refresh_and_apply() {
+                log::warn!("failed to refresh PIF cache after a rejected config change: {error:#}");
+            }
+        }
     }
 }
 

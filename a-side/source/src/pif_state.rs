@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use pif_common::{PifProfile, MAX_PROFILE_BYTES};
 
 const PROFILE_PATH: &str = "/data/misc/keystore/ommega/data/pif_fingerprint.json";
@@ -39,6 +39,10 @@ pub struct PifSnapshot {
     /// Cached effective levels: PIF's date when enabled, otherwise the normal
     /// config/property values.  Remote attestation reads this, never the file.
     pub patch_levels: PatchLevels,
+    /// Config generation this snapshot was built from.  A request compares it
+    /// with `config::generation()` and ignores the snapshot on a mismatch, so
+    /// it never pairs fields from two config versions.
+    pub generation: u64,
 }
 
 static SNAPSHOT: RwLock<PifSnapshot> = RwLock::new(PifSnapshot {
@@ -49,6 +53,7 @@ static SNAPSHOT: RwLock<PifSnapshot> = RwLock::new(PifSnapshot {
         vendor: None,
         boot: None,
     },
+    generation: 0,
 });
 static REFRESH_LOCK: Mutex<()> = Mutex::new(());
 static STARTED: Once = Once::new();
@@ -57,7 +62,8 @@ static STARTED: Once = Once::new();
 pub fn snapshot() -> PifSnapshot {
     match SNAPSHOT.read() {
         Ok(guard) => guard.clone(),
-        Err(_) => PifSnapshot::default(),
+        // A panic elsewhere must not turn attestation into an empty cache.
+        Err(poisoned) => poisoned.into_inner().clone(),
     }
 }
 
@@ -98,47 +104,78 @@ pub fn start() {
 /// Re-read the profile and, if the snapshot changed, update the live TA patch
 /// levels.  Serialized so the watcher and periodic timer cannot race.
 pub fn refresh_and_apply() -> Result<()> {
-    let _guard = REFRESH_LOCK
-        .lock()
-        .map_err(|_| anyhow!("PIF state refresh lock poisoned"))?;
-    // A corrupt or unreadable profile is treated as disabled instead of keeping
-    // a stale patch override from the previous successful read.
-    let next = match load_snapshot() {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            log::warn!("ignoring unusable PIF profile: {error:#}");
-            disabled_snapshot()
-        }
+    let _guard = match REFRESH_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     };
-    let changed = {
-        let mut current = SNAPSHOT
-            .write()
-            .map_err(|_| anyhow!("PIF state lock poisoned"))?;
-        if *current == next {
-            false
-        } else {
-            log::info!(
-                "PIF state changed: enabled={} patch={}",
-                next.enabled,
-                next.security_patch.as_deref().unwrap_or("-")
-            );
-            *current = next;
-            true
-        }
+    // Read the config and its generation together.  A config publish installs
+    // the matching snapshot under the config write lock; this path rebuilds
+    // only when a PIF/profile tick asks for it.
+    let next = {
+        let guard = match crate::config::config().read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let generation = crate::config::generation();
+        snapshot_for_config(&guard, generation)
     };
-    if changed {
+    if install(next) {
         crate::keymaster::keymint_device::reapply_pif_attestation_patchlevels()
             .context("apply PIF attestation patch levels")?;
     }
     Ok(())
 }
 
-fn load_snapshot() -> Result<PifSnapshot> {
+/// Build the snapshot that belongs to `cfg` at `generation`.  This does the
+/// file/property I/O, so it is only called from a refresh or from the config
+/// publish path — never from the attestation path.
+pub(crate) fn snapshot_for_config(cfg: &crate::config::Config, generation: u64) -> PifSnapshot {
+    // The base levels are only consumed while remote is on; a local-only setup
+    // should not touch the property sources on every cache tick.
+    let base = if cfg.remote.enabled && !cfg.remote.url.is_empty() {
+        let (os, vendor, boot) = crate::remote::current_patch_levels_for_config(cfg);
+        PatchLevels { os, vendor, boot }
+    } else {
+        PatchLevels::default()
+    };
+    // A corrupt or unreadable profile is treated as disabled instead of keeping
+    // a stale patch override from the previous successful read.
+    match load_snapshot(base.clone(), generation) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            log::warn!("ignoring unusable PIF profile: {error:#}");
+            disabled_snapshot(base, generation)
+        }
+    }
+}
+
+/// Install `next` unless a newer generation is already cached: a refresh that
+/// read the config before a publish must not roll the cache back afterwards.
+/// Returns whether the snapshot changed.  Poisoned locks are recovered so a
+/// panic while holding the cache cannot disable it permanently.
+pub(crate) fn install(next: PifSnapshot) -> bool {
+    let mut current = match SNAPSHOT.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if current.generation > next.generation || *current == next {
+        return false;
+    }
+    log::info!(
+        "PIF state changed: enabled={} patch={}",
+        next.enabled,
+        next.security_patch.as_deref().unwrap_or("-")
+    );
+    *current = next;
+    true
+}
+
+fn load_snapshot(base: PatchLevels, generation: u64) -> Result<PifSnapshot> {
     let path = Path::new(PROFILE_PATH);
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(disabled_snapshot())
+            return Ok(disabled_snapshot(base, generation))
         }
         Err(error) => {
             return Err(error).with_context(|| format!("inspect PIF profile {}", path.display()))
@@ -168,25 +205,22 @@ fn load_snapshot() -> Result<PifSnapshot> {
             vendor: Some(vendor),
             boot: Some(boot),
         },
-        None => base_patch_levels(),
+        None => base,
     };
     Ok(PifSnapshot {
         enabled: true,
         security_patch,
         patch_levels,
+        generation,
     })
 }
 
-fn base_patch_levels() -> PatchLevels {
-    let (os, vendor, boot) = crate::remote::current_patch_levels();
-    PatchLevels { os, vendor, boot }
-}
-
-fn disabled_snapshot() -> PifSnapshot {
+fn disabled_snapshot(base: PatchLevels, generation: u64) -> PifSnapshot {
     PifSnapshot {
         enabled: false,
         security_patch: None,
-        patch_levels: base_patch_levels(),
+        patch_levels: base,
+        generation,
     }
 }
 

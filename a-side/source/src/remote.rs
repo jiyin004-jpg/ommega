@@ -997,13 +997,27 @@ impl RemoteRelay {
         // teeEnforced authorization list. Software attestations that omit these
         // two tags are flagged as tampered by self-check apps (e.g. 密钥认证
         // 1.7's `checkTagOrderMisordered` requires 704/705/706 all present).
-        // 配置在本次请求里只读一次：四处开关来自同一快照。
-        let cfg = config::config().read().ok();
-        let os_version = match cfg.as_ref() {
-            Some(g) => (g.trust.os_version.max(0) as u32) * 10000,
-            None => {
-                (kmr_common::android_version::android_major_version().unwrap_or(16) as u32) * 10000
-            }
+        // Read the config once for the fields this request needs, then release
+        // the lock immediately: `device_id()` / `get_client()` below take the
+        // same lock again, and a hot reload waiting for the write lock would
+        // deadlock with a nested read held on this thread.
+        //
+        // The patch snapshot is installed under the config write lock together
+        // with the matching config, so while this read lock is held it is
+        // exactly the snapshot for this config.  In-memory read only: no file
+        // or property I/O on the attestation path.
+        let (os_version, patch_levels) = {
+            let cfg = config::config().read().ok();
+            let cfg = cfg.as_deref();
+            let os_version = match cfg {
+                Some(g) => (g.trust.os_version.max(0) as u32) * 10000,
+                None => {
+                    (kmr_common::android_version::android_major_version().unwrap_or(16) as u32)
+                        * 10000
+                }
+            };
+            let patch_levels = crate::pif_state::snapshot().patch_levels;
+            (os_version, patch_levels)
         };
         if os_version > 0 {
             ctx.insert("os_version".to_string(), Value::from(os_version));
@@ -1032,9 +1046,9 @@ impl RemoteRelay {
                 Value::from(i64::from(record_version)),
             );
         }
-        // Patch levels come from the low-frequency PIF/config cache.  This is
-        // an in-memory read: no file or property I/O on the attestation path.
-        let patch_levels = crate::pif_state::snapshot().patch_levels;
+        // Patch levels normally come from the low-frequency PIF/config cache
+        // (an in-memory read); the generation check above already replaced it
+        // with values computed from this request's config snapshot if needed.
         if let Some(patch) = patch_levels.os {
             ctx.insert("os_patch_level".to_string(), Value::from(patch));
         }
@@ -1202,40 +1216,36 @@ pub(crate) fn pif_patch_levels(patch: &str) -> Option<(u32, u32, u32)> {
     ))
 }
 
-/// Read the normal (non-PIF) three patch levels once, from the same sources
-/// and with the same precedence the remote attestation context used to read on
-/// every request.  Only the low-frequency PIF cache calls this.
-pub(crate) fn current_patch_levels() -> (Option<u32>, Option<u32>, Option<u32>) {
-    let cfg = config::config().read().ok();
-    // These values are only consumed by the remote attestation context.  In a
-    // pure-local setup there is no reason to touch the partition properties.
-    if !cfg.as_ref().is_some_and(|g| g.remote.enabled) {
-        return (None, None, None);
-    }
-    let os = cfg
-        .as_ref()
-        .map(|g| patch_level_to_yyyymm(&g.trust.os_patchlevel))
-        .unwrap_or_default()
-        .or_else(|| {
-            patch_property("OMMEGA_PATCH_SECURITY", "ro.build.version.security_patch")
-                .as_deref()
-                .and_then(patch_level_to_yyyymm)
-        });
+/// Read the normal (non-PIF) three patch levels from `cfg`, using the same
+/// sources and precedence the remote attestation context used to read on every
+/// request.
+///
+/// Callers pass the config snapshot they are working from rather than letting
+/// this read the live config: the low-frequency PIF cache and the request path
+/// both tag/compare `config::generation()`, so levels and the fields derived
+/// from the same config are always from the same version.
+pub(crate) fn current_patch_levels_for_config(
+    cfg: &config::Config,
+) -> (Option<u32>, Option<u32>, Option<u32>) {
+    patch_levels_from_config(cfg)
+}
+
+fn patch_levels_from_config(cfg: &config::Config) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let os = patch_level_to_yyyymm(&cfg.trust.os_patchlevel).or_else(|| {
+        patch_property("OMMEGA_PATCH_SECURITY", "ro.build.version.security_patch")
+            .as_deref()
+            .and_then(patch_level_to_yyyymm)
+    });
     let vendor = patch_property("OMMEGA_PATCH_VENDOR", "ro.vendor.build.security_patch")
         .as_deref()
         .and_then(patch_level_to_yyyymmdd)
-        .or_else(|| {
-            cfg.as_ref()
-                .and_then(|g| patch_level_to_yyyymmdd(&g.trust.vendor_patchlevel))
-        })
+        .or_else(|| patch_level_to_yyyymmdd(&cfg.trust.vendor_patchlevel))
         .or(os);
     let boot = patch_property("OMMEGA_PATCH_BOOT", "ro.boot.image.build.security_patch")
         .or_else(|| patch_property("OMMEGA_PATCH_BOOT", "ro.boot.build.security_patch"))
         .or_else(|| {
-            cfg.as_ref().and_then(|g| {
-                (!matches!(g.trust.boot_patchlevel.trim(), "auto" | "latest"))
-                    .then(|| g.trust.boot_patchlevel.clone())
-            })
+            (!matches!(cfg.trust.boot_patchlevel.trim(), "auto" | "latest"))
+                .then(|| cfg.trust.boot_patchlevel.clone())
         })
         .as_deref()
         .and_then(patch_level_to_yyyymmdd)

@@ -1565,10 +1565,13 @@ fn pif_attestation_patchlevels() -> Option<(u32, u32, u32)> {
 /// upgrade checks and RKP keep the device's real patch levels.  `None` on
 /// disable guarantees no PIF values survive in later certificates.
 pub(crate) fn reapply_pif_attestation_patchlevels() -> Result<()> {
-    let levels = pif_attestation_patchlevels();
     let _lifecycle = KM_WRAPPER_LIFECYCLE
         .lock()
         .map_err(|_| anyhow!("keymint wrapper lifecycle lock poisoned"))?;
+    // Read the snapshot only after serializing with every other reapply.  A
+    // concurrent disable may have installed `None` after an earlier read; using
+    // that stale value would write the cleared PIF override back to the TA.
+    let levels = pif_attestation_patchlevels();
     if let Some(wrapper) = KM_WRAPPER_TEE.get() {
         wrapper
             .keymint
@@ -1590,7 +1593,7 @@ pub fn apply_runtime_config_update(
     candidate: Config,
     update_patchlevels: bool,
     security_patch_update: Option<(String, Option<String>)>,
-) -> Result<()> {
+) -> Result<bool> {
     let patchlevels = if update_patchlevels {
         let hal_info = populate_hal_info_from(
             &candidate.trust.os_version.to_string(),
@@ -1654,8 +1657,16 @@ pub fn apply_runtime_config_update(
                 .context(err!("Failed to update StrongBox patch levels"))?;
         }
     }
+    // Build the patch cache for the candidate while the config write lock is
+    // held, then publish both together.  Readers take the config read lock and
+    // then read the snapshot, so they can only ever observe the pair installed
+    // under this write lock: the attestation path needs no generation check and
+    // performs no file or property I/O.
+    let next_generation = crate::config::generation() + 1;
+    let pif_next = crate::pif_state::snapshot_for_config(&candidate, next_generation);
     *runtime = candidate;
-    Ok(())
+    crate::config::note_config_published();
+    Ok(crate::pif_state::install(pif_next))
 }
 
 pub fn clear_initialized_attestation_caches() {
@@ -1775,6 +1786,7 @@ mod tests {
             enabled,
             security_patch: patch.map(str::to_string),
             patch_levels: crate::pif_state::PatchLevels::default(),
+            generation: 0,
         };
         assert_eq!(
             pif_attestation_patchlevels_from(&snapshot(false, Some("2026-08-05"))),
