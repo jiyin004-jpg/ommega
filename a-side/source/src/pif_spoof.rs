@@ -83,6 +83,7 @@ struct EnabledState<'a> {
     spoof_build: bool,
     spoof_props: bool,
     spoof_vending_build: bool,
+    patch_day01: bool,
 }
 
 pub fn list_devices(refresh: bool) -> Result<String> {
@@ -117,6 +118,7 @@ pub fn apply_fingerprint(
     spoof_build: bool,
     spoof_props: bool,
     spoof_vending_build: bool,
+    patch_day01: bool,
 ) -> Result<String> {
     validate_product(product).map_err(anyhow::Error::msg)?;
     // 选中的机型必须在设备表里；缓存里没有就联网重拉一次。
@@ -146,6 +148,7 @@ pub fn apply_fingerprint(
     profile.spoof_build = spoof_build;
     profile.spoof_props = spoof_props;
     profile.spoof_vending_build = spoof_vending_build;
+    profile.patch_day01 = patch_day01;
 
     let _lock = ommega_data::lock_data_operation(true)?;
     persist_profile(&profile)?;
@@ -286,6 +289,7 @@ fn state_json(profile: Option<&PifProfile>) -> Result<String> {
                 spoof_build: profile.spoof_build,
                 spoof_props: profile.spoof_props,
                 spoof_vending_build: profile.spoof_vending_build,
+                patch_day01: profile.patch_day01,
             })
         }
         None => serde_json::to_string(&DisabledState { enabled: false }),

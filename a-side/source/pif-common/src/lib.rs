@@ -41,6 +41,12 @@ pub struct PifProfile {
     pub spoof_props: bool,
     #[serde(default, skip_serializing_if = "is_disabled")]
     pub spoof_vending_build: bool,
+    /// 进程内注入的补丁日期是否抹成当月 1 号。
+    ///
+    /// `false`（默认）按 profile 原值给 GMS 看（`2026-11-05`），`true` 则给 `2026-11-01`。
+    /// 只影响 PIF 载荷注入的属性读，不动系统属性和证书。
+    #[serde(default, skip_serializing_if = "is_disabled")]
+    pub patch_day01: bool,
 }
 
 fn enabled_by_default() -> bool {
@@ -125,6 +131,7 @@ impl PifProfile {
             spoof_props: true,
             // 面板拉一份新 profile 时三个开关默认全开（含 Play 商店）。
             spoof_vending_build: true,
+            patch_day01: false,
         };
         profile.validate()?;
         Ok(profile)
@@ -138,7 +145,8 @@ impl PifProfile {
             && (self.device_initial_sdk_int.is_some()
                 || !self.spoof_build
                 || !self.spoof_props
-                || self.spoof_vending_build)
+                || self.spoof_vending_build
+                || self.patch_day01)
         {
             return Err("extended PIF settings require profile version 2".to_string());
         }
@@ -572,8 +580,9 @@ mod tests {
     fn legacy_profiles_remain_canonical_and_default_to_enabled_paths() {
         let mut legacy = PifProfile::from_source(&selected(), PROP.as_bytes()).unwrap();
         legacy.version = 1;
-        // v1 不允许任何扩展选项（含 Play 商店那个），关掉再序列化。
+        // v1 不允许任何扩展选项（含 Play 商店和补丁日期模式），关掉再序列化。
         legacy.spoof_vending_build = false;
+        legacy.patch_day01 = false;
         let json = legacy.to_canonical_json().unwrap();
         assert!(!json.contains("device_initial_sdk_int"));
         assert!(!json.contains("spoof_build"));

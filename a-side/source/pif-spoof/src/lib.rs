@@ -285,6 +285,11 @@ struct PropertyValues {
 impl PropertyValues {
     fn from_profile(profile: &PifProfile) -> Result<Self, String> {
         profile.validate()?;
+        let patch_value = if profile.patch_day01 {
+            pif_common::first_of_month(&profile.security_patch)
+        } else {
+            profile.security_patch.clone()
+        };
         Ok(Self {
             fingerprint: property_string("fingerprint", &profile.fingerprint)?,
             manufacturer: property_string("manufacturer", &profile.manufacturer)?,
@@ -297,10 +302,9 @@ impl PropertyValues {
             incremental: property_string("incremental", &profile.incremental)?,
             build_type: property_string("build_type", &profile.build_type)?,
             tags: property_string("tags", &profile.tags)?,
-            // 进程内伪装要的就是"这台真机怎么写的"：profile 里是 2026-11-05 就给 05，
-            // 不能抹成 01（PIF 冒充的是那一台，值必须一模一样）。我们自己的系统属性和
-            // 证书才统一用当月 1 号（见 patch_policy）。
-            security_patch: property_string("security_patch", &profile.security_patch)?,
+            // 默认按 profile 原值给（PIF 冒充的是那一台，2026-11-05 就返回 05）；
+            // profile 里开了 patch_day01 才抹成当月 1 号。系统属性和证书不受影响。
+            security_patch: property_string("security_patch", &patch_value)?,
             api_level: property_string("api_level", &profile.initial_sdk_int().to_string())?,
         })
     }
@@ -1807,6 +1811,7 @@ mod tests {
             spoof_build: true,
             spoof_props: true,
             spoof_vending_build: false,
+            patch_day01: false,
         }
     }
 

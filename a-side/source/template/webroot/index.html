@@ -870,6 +870,8 @@
             <button type="button" class="sw" id="pif-enable" data-key="pif_enable" role="switch" aria-labelledby="pif-enable-label" aria-checked="false" disabled></button></div>
           <fieldset class="tool-fieldset" id="pif-options" hidden>
             <div id="pif-flags"></div>
+            <div class="row"><div class="name"><b id="pif-day01-label" data-i18n="pif.day01"></b><small data-i18n="pif.day01.hint"></small></div>
+              <button type="button" class="sw" id="pif-day01" role="switch" aria-labelledby="pif-day01-label" aria-checked="false"></button></div>
             <div class="row"><div class="name"><b id="pif-device-label" data-i18n="pif.device"></b><small data-i18n="pif.device.hint"></small></div>
               <button class="lang-pick choice-trigger" type="button" id="pif-device-trigger" data-choice="pif-device" aria-haspopup="dialog" aria-expanded="false" aria-controls="settings-choice" aria-labelledby="pif-device-label pif-device-value" disabled><span id="pif-device-value"></span></button>
               <select id="pif-device" data-empty="pif.none" hidden></select></div>
@@ -1058,7 +1060,7 @@ var LANG = "zh-CN";
       "f.pif_vending": "伪装 Play 商店 Build", "f.pif_vending.hint": "同时也对 com.android.vending 进程生效",
       "pif.refresh": "刷新列表", "pif.apply": "应用", "pif.cancel": "取消更改", "pif.retry": "重试",
       "pif.stateFail": "读取当前配置失败",
-      "pif.zygisk": "需另行启用 Zygisk Next。首次使用 PIF 时，若刚启用 Zygisk Next 或安装、更新模块，需重启手机一次。应用后，系统会按需重新拉起 GMS 和 Play 商店的相关进程。",
+      "pif.day01": "补丁日期取当月 1 号", "pif.day01.hint": "只影响 GMS 与 Play 商店进程内读到的补丁日期；关闭则按 profile 原值（如 2026-11-05）", "pif.zygisk": "需另行启用 Zygisk Next。首次使用 PIF 时，若刚启用 Zygisk Next 或安装、更新模块，需重启手机一次。应用后，系统会按需重新拉起 GMS 和 Play 商店的相关进程。",
       "pif.enabled": "已启用", "pif.disabled": "未启用", "pif.none": "未选择机型",
       "pif.applied": "PIF 已应用：{model}", "pif.disabledToast": "PIF 已关闭",
       "pif.noDevice": "先选择目标机型", "pif.fetchFail": "读取 PIF 设备表失败：{msg}",
@@ -3376,6 +3378,8 @@ function restorePifDraft(){
     var enabled = on ? !!pifState[PIF_FIELDS[key]] : key !== "pif_vending";
     pifSwitch(key).setAttribute("aria-checked", String(enabled));
   });
+  var day01 = document.getElementById("pif-day01");
+  if (day01) day01.setAttribute("aria-checked", String(!!pifState.patch_day01));
   pifDraftDirty = false;
   paintSettingChoice(sel);
   syncPifControls();
@@ -3443,7 +3447,8 @@ function applyPif(){
   var args = ["--webui-apply-pif-fingerprint", product,
     pifSwitchOn("pif_build") ? "1" : "0",
     pifSwitchOn("pif_props") ? "1" : "0",
-    pifSwitchOn("pif_vending") ? "1" : "0"];
+    pifSwitchOn("pif_vending") ? "1" : "0",
+    document.getElementById("pif-day01").getAttribute("aria-checked") === "true" ? "1" : "0"];
   return runCli(args).then(function(r){
     var st = cliValue(r);
     paintPifState(st, true);
@@ -4358,6 +4363,10 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
       Object.keys(PIF_FIELDS).forEach(function(key){ flags.appendChild(buildPifSwitch(key, true)); });
       document.getElementById("pif-enable").onclick = function(){
         this.setAttribute("aria-checked", String(!pifSwitchOn("pif_enable")));
+        editPifDraft();
+      };
+      document.getElementById("pif-day01").onclick = function(){
+        this.setAttribute("aria-checked", this.getAttribute("aria-checked") === "true" ? "false" : "true");
         editPifDraft();
       };
       document.getElementById("pif-device").addEventListener("change", editPifDraft);

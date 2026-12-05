@@ -69,21 +69,35 @@ fn apply_pif(args: &mut impl Iterator<Item = String>) -> Result<String> {
         anyhow::anyhow!("usage: --webui-apply-pif-fingerprint <product> [build props vending]")
     })?;
     let flags: Vec<String> = args.collect();
-    let (spoof_build, spoof_props, spoof_vending_build) = match flags.as_slice() {
-        [] => (true, true, true),
+    let (spoof_build, spoof_props, spoof_vending_build, patch_day01) = match flags.as_slice() {
+        [] => (true, true, true, false),
         [build, props] if is_bool_flag(build) && is_bool_flag(props) => {
-            (build == "1", props == "1", false)
+            (build == "1", props == "1", true, false)
         }
         [build, props, vending]
             if is_bool_flag(build) && is_bool_flag(props) && is_bool_flag(vending) =>
         {
-            (build == "1", props == "1", vending == "1")
+            (build == "1", props == "1", vending == "1", false)
+        }
+        [build, props, vending, day01]
+            if is_bool_flag(build)
+                && is_bool_flag(props)
+                && is_bool_flag(vending)
+                && is_bool_flag(day01) =>
+        {
+            (build == "1", props == "1", vending == "1", day01 == "1")
         }
         _ => bail!(
-            "--webui-apply-pif-fingerprint accepts a product, optional spoofBuild spoofProps flags, and an optional spoofVendingBuild flag (0 or 1)"
+            "--webui-apply-pif-fingerprint accepts a product, optional spoofBuild spoofProps spoofVendingBuild flags, and an optional patchDay01 flag (0 or 1)"
         ),
     };
-    pif_spoof::apply_fingerprint(&product, spoof_build, spoof_props, spoof_vending_build)
+    pif_spoof::apply_fingerprint(
+        &product,
+        spoof_build,
+        spoof_props,
+        spoof_vending_build,
+        patch_day01,
+    )
 }
 
 fn is_bool_flag(value: &str) -> bool {
