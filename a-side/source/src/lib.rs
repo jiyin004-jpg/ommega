@@ -39,6 +39,7 @@ pub mod logging;
 pub mod macros;
 pub mod ommega_data;
 pub mod pif_spoof;
+pub mod pif_state;
 pub mod plat;
 pub mod proto;
 pub mod remote;
@@ -688,6 +689,10 @@ fn run() -> Result<()> {
     } else {
         info!("OMMEGA_KEEP_ROOT=1: staying root (skroot fallback)");
     }
+
+    // Cache the panel's PIF state/patch once and keep it fresh off the
+    // attestation path (file watcher + slow periodic refresh).
+    crate::pif_state::start();
 
     crate::keymaster::metrics_store::update_keystore_crash_count();
 

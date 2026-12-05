@@ -1473,14 +1473,16 @@ fn init_keymint_ta(security_level: SecurityLevel, config: &Config) -> Result<Key
     );
     bootstrap_auth_token_hmac(&mut ta, &config.crypto)?;
 
+    let (os_patchlevel, vendor_patchlevel, boot_patchlevel_value) =
+        effective_patchlevel_strings(&config.trust);
     let hal_info = populate_hal_info_from(
         &config.trust.os_version.to_string(),
-        &config.trust.os_patchlevel,
-        &config.trust.vendor_patchlevel,
+        &os_patchlevel,
+        &vendor_patchlevel,
     )
     .map_err(anyhow::Error::msg)
     .context(err!("Failed to populate HAL patch levels"))?;
-    let boot_patchlevel = extract_boot_patchlevel(&config.trust.boot_patchlevel)
+    let boot_patchlevel = extract_boot_patchlevel(&boot_patchlevel_value)
         .map_err(anyhow::Error::msg)
         .context(err!("Failed to parse boot patch level"))?;
 
@@ -1537,20 +1539,86 @@ pub fn localize_auth_token_for_ommega(auth_token: &HardwareAuthToken) -> Result<
     get_keymint_wrapper(SecurityLevel::TRUSTED_ENVIRONMENT)?.localize_auth_token(auth_token)
 }
 
+/// Effective OS/vendor/boot patch-level strings for the TA.
+///
+/// PIF wins when the cached snapshot is enabled and carries a valid date; the
+/// attestation path otherwise uses the config-derived values.
+fn effective_patchlevel_strings(trust: &crate::config::ResolvedTrust) -> (String, String, String) {
+    effective_patchlevel_strings_with(trust, &crate::pif_state::snapshot())
+}
+
+fn effective_patchlevel_strings_with(
+    trust: &crate::config::ResolvedTrust,
+    snapshot: &crate::pif_state::PifSnapshot,
+) -> (String, String, String) {
+    if let (true, Some(patch)) = (snapshot.enabled, snapshot.security_patch.as_deref()) {
+        return (patch.to_string(), patch.to_string(), patch.to_string());
+    }
+    (
+        trust.os_patchlevel.clone(),
+        trust.vendor_patchlevel.clone(),
+        trust.boot_patchlevel.clone(),
+    )
+}
+
+/// Push the current effective patch levels into already-created TA instances.
+///
+/// Called by the PIF state cache when the profile changes.  It never creates a
+/// TA: if one is created later, `init_keymint_ta` reads the same effective
+/// values.  No file or property I/O happens on the attestation path.
+pub(crate) fn reapply_effective_patchlevels() -> Result<()> {
+    let (os_patchlevel, vendor_patchlevel, boot_patchlevel) = {
+        let guard = config()
+            .read()
+            .map_err(|_| anyhow!("config lock poisoned"))?;
+        let (os_patchlevel, vendor_patchlevel, boot_patchlevel) =
+            effective_patchlevel_strings(&guard.trust);
+        (
+            extract_truncated_patchlevel(&os_patchlevel).map_err(anyhow::Error::msg)?,
+            extract_patchlevel(&vendor_patchlevel).map_err(anyhow::Error::msg)?,
+            extract_boot_patchlevel(&boot_patchlevel).map_err(anyhow::Error::msg)?,
+        )
+    };
+    let _lifecycle = KM_WRAPPER_LIFECYCLE
+        .lock()
+        .map_err(|_| anyhow!("keymint wrapper lifecycle lock poisoned"))?;
+    if let Some(wrapper) = KM_WRAPPER_TEE.get() {
+        wrapper
+            .keymint
+            .lock()
+            .map_err(|_| anyhow!("TEE keymint lock poisoned"))?
+            .update_patchlevels(os_patchlevel, vendor_patchlevel, boot_patchlevel)
+            .map_err(|error| anyhow!("{error:?}"))
+            .context(err!("Failed to update TEE patch levels"))?;
+    }
+    if let Some(wrapper) = KM_WRAPPER_STRONGBOX.get() {
+        wrapper
+            .keymint
+            .lock()
+            .map_err(|_| anyhow!("StrongBox keymint lock poisoned"))?
+            .update_patchlevels(os_patchlevel, vendor_patchlevel, boot_patchlevel)
+            .map_err(|error| anyhow!("{error:?}"))
+            .context(err!("Failed to update StrongBox patch levels"))?;
+    }
+    Ok(())
+}
+
 pub fn apply_runtime_config_update(
     candidate: Config,
     update_patchlevels: bool,
     security_patch_update: Option<(String, Option<String>)>,
 ) -> Result<()> {
     let patchlevels = if update_patchlevels {
+        let (os_patchlevel, vendor_patchlevel, boot_patchlevel_value) =
+            effective_patchlevel_strings(&candidate.trust);
         let hal_info = populate_hal_info_from(
             &candidate.trust.os_version.to_string(),
-            &candidate.trust.os_patchlevel,
-            &candidate.trust.vendor_patchlevel,
+            &os_patchlevel,
+            &vendor_patchlevel,
         )
         .map_err(anyhow::Error::msg)
         .context(err!("Failed to populate HAL patch levels"))?;
-        let boot_patchlevel = extract_boot_patchlevel(&candidate.trust.boot_patchlevel)
+        let boot_patchlevel = extract_boot_patchlevel(&boot_patchlevel_value)
             .map_err(anyhow::Error::msg)
             .context(err!("Failed to parse boot patch level"))?;
         Some((
@@ -1718,6 +1786,41 @@ mod tests {
         assert_eq!(extract_boot_patchlevel("2025-06-05").unwrap(), 20250605);
         assert_eq!(extract_boot_patchlevel("20000000").unwrap(), 20000000);
         assert!(extract_boot_patchlevel("unavailable").is_err());
+    }
+
+    #[test]
+    fn pif_snapshot_overrides_all_three_patch_levels() {
+        let trust = crate::config::ResolvedTrust {
+            os_version: 16,
+            security_patch: "auto".to_string(),
+            os_patchlevel: "2025-01-05".to_string(),
+            vendor_patchlevel: "2025-01-05".to_string(),
+            boot_patchlevel: "2025-01-05".to_string(),
+        };
+        let disabled = crate::pif_state::PifSnapshot {
+            enabled: false,
+            security_patch: None,
+        };
+        assert_eq!(
+            effective_patchlevel_strings_with(&trust, &disabled),
+            (
+                "2025-01-05".to_string(),
+                "2025-01-05".to_string(),
+                "2025-01-05".to_string()
+            )
+        );
+        let enabled = crate::pif_state::PifSnapshot {
+            enabled: true,
+            security_patch: Some("2026-08-05".to_string()),
+        };
+        assert_eq!(
+            effective_patchlevel_strings_with(&trust, &enabled),
+            (
+                "2026-08-05".to_string(),
+                "2026-08-05".to_string(),
+                "2026-08-05".to_string()
+            )
+        );
     }
 
     #[test]
