@@ -190,6 +190,12 @@ fn load_snapshot(base: PatchLevels, generation: u64) -> Result<PifSnapshot> {
     let contents =
         fs::read(path).with_context(|| format!("read PIF profile {}", path.display()))?;
     let profile = PifProfile::from_json(&contents).map_err(anyhow::Error::msg)?;
+    // 和 app 侧读者（pif_spoof / Zygisk 载荷）保持同一口径：非 canonical 的文件
+    // 那边直接拒载，这里如果照用就会出现“属性没伪装、证书补丁却改了”。
+    let canonical = profile.to_canonical_json().map_err(anyhow::Error::msg)?;
+    if contents != canonical.as_bytes() {
+        bail!("PIF profile is not canonical JSON");
+    }
     // 属性伪装关掉时（面板只让改 Build 字段），属性里的安全补丁还是真值；
     // 证书这边就不能擅自换成 PIF 的补丁，否则应用读到的属性和证书自相矛盾。
     if !profile.spoof_props {

@@ -142,7 +142,13 @@ resetprop ro.secureboot.devicelock 1
 # 链是真机出的，本机属性必须说同一台机器，否则检测器报 device_properties /
 # VBMeta 摘要不一致。daemon 运行期也会再同步一次（带 zygote 软重启）。
 _OMMEGA_IDENTITY=/data/misc/keystore/ommega/remote_identity
-if [ -f "$_OMMEGA_IDENTITY" ]; then
+# 存档可能是上一台服务器、也可能是上次开机留下的：带上来源标记且 url/装置 ID
+# 跟当前配置一致才用（守护运行期按同一判据检查并删档）。
+_id_url=$(sed -n 's/^source_url=//p' "$_OMMEGA_IDENTITY" 2>/dev/null | head -n1)
+_id_dev=$(sed -n 's/^source_device_id=//p' "$_OMMEGA_IDENTITY" 2>/dev/null | head -n1)
+_cfg_url=$(sed -n 's/^[[:space:]]*url[[:space:]]*:[[:space:]]*//p' "$TARGET_CONF" 2>/dev/null | head -n1 | tr -d '\r')
+_cfg_dev=$(sed -n 's/^[[:space:]]*device_id[[:space:]]*:[[:space:]]*//p' "$TARGET_CONF" 2>/dev/null | head -n1 | tr -d '\r')
+if [ -f "$_OMMEGA_IDENTITY" ] && [ -n "$_id_url" ] && [ "$_id_url" = "$_cfg_url" ] && [ "$_id_dev" = "$_cfg_dev" ]; then
   _id_set() {
     [ -n "$1" ] && [ -n "$2" ] && resetprop "$1" "$2"
   }
@@ -157,7 +163,10 @@ if [ -f "$_OMMEGA_IDENTITY" ]; then
   # verified_boot_hash），vold 的 verity 判断看 ro.boot.veritymode，不看这个，所以
   # 不存在影响 FBE 解锁的问题。晚写了证书里就只能是真机值，面板上设的伪装 hash 白设。
   _id_set ro.boot.vbmeta.digest "$(_id_get vbmeta_digest)"
+else
+  [ -f "$_OMMEGA_IDENTITY" ] && log_line "ommega: remote identity is from another endpoint or an older boot; ignored at boot stage"
 fi
+unset _id_url _id_dev _cfg_url _cfg_dev
 mkdir -p "$TARGET_DIR"
 # 0771 而不是 0770：目录属主是 keystore:keystore，SOTER 宿主（uid 1000）既不是
 # owner 也不在 keystore 组，落在 other 位，没有 x 就进不去、读不到 config。
@@ -382,7 +391,12 @@ if [ -r "$PROP_OVERRIDES" ]; then
     # 用户在这里显式写的项一律强写：像 ro.boot.build.security_patch 这类属性，
     # 这台机器的 bootconfig 里压根没有，走 setprop_if_present 会被直接跳过，
     # 面板上写了等于没写。
-    resetprop "$p_key" "$p_val"
+    # persist.* 必须带 -p：不带只改内存，/data/property 里的镜像不同步，
+    # 两边一对就是检测器眼里的 persistent_suspicious。
+    case "$p_key" in
+      persist.*) resetprop -p "$p_key" "$p_val" ;;
+      *) resetprop "$p_key" "$p_val" ;;
+    esac
     log_line "ommega: override $p_key=$p_val (boot stage)"
   done < "$PROP_OVERRIDES"
 fi

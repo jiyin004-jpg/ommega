@@ -370,9 +370,17 @@ fn is_product_property(name: &[u8], field: &[u8]) -> bool {
         b"ro.vendor.product.",
         b"ro.odm.product.",
     ];
-    PROPERTY_PREFIXES
-        .iter()
-        .any(|prefix| name.starts_with(prefix) && &name[prefix.len()..] == field)
+    PROPERTY_PREFIXES.iter().any(|prefix| {
+        let Some(rest) = name.strip_prefix(prefix) else {
+            return false;
+        };
+        // 分区级同一字段的 `for_attestation` 变体（Android 14+）也要跟着改：
+        // 完整性校验会优先读它，漏了等于没改。
+        rest == field
+            || (rest.len() == field.len() + b"_for_attestation".len()
+                && rest.starts_with(field)
+                && &rest[field.len()..] == b"_for_attestation")
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

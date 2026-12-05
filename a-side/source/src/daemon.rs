@@ -1276,6 +1276,22 @@ fn normalize_identity_props() {
             "identity: {prop} was {current}, restored to {truth} (build.prop)"
         ));
     }
+    // 序列号没有 build.prop 来源：它只在 bootloader 传下来的 ro.boot.serialno 里。
+    // 不还原的话，换了一台 B 之后旧序列号会一直留着，私卡绑定那套还拿它去比。
+    if props_conf_value("ro.serialno").is_none() {
+        let truth = resetprop::read_string_property("ro.boot.serialno")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        if let Some(truth) = truth {
+            let current = resetprop::read_string_property("ro.serialno").unwrap_or_default();
+            if current != truth {
+                set_prop("ro.serialno", &truth);
+                log(&format!(
+                    "identity: ro.serialno was {current}, restored to {truth} (bootloader)"
+                ));
+            }
+        }
+    }
 }
 
 /// os / vendor 补丁清掉伪装后回 build.prop 的真值，每次归一都对一遍。

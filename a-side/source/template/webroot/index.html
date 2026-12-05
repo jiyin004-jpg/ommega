@@ -2066,12 +2066,9 @@ function wireTabs(){
         if (activeTab !== 2 || pane.hidden) return;
         if (pane.id === "settings-pif"){
           refreshPifState().catch(function(){});
-          // 先用本地缓存的设备表把界面画出来（毫秒级），拿不到缓存才联网。
+          // 只读本地缓存的设备表：打开页面不联网。想拉最新的就点「刷新列表」。
           loadPifDevices().catch(function(e){
             if (!pane.hidden && activeTab === 2) toast(t("pif.fetchFail", {msg: e.message}), true);
-          }).then(function(){
-            // 后台再拉一次最新的；失败不打扰用户，列表继续用缓存的那份。
-            if (!pane.hidden && activeTab === 2) loadPifDevices(true).catch(function(){});
           });
         } else {
           refreshRkpStatus().catch(function(){});
@@ -3322,6 +3319,22 @@ function pifSwitchOn(key){
 }
 var PIF_FIELDS = {pif_build: "spoof_build", pif_vending: "spoof_vending_build", pif_props: "spoof_props"};
 var pifState = null;
+/* 上次看到的 PIF 状态：只为打开面板时先把开关摆对，真实值随后由 CLI 校正。
+   不然每次进这页都会先显示“关”、再翻成“开”。 */
+var PIF_CACHE_KEY = "ommega.pif.state";
+function readPifCache(){
+  try {
+    var raw = window.localStorage && localStorage.getItem(PIF_CACHE_KEY);
+    if (!raw) return null;
+    var st = JSON.parse(raw);
+    return (st && typeof st.enabled === "boolean") ? st : null;
+  } catch (e){ return null; }
+}
+function writePifCache(st){
+  try {
+    if (window.localStorage) localStorage.setItem(PIF_CACHE_KEY, JSON.stringify(st));
+  } catch (e){}
+}
 var pifDraftDirty = false;
 var pifBusy = false;
 var pifStateRequest = 0;
@@ -3368,6 +3381,7 @@ function restorePifDraft(){
 function paintPifState(st, restoreDraft){
   if (!st || typeof st.enabled !== "boolean") throw new Error(t("pif.stateFail"));
   pifState = st;
+  writePifCache(st);
   var on = st.enabled;
   setT(document.getElementById("pif-state"), on ? "pif.enabled" : "pif.disabled");
   document.getElementById("pif-model").textContent = on ? (st.model || "-") : "-";
@@ -4427,6 +4441,9 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
     refreshOverview().catch(function(){});
     refreshAttk().catch(function(){});
     loadApps().catch(function(){});
+    /* PIF 开关先用上次的状态摆好，再等 refreshPifState 校正。 */
+    var cachedPif = readPifCache();
+    if (cachedPif) paintPifState(cachedPif, false);
   } catch (e){
     var boot = document.getElementById("boot");
     boot.className = "boot-fail";
