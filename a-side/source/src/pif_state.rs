@@ -123,6 +123,20 @@ pub fn refresh_and_apply() -> Result<()> {
     // 于是"关掉 PIF 证书还是 PIF 的日期"。
     let wire = crate::patch_policy::read_state()
         .and_then(|levels| crate::patch_policy::wire_levels(&levels));
+    // 值没变就不去抢 keymint 的锁：这个函数 10 秒跑一次，抢锁会和正在出证的
+    // 请求互相等，没必要。
+    {
+        use std::sync::Mutex;
+        static LAST: Mutex<Option<Option<(u32, u32, u32)>>> = Mutex::new(None);
+        let mut guard = match LAST.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if *guard == Some(wire) {
+            return Ok(());
+        }
+        *guard = Some(wire);
+    }
     crate::keymaster::keymint_device::apply_attestation_patch_levels(wire)
         .context("apply attestation patch levels")?;
     Ok(())

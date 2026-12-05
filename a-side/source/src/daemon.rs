@@ -332,6 +332,13 @@ fn watch_props_conf() {
     // `None` = 还没取过基线。
     static LAST: Mutex<Option<Baseline>> = Mutex::new(None);
 
+    // 每拍都把属性对齐 `patch.state`（幂等 + 一分钟节流）：daemon 是唯一写属性的
+    // 地方，写入失败时下一拍还能重试；万一某次"变化"没被检测到（文件删太快、时钟
+    // 抖动、进程刚好卡了一下），属性最多晚一分钟也会跟上，不会一直停在旧值。
+    if let Some(levels) = patch_policy::read_state() {
+        apply_patch_props(&levels);
+    }
+
     const PIF_PROFILE: &str = crate::consts::PIF_PROFILE;
     let current = fs::read_to_string(PROPS_CONF).ok();
     let mtime = fs::metadata(PROPS_CONF)
