@@ -130,23 +130,40 @@ pub fn refresh_and_apply() -> Result<()> {
 /// file/property I/O, so it is only called from a refresh or from the config
 /// publish path — never from the attestation path.
 pub(crate) fn snapshot_for_config(cfg: &crate::config::Config, generation: u64) -> PifSnapshot {
-    // The base levels are only consumed while remote is on; a local-only setup
-    // should not touch the property sources on every cache tick.
-    let base = if cfg.remote.enabled && !cfg.remote.url.is_empty() {
-        let (os, vendor, boot) = crate::remote::current_patch_levels_for_config(cfg);
-        PatchLevels { os, vendor, boot }
-    } else {
-        PatchLevels::default()
+    // base 惰性算：PIF 开着且日期能用时根本用不上它，不必为了刷新去 exec resetprop。
+    let base = || -> PatchLevels {
+        if cfg.remote.enabled && !cfg.remote.url.is_empty() {
+            let (os, vendor, boot) = crate::remote::current_patch_levels_for_config(cfg);
+            PatchLevels { os, vendor, boot }
+        } else {
+            PatchLevels::default()
+        }
     };
     // A corrupt or unreadable profile is treated as disabled instead of keeping
     // a stale patch override from the previous successful read.
-    match load_snapshot(base.clone(), generation) {
+    match load_snapshot(&base, generation) {
         Ok(snapshot) => snapshot,
         Err(error) => {
-            log::warn!("ignoring unusable PIF profile: {error:#}");
-            disabled_snapshot(base, generation)
+            warn_once("ignoring unusable PIF profile", &error);
+            disabled_snapshot(base(), generation)
         }
     }
+}
+
+/// 同一个错误只打一次：坏 profile 会让 10 秒一轮的刷新一直重复同一条 warn。
+fn warn_once(context: &str, error: &anyhow::Error) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+    let message = format!("{context}: {error:#}");
+    let mut guard = match LAST.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.as_deref() == Some(message.as_str()) {
+        return;
+    }
+    log::warn!("{message}");
+    *guard = Some(message);
 }
 
 /// Install `next` unless a newer generation is already cached: a refresh that
@@ -170,25 +187,53 @@ pub(crate) fn install(next: PifSnapshot) -> bool {
     true
 }
 
-fn load_snapshot(base: PatchLevels, generation: u64) -> Result<PifSnapshot> {
+/// `base` 只在真的需要回落到真实值时才算：算它要 exec resetprop，而这条路径
+/// 可能是在持配置锁时跑的，不该给普通刷新添开销。
+fn load_snapshot(base: &dyn Fn() -> PatchLevels, generation: u64) -> Result<PifSnapshot> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let path = Path::new(PROFILE_PATH);
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
+    // O_NOFOLLOW + 只认打开后的元数据：先 symlink_metadata 再看路径会留下换文件的窗口，
+    // 也不校验属主/权限。属性文件只应属于 keystore，且不可能被组/其他人写。
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(disabled_snapshot(base, generation))
+            return Ok(disabled_snapshot(base(), generation))
         }
         Err(error) => {
-            return Err(error).with_context(|| format!("inspect PIF profile {}", path.display()))
+            return Err(error).with_context(|| format!("open PIF profile {}", path.display()))
         }
     };
-    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("inspect PIF profile {}", path.display()))?;
+    if !metadata.is_file() {
         bail!("PIF profile path is not a regular file: {}", path.display());
     }
     if metadata.len() > MAX_PROFILE_BYTES as u64 {
         bail!("PIF profile exceeds its size limit");
     }
-    let contents =
-        fs::read(path).with_context(|| format!("read PIF profile {}", path.display()))?;
+    if metadata.uid() != kmr_common::consts::KEYSTORE_UID {
+        bail!(
+            "PIF profile is owned by uid {}, expected keystore",
+            metadata.uid()
+        );
+    }
+    if metadata.mode() & 0o022 != 0 {
+        bail!("PIF profile is writable by group/other");
+    }
+    let mut contents = Vec::new();
+    (&file)
+        .take(MAX_PROFILE_BYTES as u64 + 1)
+        .read_to_end(&mut contents)
+        .with_context(|| format!("read PIF profile {}", path.display()))?;
+    if contents.len() > MAX_PROFILE_BYTES {
+        bail!("PIF profile exceeds its size limit");
+    }
     let profile = PifProfile::from_json(&contents).map_err(anyhow::Error::msg)?;
     // 和 app 侧读者（pif_spoof / Zygisk 载荷）保持同一口径：非 canonical 的文件
     // 那边直接拒载，这里如果照用就会出现“属性没伪装、证书补丁却改了”。
@@ -200,7 +245,7 @@ fn load_snapshot(base: PatchLevels, generation: u64) -> Result<PifSnapshot> {
     // 证书这边就不能擅自换成 PIF 的补丁，否则应用读到的属性和证书自相矛盾。
     if !profile.spoof_props {
         log::info!("PIF profile has property spoofing disabled; patch levels stay real");
-        return Ok(disabled_snapshot(base, generation));
+        return Ok(disabled_snapshot(base(), generation));
     }
     let security_patch = if crate::config::is_security_patch_date(&profile.security_patch) {
         Some(profile.security_patch)
@@ -221,7 +266,7 @@ fn load_snapshot(base: PatchLevels, generation: u64) -> Result<PifSnapshot> {
             vendor: Some(vendor),
             boot: Some(boot),
         },
-        None => base,
+        None => base(),
     };
     Ok(PifSnapshot {
         enabled: true,

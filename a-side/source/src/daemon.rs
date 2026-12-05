@@ -112,6 +112,8 @@ pub fn run(extra: Vec<String>) -> ! {
     // 伪装参数只在开机（或本守护重启）时算一次：面板保存只写 props.conf，
     // 不会即时改运行时；这样属性和证书永远是同一份，不会一边新一边旧。
     normalize_all();
+    // 先把 props.conf 的基线取下来，别把开机后头几秒内的保存当成“首轮基线”吞掉。
+    watch_props_conf();
     // AAID 兜底表跑在单独线程里：里面要 fork 一次 `pm`，不能拖住主循环。
     std::thread::spawn(aaid_sync_loop);
     // 看护线程：每 5 秒确认注入器与 adbr 在位，不在就重拉。
@@ -315,19 +317,21 @@ fn idle_tick(last_sync: &mut std::time::Instant) {
     sleep(TICK);
 }
 
-/// props.conf（面板「伪装参数」）变化后就重算 boot 补丁并重启 keymint。
+/// props.conf（面板「伪装参数」）变化后就重算补丁值并重启 keymint。
 ///
 /// 面板保存只写 props.conf，不会即时改运行时；以前必须手动重启守护才生效。
-/// 这里按内容轮询（1 秒一拍，一次读文件，开销可忽略），发现内容变了就
-/// `normalize_boot_patch()` 重算 patch.state + 属性，再落 `restart.keymint`
-/// 让 keymint 带着新值重起。比较内容而不是 mtime：面板保存同名值也会刷新
-/// mtime，那种情况不该白重启一次。
+/// 这里按「内容 + 修改时间」轮询（1 秒一拍，一次读文件，开销可忽略）：只要文件
+/// 被重写过（mtime 变新）就重算一遇，幂等、代价很小。只看内容的话，
+/// 基线抬到的正好是用户刚保存的那份，这次保存会被吞掉。
 fn watch_props_conf() {
     use std::sync::Mutex;
-    // `None` = 还没取过基线；`Some(x)` = 上一次看到的内容（文件不存在时是 Some(None)）。
-    static LAST: Mutex<Option<Option<String>>> = Mutex::new(None);
+    // `None` = 还没取过基线；`Some((内容, mtime))`。
+    static LAST: Mutex<Option<(Option<String>, Option<std::time::SystemTime>)>> = Mutex::new(None);
 
     let current = fs::read_to_string(PROPS_CONF).ok();
+    let mtime = fs::metadata(PROPS_CONF)
+        .and_then(|meta| meta.modified())
+        .ok();
     let mut guard = match LAST.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -335,13 +339,20 @@ fn watch_props_conf() {
     match guard.as_ref() {
         None => {
             // 基线：开机时 normalize_all() 已经按当前内容算过一次。
-            *guard = Some(current);
+            *guard = Some((current, mtime));
             return;
         }
-        Some(previous) if *previous == current => return,
-        Some(_) => {}
+        Some((previous, previous_mtime)) => {
+            let rewritten = match (mtime, previous_mtime) {
+                (Some(now), Some(before)) => now > *before,
+                _ => false,
+            };
+            if *previous == current && !rewritten {
+                return;
+            }
+        }
     }
-    *guard = Some(current);
+    *guard = Some((current, mtime));
     drop(guard);
 
     log("props.conf changed; recomputing patch values and restarting keymint");
@@ -351,8 +362,11 @@ fn watch_props_conf() {
     normalize_patch_props();
     normalize_identity_props();
     normalize_boot_patch();
-    // 让主循环那一拍看到重启请求：会 kill 掉旧 keymint，下一轮带着新 patch.state 重拉。
-    let _ = fs::write(RESTART_FILE, b"");
+    // 进程内模式没有独立 HAL 要重启（TA 每笔现读 patch.state），写这个标记只会
+    // 在以后落到独立 HAL 时被误吃，变成一次没人要求的重启。
+    if !inproc_healthy() {
+        let _ = fs::write(RESTART_FILE, b"");
+    }
 }
 
 /// 独立 HAL 在启动阶段反复失败时，两次尝试中间最长停多久。
@@ -1539,10 +1553,11 @@ fn sync_remote_identity() {
         return;
     }
 
-    // 只有 device_id 与 token 都配好才拿 identity 刷属性。
-    let remote_ready = ["device_id", "token"]
-        .iter()
-        .all(|key| config_value(&configured, key).is_some_and(|v| !v.trim().is_empty()));
+    // token 配好就说明远端这条路真在用；device_id 留空是面板默认，由服务端挑 B，
+    // 链一样是远端出的，不能因为留空就整条同步不生效（旧值/别的服务器由下面的
+    // 来源标记 + 开机标记拦住）。
+    let remote_ready =
+        config_value(&configured, "token").is_some_and(|value| !value.trim().is_empty());
     if !remote_ready {
         lock_down_boot_state();
         return;
@@ -1638,6 +1653,9 @@ fn sync_remote_identity() {
                     if let Some(epoch) = epoch_from_ymd(y, m, d) {
                         set_prop("ro.bootimage.build.date.utc", &epoch.to_string());
                     }
+                    // 出证侧只认 patch.state：这里不一起写的话，属性是 B 的值、
+                    // 证书还是 daemon 开机算的 AVB 真值，两边又分叉。
+                    write_patch_state(&text, "remote identity");
                 }
             }
         }
@@ -1688,7 +1706,8 @@ fn lock_down_boot_state() {
 /// 开机留下的，拿它刷属性就会出现「服务器上根本没有设备，属性却还是旧 B 的值」。
 fn remote_identity_is_current(identity: &str, configured: &str) -> Result<(), &'static str> {
     let source_url = identity_value(identity, "source_url").ok_or("存档没有来源标记")?;
-    let source_device = identity_value(identity, "source_device_id").ok_or("存档没有来源标记")?;
+    // 装置 ID 留空（服务端自动挑 B）是合法配置：两边都空就算对得上。
+    let source_device = identity_value(identity, "source_device_id").unwrap_or("");
     let want_url = config_value(configured, "url").unwrap_or_default().trim();
     let want_device = config_value(configured, "device_id")
         .unwrap_or_default()

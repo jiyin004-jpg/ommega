@@ -88,8 +88,21 @@ struct EnabledState<'a> {
 
 pub fn list_devices(refresh: bool) -> Result<String> {
     // 不刷新时优先用缓存：打开面板不该为了一个每天才变的列表去连 GitHub。
+    // 缓存太旧（上游每天换指纹，旧的会失效）才联网一次；联网失败继续用旧的。
     let entries = match (refresh, cached_catalog()) {
-        (false, Some(entries)) => entries,
+        (false, Some(entries)) => {
+            if !catalog_cache_is_stale() {
+                entries
+            } else {
+                match download_catalog() {
+                    Ok(fresh) => fresh,
+                    Err(error) => {
+                        log::warn!("PIF catalog cache is stale and refresh failed: {error:#}");
+                        entries
+                    }
+                }
+            }
+        }
         _ => download_catalog()?,
     };
     serde_json::to_string(&entries).context("serialize PIF device catalog")
@@ -166,6 +179,16 @@ fn download_catalog() -> Result<Vec<DeviceEntry>> {
 fn cached_catalog() -> Option<Vec<DeviceEntry>> {
     let path = ommega_data::data_path(CATALOG_CACHE_RELATIVE);
     parse_catalog(&fs::read(path).ok()?).ok()
+}
+
+/// 缓存是否已经旧到该主动去拉新的：读不到修改时间也当旧（宁可多联一次）。
+fn catalog_cache_is_stale() -> bool {
+    const TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+    let path = ommega_data::data_path(CATALOG_CACHE_RELATIVE);
+    match fs::metadata(&path).and_then(|meta| meta.modified()) {
+        Ok(modified) => modified.elapsed().map(|age| age > TTL).unwrap_or(true),
+        Err(_) => true,
+    }
 }
 
 fn profile_cache_relative(product: &str) -> String {

@@ -383,7 +383,7 @@ if [ -r "$PROP_OVERRIDES" ]; then
       # ro.boot.image.build.security_patch 是 AProbe A13 拿来当期望值的那条，面板现在
       # 会直接把 boot 补丁日期写到这里（不再是只写 bootimage 编译时间），所以得放行。
       ro.boot.vbmeta.digest|ro.boot.vbmeta.public_key_digest|ro.boot.build.security_patch|ro.boot.image.build.security_patch) : ;;
-      ro.boot.*) continue ;;
+      ro.boot.*) log_line "ommega: skip $p_key from props.conf (only the boot patch keys are allowed)"; continue ;;
       ro.*|persist.*|sys.*) : ;;
       *) continue ;;
     esac

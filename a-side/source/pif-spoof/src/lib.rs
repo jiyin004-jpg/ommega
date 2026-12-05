@@ -44,7 +44,6 @@ const PROPERTY_READ_LEGACY_SYMBOL: &CStr = c"__system_property_read";
 const PROPERTY_VALUE_MAX: usize = 92;
 // AOSP prop_info's legacy value for read-only properties that exceed PROP_VALUE_MAX.
 const LONG_LEGACY_ERROR: &CStr = c"Must use __system_property_read_callback() to read";
-const BOARD_FIRST_API_LEVEL: &CStr = c"32";
 // The inline property-callback patch decodes and rewrites AArch64 instructions,
 // so its constants and helper state only exist on aarch64.  Other ABIs fall
 // back to PLT hooks (see `install_inline_property_hook`).
@@ -308,7 +307,8 @@ impl PropertyValues {
             return Some(self.fingerprint.as_c_str());
         }
         if name == b"ro.board.first_api_level" {
-            return Some(BOARD_FIRST_API_LEVEL);
+            // 跟 product 那一条保持同一个值：写死 32 遇上新机型（profile 报 37）会自相矛盾。
+            return Some(self.api_level.as_c_str());
         }
         if name == b"ro.product.first_api_level" {
             return Some(self.api_level.as_c_str());
@@ -380,6 +380,8 @@ fn is_product_property(name: &[u8], field: &[u8]) -> bool {
             || (rest.len() == field.len() + b"_for_attestation".len()
                 && rest.starts_with(field)
                 && &rest[field.len()..] == b"_for_attestation")
+            // 营销名和 model 是一回事：只改 model 的话，真机型会从 marketname 漏出去。
+            || (field == b"model" && rest == b"marketname")
     })
 }
 
@@ -1315,6 +1317,13 @@ fn forward_property_read(
     callback: Option<PropertyCallback>,
     cookie: *mut c_void,
 ) {
+    // PLT 备份槽没填上时退到 dlsym 现查：宁可多一次查符号，也不能让属性读
+    // 静默变成“什么也不做”（调用方拿不到回调、缓冲区还留着旧值）。
+    let original = if original.is_null() {
+        resolve_symbol_address(PROPERTY_READ_SYMBOL).unwrap_or(std::ptr::null_mut())
+    } else {
+        original
+    };
     if original.is_null() {
         return;
     }
@@ -1347,6 +1356,11 @@ fn forward_property_get(
     name: *const c_char,
     value: *mut c_char,
 ) -> libc::c_int {
+    let original = if original.is_null() {
+        resolve_symbol_address(PROPERTY_GET_SYMBOL).unwrap_or(std::ptr::null_mut())
+    } else {
+        original
+    };
     if original.is_null() {
         return 0;
     }
