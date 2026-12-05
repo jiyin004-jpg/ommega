@@ -330,25 +330,14 @@ setprop_if_present() {
   resetprop "$1" "$2"
 }
 
+# 三处安全补丁（os / vendor / boot）不在这里写：优先级只在 Rust 的 patch_policy
+# 里定义一次（PIF > 面板伪装 > config.toml > 设备真值），落进 patch.state 后由守护
+# 写属性。脚本在这儿再实现一遍就是第二个"谁说了算"，两边一改就分叉。
 if [ -f "$DECLARED_CONF" ]; then
   # cfg_val <key>：取 config.toml 里 "key = \"value\"" 的 value（[trust] 下的键）
   cfg_val() {
     sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*$/\1/p" "$DECLARED_CONF" 2>/dev/null | head -n1 | tr -d '\r'
   }
-  d_patch=$(cfg_val security_patch)
-  # 没单写就跟着 security_patch 走，跟 Rust 侧 resolve_patch_levels 的继承顺序一致
-  d_os=$(cfg_val os_patchlevel); [ "$d_os" = auto ] && d_os=$d_patch
-  d_vendor=$(cfg_val vendor_patchlevel); [ "$d_vendor" = auto ] && d_vendor=$d_patch
-  # boot 不继承，也不推导：设备原本没这个属性就不造（凭空造一个反而多一处马脚）。
-  # 链上的 boot 补丁级别由 keymint 运行时按 boot 镜像日期算，不靠这个属性。
-  d_boot=$(cfg_val boot_patchlevel)
-  for pair in "$d_os|ro.build.version.security_patch" "$d_vendor|ro.vendor.build.security_patch" "$d_boot|ro.vendor.boot_security_patch"; do
-    value=${pair%%|*}
-    prop=${pair##*|}
-    case "$value" in ""|auto) continue ;; esac
-    setprop_if_present "$prop" "$value"
-    log_line "ommega: declared $prop=$value (boot stage)"
-  done
   # 引导器锁定状态：不少检测器会看。只有真的存在这个键的机型才改。
   setprop_if_present ro.secureboot.lockstate locked
   d_vbkey=$(cfg_val vb_key)
