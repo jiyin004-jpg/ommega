@@ -196,32 +196,33 @@ fn comm_of(path: &str) -> String {
     String::from_utf8_lossy(&bytes[..take]).into_owned()
 }
 
-/// 系统里正在跑的 comm（排掉我们自己的 memfd 进程）。
+/// 系统里正在跑的 comm。
+///
+/// 全部计入，不排除自己：
+/// - 早先版本跳过 `exe` 以 `/memfd:` 开头的进程（想排掉自己 memfd 自举出来的那几个），
+///   但厂商 HAL（如 `vendor.qti.hardware.perf2-hal-service`）本身也是 memfd 加载的，
+///   它们的名字被漏掉，于是被分给我们，系统里出现两个同 comm 的进程。
+/// - 后来改成"跳过名字表里我们自己分配的名字"，方向对，但会漏掉一种情况：某个已分配
+///   角色不在本次分配集合里时，它的名字既不在 busy、进程又被跳过，可能被再分一次。
+///
+/// 直接全算最稳：`assign()` 对保留角色本来就会再 insert 一次，这里是幂等的。
 fn running_comms() -> HashSet<String> {
     let mut seen = HashSet::new();
     let Ok(entries) = fs::read_dir("/proc") else {
         return seen;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if matches!(fs::read_link(path.join("exe")), Ok(exe) if exe.to_string_lossy().starts_with("/memfd:"))
-        {
+        let Ok(comm) = fs::read_to_string(entry.path().join("comm")) else {
             continue;
-        }
-        if let Ok(comm) = fs::read_to_string(path.join("comm")) {
-            let comm = comm.trim();
-            if !comm.is_empty() {
-                seen.insert(comm.to_string());
-            }
+        };
+        let comm = comm.trim();
+        if !comm.is_empty() {
+            seen.insert(comm.to_string());
         }
     }
     seen
 }
 
-/// 从厂商分区里挑 `count` 个「有文件但没人跑」的路径。
-///
-/// 两条约束：每个关键词只贡献一个；comm 前缀不能重复（包括跟系统里正在跑的进程）。
-/// `busy` 里是「不能再用」的 comm，调用方已经把它自己保留的名字也插进去了。
 fn pick_names_with(busy: &HashSet<String>, count: usize) -> Vec<String> {
     let mut picked: Vec<String> = Vec::with_capacity(count);
     let mut used_comm = busy.clone();
