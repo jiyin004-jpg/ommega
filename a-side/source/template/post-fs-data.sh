@@ -313,40 +313,14 @@ if [ -f "$TARGET_INJECTOR_CONFIG" ]; then
   chown 1017:1017 "$TARGET_INJECTOR_CONFIG"
 fi
 
-# ---- 开机期声明（config.toml 的 [trust]）----
-# 检测类 App 比对的是「链里的补丁 tag ↔ 设备属性」，而属性区是 init 开机时加载的：
-# 等 zygote/框架起来之后再写运行时属性，已 fork 出去的进程看不到（实测运行期
-# resetprop 改不动 App 的 SPL 视图）。所以显式声明必须在这一阶段写进属性区。
-# 运行期那条路（daemon 启动时写）保留，管的是我们自己铸链用的 ctx。
-# 只有显式写了值才动；auto 一律保持设备原值。
-DECLARED_CONF=$TARGET_DIR/config.toml
-# 只在设备本来就有这个属性时才改。
-#
-# 凭空造一个新属性比不改更糟：检测器一看「这型号怎么会有这个键」就露了，
-# 而且 resetprop 造出来的值也不会被所有读取方认。所以凡是「改」都先确认真有；
-# 没有就跳过，让链上那份自己去算。
-setprop_if_present() {
-  [ -n "$(getprop "$1" 2>/dev/null)" ] || return 0
-  resetprop "$1" "$2"
-}
 
 # 三处安全补丁（os / vendor / boot）不在这里写：优先级只在 Rust 的 patch_policy
 # 里定义一次（PIF > 面板伪装 > config.toml > 设备真值），落进 patch.state 后由守护
 # 写属性。脚本在这儿再实现一遍就是第二个"谁说了算"，两边一改就分叉。
-if [ -f "$DECLARED_CONF" ]; then
-  # cfg_val <key>：取 config.toml 里 "key = \"value\"" 的 value（[trust] 下的键）
-  cfg_val() {
-    sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*$/\1/p" "$DECLARED_CONF" 2>/dev/null | head -n1 | tr -d '\r'
-  }
-  # 引导器锁定状态：不少检测器会看。只有真的存在这个键的机型才改。
-  setprop_if_present ro.secureboot.lockstate locked
-  d_vbkey=$(cfg_val vb_key)
-  case "$d_vbkey" in ""|auto|random) ;; *) setprop_if_present ro.boot.vbmeta.public_key_digest "$d_vbkey"; log_line "ommega: declared vbmeta key (boot stage)" ;; esac
-  d_vbhash=$(cfg_val vb_hash)
-  case "$d_vbhash" in ""|auto|random) ;; *) setprop_if_present ro.boot.vbmeta.digest "$d_vbhash"; log_line "ommega: declared vbmeta hash (boot stage)" ;; esac
-  unset d_patch d_os d_vendor d_boot d_vbkey d_vbhash
-fi
-
+# config.toml 的 [trust] 只有 os_version / security_patch / os_patchlevel /
+# vendor_patchlevel / boot_patchlevel 五个键（见 config.rs 的 RawTrustConfig），
+# 早先这里还按 "vb_key" / "vb_hash" 取值，那两个键不存在，一直是空转——删掉。
+# 补丁那几档更不在这里写：优先级只在 patch_policy 里定义一次，落 patch.state。
 # ---- 面板里设的属性覆盖 ----
 # 单独存一份（$CONF_DIR/props.conf），**不写进这个脚本**：模块一升级，这个脚本
 # 就被新版本整个替掉，写在里面的设置会跟着没（以前就是这么丢的）。
@@ -378,7 +352,7 @@ if [ -r "$PROP_OVERRIDES" ]; then
     esac
     [ -n "$p_val" ] || continue
     # 用户在这里显式写的项一律强写：像 ro.boot.build.security_patch 这类属性，
-    # 这台机器的 bootconfig 里压根没有，走 setprop_if_present 会被直接跳过，
+    # 这台机器的 bootconfig 里压根没有，走「属性存在才写」那套会被直接跳过，
     # 面板上写了等于没写。
     # persist.* 必须带 -p：不带只改内存，/data/property 里的镜像不同步，
     # 两边一对就是检测器眼里的 persistent_suspicious。

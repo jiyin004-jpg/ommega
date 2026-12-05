@@ -223,6 +223,29 @@ pub(crate) fn runtime_root_of_trust() -> ([u8; 32], [u8; 32], bool, u32) {
 }
 
 pub(crate) fn resolve_patch_levels(trust: &RawTrustConfig) -> Result<ResolvedPatchLevels> {
+    let mut resolved = resolve_patch_levels_legacy(trust)?;
+    // 三处补丁以 daemon 落地的 `patch.state` 为准：PIF / 面板伪装 / config.toml /
+    // 设备真值这一套优先级已经在那儿算过一次。这里再推导一遍，就会出现「证书和
+    // 属性各说一套」——之前上报读属性、属性又被远端刷写那个环就是这么来的。
+    //
+    // 缺项（daemon 还没跑过）时保留上面算出的值。
+    if let Some(levels) = crate::patch_policy::read_state() {
+        if let Some(value) = levels.os {
+            resolved.os_patchlevel = value;
+        }
+        if let Some(value) = levels.vendor {
+            resolved.vendor_patchlevel = value;
+        }
+        if let Some(value) = levels.boot {
+            resolved.boot_patchlevel = value;
+        }
+    }
+    Ok(resolved)
+}
+
+/// 老的那套推导：trust → config.toml 显式值 → 属性 → AVB/真值。
+/// 只在 `patch.state` 还没有（刚装完、daemon 没跑过）时才能决定最终值。
+fn resolve_patch_levels_legacy(trust: &RawTrustConfig) -> Result<ResolvedPatchLevels> {
     let observed_security_patch = resetprop::read_string_property(SECURITY_PATCH_PROP);
     let security_patch = observed_security_patch
         .clone()
