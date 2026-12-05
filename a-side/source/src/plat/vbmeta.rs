@@ -303,18 +303,20 @@ pub(crate) fn resolve_patch_levels(trust: &RawTrustConfig) -> Result<ResolvedPat
     )
 }
 
-/// `ro.bootimage.build.date.utc` 的 epoch 秒转成 YYYYMMDD。
+/// `ro.bootimage.build.date.utc` 的 epoch 秒换算成补丁日期，日一律取 1 号。
 ///
-/// boot 镜像的**编译日期**，跟安全补丁级别不是一回事，可能差好几个月。只在
-/// 读不到真实补丁日期（props.conf / config.toml / AVB / vendor）时才拿来兜底。
+/// 这是 boot 镜像的**编译日期**，不是安全补丁级别：月份大概率对得上（同一次
+/// 构建），哪一天完全不可信。补丁级别的惯例是当月 1 号，所以这里把日抹成 01，
+/// 宁可贴近常规格式也不抛一个奇怪的日子出去。只在读不到真实补丁日期
+/// （props.conf / config.toml / AVB / vendor）时才用。
 pub(crate) fn bootimage_date_patchlevel() -> Option<String> {
     let raw = resetprop::read_string_property("ro.bootimage.build.date.utc")?;
     let secs: i64 = raw.trim().parse().ok()?;
     if secs <= 0 {
         return None;
     }
-    let (y, m, d) = civil_from_days(secs / 86400);
-    Some(format!("{y:04}{m:02}{d:02}"))
+    let (y, m, _day) = civil_from_days(secs / 86400);
+    Some(format!("{y:04}-{m:02}-01"))
 }
 
 /// epoch 天数 → (年, 月, 日)。

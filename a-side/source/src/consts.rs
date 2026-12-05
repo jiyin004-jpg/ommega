@@ -34,6 +34,33 @@ pub const REMOTE_IDENTITY_STATE: &str = "/data/misc/keystore/ommega/remote_ident
 /// `ommega-injector`'s `ipc.rs`: the two crates share no code.
 pub const RPC_ABSTRACT_NAME: &[u8] = b"ommega.soter.rpc";
 
+// ---------------------------------------------------------------------------
+// 状态目录与文件名：所有模块都从这里取，别再各自写字面量
+// ---------------------------------------------------------------------------
+
+/// keystore 域的状态根（TA、守护、SOTER 宿主共用）。
+pub const DATA_ROOT: &str = "/data/misc/keystore/ommega";
+/// 面板与守护共用的状态根（root 侧，keystore 域读不到）。
+pub const STATE_ROOT: &str = "/data/adb/ommega";
+
+/// 平铺配置（`键: 值`）：远端开关、device_id、调试日志等。
+pub const CONF_FILE: &str = "/data/misc/keystore/ommega/config";
+/// `config.toml`：`[trust]` 等结构化配置。
+pub const CONFIG_TOML: &str = "/data/misc/keystore/ommega/config.toml";
+/// daemon 归一后的三处补丁级别（出证、上报都读它）。
+pub const PATCH_STATE: &str = "/data/misc/keystore/ommega/patch.state";
+/// 面板「伪装参数」，一行一项 `键: 值`。
+pub const PROPS_CONF: &str = "/data/adb/ommega/conf/props.conf";
+/// 内置 PIF 的 profile（面板写、app 与 TA 读）。
+pub const PIF_PROFILE: &str = "/data/misc/keystore/ommega/data/pif_fingerprint.json";
+/// PIF 设备表缓存（面板打开时先读它，避免等 GitHub）。
+pub const PIF_CATALOG_CACHE: &str = "/data/misc/keystore/ommega/data/pif_catalog_cache.json";
+
+/// keystore 状态目录下的一个文件。
+pub fn data_path(name: &str) -> String {
+    format!("{DATA_ROOT}/{name}")
+}
+
 /// 独立 HAL 发现抽象会合点已经被进程内那份占着时的退出码。
 /// 这不代表出错：说明这台机器上已经有我们在服务，守护看到它就别再拉 HAL 了。
 pub const EXIT_RENDEZVOUS_HELD: i32 = 3;

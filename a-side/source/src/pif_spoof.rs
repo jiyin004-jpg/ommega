@@ -26,9 +26,8 @@ use serde::Serialize;
 
 use crate::ommega_data;
 
+/// 面板写、TA 与 app 读的 profile（绝对路径见 `consts::PIF_PROFILE`）。
 const PROFILE_RELATIVE: &str = "pif_fingerprint.json";
-/// 设备表缓存：面板打开时先读这份，网络差也不会卡在等 GitHub 上。
-const CATALOG_CACHE_RELATIVE: &str = "pif_catalog_cache.json";
 /// 单个机型的源 profile 缓存：网络不通时退到上次下到的那份。
 const PROFILE_CACHE_PREFIX: &str = "pif_profile_cache_";
 const PRIMARY_BASE: &str = "https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot";
@@ -109,7 +108,8 @@ pub fn list_devices(refresh: bool) -> Result<String> {
 }
 
 pub fn fingerprint_state() -> Result<String> {
-    state_json(load_profile(&profile_path())?.as_ref())
+    let loaded = crate::pif_profile::load()?;
+    state_json(loaded.as_ref().map(|loaded| &loaded.profile))
 }
 
 pub fn apply_fingerprint(
@@ -131,7 +131,7 @@ pub fn apply_fingerprint(
     // 源 profile 每次都试最新的；连不上时退到上次缓存的那份，面板不至于“点应用就报错”。
     let contents = match download_feed(&FeedResource::Profile(product.to_string())) {
         Ok(contents) => {
-            if let Err(error) = write_cache(&profile_cache_relative(product), &contents) {
+            if let Err(error) = write_cache(&profile_cache_path(product), &contents) {
                 log::warn!("PIF profile cache not written: {error:#}");
             }
             contents
@@ -170,40 +170,37 @@ fn download_catalog() -> Result<Vec<DeviceEntry>> {
     let contents = download_feed(&FeedResource::Catalog)?;
     let entries = parse_catalog(contents.as_bytes()).map_err(anyhow::Error::msg)?;
     // 落一份缓存：设备表一天一变，没必要每次打开面板都联网。
-    if let Err(error) = write_cache(CATALOG_CACHE_RELATIVE, &contents) {
+    if let Err(error) = write_cache(crate::consts::PIF_CATALOG_CACHE, &contents) {
         log::warn!("PIF catalog cache not written: {error:#}");
     }
     Ok(entries)
 }
 
 fn cached_catalog() -> Option<Vec<DeviceEntry>> {
-    let path = ommega_data::data_path(CATALOG_CACHE_RELATIVE);
-    parse_catalog(&fs::read(path).ok()?).ok()
+    parse_catalog(&fs::read(crate::consts::PIF_CATALOG_CACHE).ok()?).ok()
 }
 
 /// 缓存是否已经旧到该主动去拉新的：读不到修改时间也当旧（宁可多联一次）。
 fn catalog_cache_is_stale() -> bool {
     const TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-    let path = ommega_data::data_path(CATALOG_CACHE_RELATIVE);
-    match fs::metadata(&path).and_then(|meta| meta.modified()) {
+    match fs::metadata(crate::consts::PIF_CATALOG_CACHE).and_then(|meta| meta.modified()) {
         Ok(modified) => modified.elapsed().map(|age| age > TTL).unwrap_or(true),
         Err(_) => true,
     }
 }
 
-fn profile_cache_relative(product: &str) -> String {
-    format!("{PROFILE_CACHE_PREFIX}{product}.json")
+fn profile_cache_path(product: &str) -> String {
+    crate::consts::data_path(&format!("{PROFILE_CACHE_PREFIX}{product}.json"))
 }
 
 fn cached_profile_source(product: &str) -> Option<String> {
-    let path = ommega_data::data_path(&profile_cache_relative(product));
+    let path = profile_cache_path(product);
     String::from_utf8(fs::read(path).ok()?).ok()
 }
 
 /// 缓存放数据根：只给面板自己的命令行读，不参与出证。
-fn write_cache(relative: &str, contents: &str) -> Result<()> {
-    let path = ommega_data::data_path(relative);
-    fs::write(&path, contents).with_context(|| format!("write PIF cache {}", path.display()))
+fn write_cache(path: &str, contents: &str) -> Result<()> {
+    fs::write(path, contents).with_context(|| format!("write PIF cache {path}"))
 }
 
 fn download_feed(resource: &FeedResource) -> Result<String> {

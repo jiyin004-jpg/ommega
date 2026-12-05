@@ -15,24 +15,25 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
+use crate::flat_conf;
+use crate::patch_policy;
 use crate::plat::resetprop;
 
 const STATE_DIR: &str = "/data/adb/ommega";
 const RUN_DIR: &str = "/data/adb/ommega/run";
 const MODDIR: &str = "/data/adb/modules/ommega";
 
-const CONF_PATH: &str = "/data/misc/keystore/ommega/config";
+const CONF_PATH: &str = crate::consts::CONF_FILE;
 const LOG_FILE: &str = "/data/misc/keystore/ommega/logs/daemon.log";
 /// 系统自己的 uid→包名 表，只有 root（本守护）读得到。
 const PACKAGES_LIST: &str = "/data/system/packages.list";
 /// 抄给 keystore 域看的 AAID 表：`packages.list` 是 `0640 system:package_info` +
 /// `packages_list_file`，DAC 与 SELinux 两头都拦，只有本守护（root）读得到。
 const AAID_TABLE: &str = "/data/misc/keystore/ommega/aaid_table";
-const REMOTE_IDENTITY: &str = "/data/misc/keystore/ommega/remote_identity";
-const CONFIG_TOML: &str = "/data/misc/keystore/ommega/config.toml";
+const REMOTE_IDENTITY: &str = crate::consts::REMOTE_IDENTITY_STATE;
 const REMOTE_IDENTITY_APPLIED: &str = "/data/adb/ommega/conf/remote_identity.applied";
 const REMOTE_IDENTITY_UPDATED: &str = "/data/adb/ommega/conf/remote_identity.updated";
-const PROPS_CONF: &str = "/data/adb/ommega/conf/props.conf";
+const PROPS_CONF: &str = crate::consts::PROPS_CONF;
 
 const RESTART_FILE: &str = "/data/adb/ommega/run/restart.keymint";
 const PEER_RESTART_FILE: &str = "/data/adb/ommega/run/restart.injector";
@@ -372,9 +373,8 @@ fn watch_props_conf() {
     // 所有归一都重跑：面板上「清空某一项」也走这里，只重算 boot 的话其余项会
     // 一直停在开机时写的旧值上，用户以为清掉了。
     normalize_vbmeta_digest();
-    normalize_patch_props();
     normalize_identity_props();
-    normalize_boot_patch();
+    refresh_patch_levels();
     // 进程内模式没有独立 HAL 要重启（TA 每笔现读 patch.state），写这个标记只会
     // 在以后落到独立 HAL 时被误吃，变成一次没人要求的重启。
     if !inproc_healthy() {
@@ -450,24 +450,9 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
 }
 
+/// 「调试日志」开关。每轮现读，面板改完即时生效。
 fn debug_logging() -> bool {
-    let Ok(text) = fs::read_to_string(CONF_PATH) else {
-        return false;
-    };
-    config_value(&text, "debug_logging").is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
-/// 平铺配置里 `key: value` 的第一个值。
-fn config_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    text.lines().find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        (k.trim() == key).then(|| v.trim())
-    })
+    flat_conf::flag(&flat_conf::config_text(), "debug_logging")
 }
 
 // ---------------------------------------------------------------------------
@@ -992,7 +977,7 @@ fn supervisor_loop() {
         let adbr = format!("{MODDIR}/adbr-daemon.sh");
         // 关着的时候不要去拉：adbr-daemon.sh 启动后发现自己被关会立即退出，
         // 每 5 秒拉一次就是每 5 秒一个短命进程，白白多出一串痕迹。
-        if Path::new(&adbr).is_file() && config_flag("adbr") {
+        if Path::new(&adbr).is_file() && flat_conf::flag(&flat_conf::config_text(), "adbr") {
             ensure_script("adbr", &adbr, &["--a"]);
         }
         // SOTER 接管状态每 30 秒收敛一次（这个脚本跑一两秒就退）。
@@ -1016,24 +1001,6 @@ fn reap_later(child: std::io::Result<Child>) {
         }
         Err(error) => log(&format!("spawn failed: {error}")),
     }
-}
-
-/// 平铺 config 里的开关（`key: 1/true/on`）。读不到就当关。
-fn config_flag(key: &str) -> bool {
-    let Ok(text) = fs::read_to_string(CONF_PATH) else {
-        return false;
-    };
-    for line in text.lines() {
-        let Some((left, right)) = line.split_once(':') else {
-            continue;
-        };
-        if !left.trim().eq_ignore_ascii_case(key) {
-            continue;
-        }
-        let value = right.trim().to_ascii_lowercase();
-        return matches!(value.as_str(), "1" | "true" | "yes" | "on");
-    }
-    false
 }
 
 fn ensure_script(role: &str, script: &str, args: &[&str]) {
@@ -1258,36 +1225,33 @@ fn set_prop(name: &str, value: &str) -> bool {
     }
 }
 
-/// boot 补丁的三个属性变体，第一个是权威名（bootloader 与检测器读的都是它）。
-const BOOT_PATCH_PROPS: [&str; 3] = [
-    "ro.boot.image.build.security_patch",
-    "ro.boot.build.security_patch",
-    "ro.vendor.boot_security_patch",
+/// 身份字段 → 本机属性名。
+///
+/// 归一（回真值）、远端同步（写链里的值）、伪装判定都查这一张表：以前归一
+/// 用的属性列表和 `identity_prop` 的映射各写一遍，加字段要改两处，序列号
+/// 当初就是这么漏掉的。
+const IDENTITY_PROPS: [(&str, &str); 9] = [
+    ("brand", "ro.product.brand"),
+    ("device", "ro.product.device"),
+    ("product", "ro.product.name"),
+    ("manufacturer", "ro.product.manufacturer"),
+    ("model", "ro.product.model"),
+    ("serial", "ro.serialno"),
+    ("vbmeta_digest", "ro.boot.vbmeta.digest"),
+    ("fingerprint", "ro.build.fingerprint"),
+    ("release", "ro.build.version.release"),
 ];
-
-/// 开机对齐一次所有归一化项，之后出链、面板、检测器读的都是同一个值。
-fn normalize_all() {
-    normalize_boot_patch();
-    normalize_vbmeta_digest();
-    normalize_vbmeta_public_key();
-    normalize_patch_props();
-    normalize_identity_props();
-}
 
 /// 伪装清掉后，机型/指纹/系统版本这些属性也得回 build.prop 的真值。
 ///
 /// 分区级那份（ro.product.system.* 等）不在 build.prop 明文里，读不到就不动 —— 宁可不改也比
 /// 写一个错值强。
 fn normalize_identity_props() {
-    for prop in [
-        "ro.product.brand",
-        "ro.product.device",
-        "ro.product.name",
-        "ro.product.manufacturer",
-        "ro.product.model",
-        "ro.build.fingerprint",
-        "ro.build.version.release",
-    ] {
+    for (field, prop) in IDENTITY_PROPS {
+        // 序列号和 vbmeta 摘要不来自 build.prop，各有专门来源，见下。
+        if matches!(field, "serial" | "vbmeta_digest") {
+            continue;
+        }
         if props_conf_value(prop).is_some() {
             continue;
         }
@@ -1321,207 +1285,68 @@ fn normalize_identity_props() {
     }
 }
 
-/// PIF（内置补丁伪装）当前生效的补丁日期。
+/// 开机对齐一次所有归一化项，之后出链、面板、检测器读的都是同一个值。
+fn normalize_all() {
+    refresh_patch_levels();
+    normalize_vbmeta_digest();
+    normalize_vbmeta_public_key();
+    normalize_identity_props();
+}
+
+/// 三处补丁：采集 → 解析 → 落 `patch.state` → 写属性。
 ///
-/// 读面板写的那份 profile，和 app 侧/TA 侧同一个文件同一个口径：只有属性伪装开着
-/// 才算数。它是三个补丁的最高优先级 —— PIF 开着就用它的值，关掉或没配置才往下
-/// 降到面板伪装参数、最后才是设备真值。
-fn pif_boot_patchlevel() -> Option<String> {
-    const PROFILE: &str = "/data/misc/keystore/ommega/data/pif_fingerprint.json";
-    let text = fs::read_to_string(PROFILE).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    if value.get("spoof_props").and_then(|v| v.as_bool()) == Some(false) {
-        return None;
+/// 优先级只在 `patch_policy` 里定义一次（PIF → 伪装参数 → config.toml → 真值），
+/// 这里不做任何判断，也不自己去读属性。
+fn refresh_patch_levels() {
+    let candidates = patch_policy::collect();
+    let (levels, source) = patch_policy::resolve(&candidates);
+    match patch_policy::write_state(&levels, source) {
+        Ok(true) => log(&format!(
+            "patch levels: os={} vendor={} boot={} (source={})",
+            levels.os.as_deref().unwrap_or("-"),
+            levels.vendor.as_deref().unwrap_or("-"),
+            levels.boot.as_deref().unwrap_or("-"),
+            source.as_str()
+        )),
+        Ok(false) => {}
+        Err(error) => log(&format!("patch levels: cannot write state: {error}")),
     }
-    let patch = value.get("security_patch")?.as_str()?.trim().to_string();
-    clean_patchlevel(patch)
+    apply_patch_props(&levels);
 }
 
-/// 人工指定的 boot 补丁：PIF 开着用 PIF 的，否则用面板伪装参数。
-///
-/// 两者都没有就是 `None`，让调用方继续降到 config.toml / AVB 真值。
-fn authored_boot_patch() -> Option<String> {
-    pif_boot_patchlevel().or_else(props_conf_explicit_boot_patch)
-}
-
-/// os / vendor 补丁清掉伪装后回 build.prop 的真值，每次归一都对一遍。
-fn normalize_patch_props() {
-    // PIF 开着时三个补丁都用它的日期，和证书、上报保持一套。
-    let pif = pif_boot_patchlevel();
-    for prop in [
-        "ro.build.version.security_patch",
-        "ro.vendor.build.security_patch",
-    ] {
-        if let Some(value) = pif.as_deref() {
-            if resetprop::read_string_property(prop).as_deref() != Some(value) {
-                set_prop(prop, value);
-                log(&format!("patch level: {prop} set to {value} (PIF)"));
-            }
-            continue;
-        }
-        if props_conf_value(prop).is_some() {
-            continue;
-        }
-        let Some(truth) = crate::plat::vbmeta::build_prop_value(prop) else {
-            continue;
-        };
-        let current = resetprop::read_string_property(prop).unwrap_or_default();
-        if current == truth {
-            continue;
-        }
-        set_prop(prop, &truth);
-        log(&format!(
-            "patch level: {prop} was {current}, restored to {truth} (build.prop)"
-        ));
-    }
-}
-
-/// 开机把三个 boot 补丁属性变体统一到同一个来源上。
-///
-/// 优先级与出证路径（`plat::vbmeta::resolve_patch_levels`）保持一致：
-///   1. props.conf（面板「伪装参数」手填的）
-///   2. config.toml `[trust] boot_patchlevel` 的显式值
-///   3. boot 分区内嵌 vbmeta 里的补丁日期（真值，随 OTA 更新）
-///   4. vendor 的补丁日期（AVB 读不到时退它，跟出证侧兜底一致）
-///   5. `ro.bootimage.build.date.utc` 换算出来的编译日期 —— **只作最后兜底**：
-///      它是 boot 镜像的编译时间，跟安全补丁级别不是一回事，可能差好几个月。
-fn normalize_boot_patch() {
-    let (value, source) = match resolve_boot_patch_source(
-        authored_boot_patch(),
-        declared_boot_patchlevel(),
-        crate::plat::vbmeta::boot_image_patchlevel_date(),
-        resetprop::read_string_property("ro.vendor.build.security_patch"),
-        crate::plat::vbmeta::bootimage_date_patchlevel(),
-    ) {
-        Some(resolved) => resolved,
-        None => {
-            log("boot patch: no source available (props.conf/config.toml/AVB/vendor/build date all failed)");
-            return;
-        }
-    };
-    write_patch_state(&value, source);
-    let mut changed = false;
-    let mut stuck = Vec::new();
-    for prop in BOOT_PATCH_PROPS {
-        if resetprop::read_string_property(prop).as_deref() == Some(value.as_str()) {
-            continue;
-        }
-        if set_prop(prop, &value) {
-            changed = true;
-        }
-        // 回读确认。`ro.boot.*` 落在 bootloader_prop 属性区，init 的属性服务
-        // 可能把值刷回 bootloader 上报的原始值；写不进去必须留痕，否则属性
-        // 和证书会悄悄分叉。
-        if resetprop::read_string_property(prop).as_deref() != Some(value.as_str()) {
-            stuck.push(prop);
-        }
-    }
-    if changed {
-        log(&format!("boot patch: properties set to {value} ({source})"));
-    }
-    if !stuck.is_empty() {
-        log(&format!(
-            "boot patch: {value} ({source}) did not stick for [{}]; readers must use patch.state, not the property",
-            stuck.join(", ")
-        ));
-    }
-}
-
-/// boot 补丁的取值来源决策（纯函数，便于单测）。
-///
-/// 顺序与出证路径一致：props.conf → config.toml → boot 分区 AVB 真值 →
-/// vendor → `ro.bootimage.build.date.utc` 编译日期（仅最后兜底）。
-fn resolve_boot_patch_source(
-    props_conf: Option<String>,
-    declared: Option<String>,
-    boot_image: Result<String, anyhow::Error>,
-    vendor: Option<String>,
-    bootimage_date: Option<String>,
-) -> Option<(String, &'static str)> {
-    // 手填值先过一道格式校验：脏值（带注释、少一位、写成 latest 之类）如果直接
-    // 落进 patch.state，出证侧会解析失败，连 KeyMint 都起不来。宁可不采用这一档，
-    // 落到下面的真值上。
-    let authored_present = props_conf.is_some() || declared.is_some();
-    if let Some(value) = props_conf.and_then(clean_patchlevel) {
-        return Some((value, "props.conf"));
-    }
-    if let Some(value) = declared.and_then(clean_patchlevel) {
-        return Some((value, "config.toml"));
-    }
-    match boot_image {
-        Ok(value) => return Some((value, "boot image")),
-        Err(error) => {
-            log(&format!(
-                "boot patch: cannot read boot image metadata: {error:#}"
-            ));
-        }
-    }
-    // 伪装值写了但不合法时，上面会落到真值；留一条日志免得看着像没生效。
-    if authored_present {
-        log("boot patch: authored value is not YYYY-MM-DD/YYYYMMDD; using the real one");
-    }
-    if let Some(value) = vendor
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-    {
-        return Some((value, "vendor"));
-    }
-    bootimage_date.map(|value| (value, "bootimage build date"))
-}
-
-/// 补丁级别只认 `YYYY-MM-DD` / `YYYYMMDD` 两种形状（以及 `2026-09` 这种只到月的）。
-fn clean_patchlevel(value: String) -> Option<String> {
-    let text = value.trim();
-    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
-    let shaped = matches!(text.len(), 7 | 8 | 10)
-        && digits.len() == text.len() - text.chars().filter(|c| *c == '-').count();
-    let dashed = text.len() == 10
-        && text.as_bytes().get(4) == Some(&b'-')
-        && text.as_bytes().get(7) == Some(&b'-');
-    let compact = text.len() == 8;
-    let monthly = text.len() == 7 && text.as_bytes().get(4) == Some(&b'-');
-    (shaped && (dashed || compact || monthly)).then(|| text.to_string())
-}
-
-/// props.conf 里手写的 boot 补丁（伪装参数那页）。三个变体任一有值即算。
-fn props_conf_explicit_boot_patch() -> Option<String> {
-    BOOT_PATCH_PROPS
-        .iter()
-        .find_map(|key| props_conf_value(key))
-}
-
-/// 把最终值告诉 keymint：`/data/misc/keystore/ommega/patch.state`。
-fn write_patch_state(value: &str, source: &str) {
-    let body = format!("boot_patchlevel={value}\nsource={source}\n");
-    let path = "/data/misc/keystore/ommega/patch.state";
-    if fs::read_to_string(path).ok().as_deref() == Some(body.as_str()) {
+/// 把解析结果写进属性。boot 的多个变体连同编译日期一起写，检测器读哪个都一致。
+fn apply_patch_props(levels: &patch_policy::PatchLevels) {
+    // 有的 ROM 上这几个属性写不进去，同一个结果一分钟只试一轮就够。
+    if !patch_write_due(&format!("{levels:?}")) {
         return;
     }
-    if let Err(error) = fs::write(path, body.as_bytes()) {
-        log(&format!("boot patch: cannot write {path}: {error}"));
-        return;
+    let mut pairs: Vec<(&'static str, String)> = Vec::new();
+    if let Some(value) = &levels.os {
+        pairs.push((patch_policy::OS_PROP, value.clone()));
     }
-    // keystore 域要读这份；守护的 umask 若是 077，写出来就是 0600 root，
-    // TA 读不到会静默退回 AVB 值，两边又不一致。
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
-}
-
-/// config.toml `[trust] boot_patchlevel` 里手写的值（auto/latest 不算）。
-fn declared_boot_patchlevel() -> Option<String> {
-    let text = fs::read_to_string(CONFIG_TOML).ok()?;
-    let value = text.lines().find_map(|line| {
-        let line = line.trim();
-        let (key, value) = line.split_once('=')?;
-        (key.trim() == "boot_patchlevel").then(|| {
-            value
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .to_string()
-        })
-    })?;
-    (!value.is_empty() && !matches!(value.as_str(), "auto" | "latest")).then_some(value)
+    if let Some(value) = &levels.vendor {
+        pairs.push((patch_policy::VENDOR_PROP, value.clone()));
+    }
+    if let Some(value) = &levels.boot {
+        for prop in patch_policy::BOOT_PROPS {
+            pairs.push((prop, value.clone()));
+        }
+        if let Some(epoch) = patch_policy::boot_epoch(value) {
+            pairs.push(("ro.bootimage.build.date.utc", epoch.to_string()));
+        }
+    }
+    let mut failed = Vec::new();
+    for (prop, value) in &pairs {
+        if !set_prop(prop, value) {
+            failed.push(*prop);
+        }
+    }
+    if !failed.is_empty() {
+        log(&format!(
+            "patch levels: {} did not stick; readers must use patch.state",
+            failed.join(", ")
+        ));
+    }
 }
 
 /// 链上的 `verifiedBootKey` 是 SHA256(vbmeta 公钥)。bootloader 只在 bootconfig 里给
@@ -1575,7 +1400,7 @@ fn normalize_vbmeta_digest() {
 
 fn props_conf_value(key: &str) -> Option<String> {
     let text = fs::read_to_string(PROPS_CONF).ok()?;
-    config_value(&text, key)
+    flat_conf::value(&text, key)
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
 }
@@ -1584,7 +1409,7 @@ fn props_conf_value(key: &str) -> Option<String> {
 /// 值相同不写，因此必须幂等；本地模式下这个文件不更新。
 fn sync_remote_identity() {
     let configured = fs::read_to_string(CONF_PATH).unwrap_or_default();
-    let remote_mode = config_value(&configured, "remote").is_some_and(|value| {
+    let remote_mode = flat_conf::value(&configured, "remote").is_some_and(|value| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
@@ -1602,7 +1427,7 @@ fn sync_remote_identity() {
     // 链一样是远端出的，不能因为留空就整条同步不生效（旧值/别的服务器由下面的
     // 来源标记 + 开机标记拦住）。
     let remote_ready =
-        config_value(&configured, "token").is_some_and(|value| !value.trim().is_empty());
+        flat_conf::value(&configured, "token").is_some_and(|value| !value.trim().is_empty());
     if !remote_ready {
         lock_down_boot_state();
         return;
@@ -1627,7 +1452,7 @@ fn sync_remote_identity() {
         // 身份和摘要也跟着回真实值，不然删了档证书对上了、属性还停在旧 B 上。
         normalize_identity_props();
         normalize_vbmeta_digest();
-        normalize_boot_patch();
+        refresh_patch_levels();
         lock_down_boot_state();
         return;
     }
@@ -1680,31 +1505,8 @@ fn sync_remote_identity() {
         let _ = fs::write(REMOTE_IDENTITY_APPLIED, text);
     }
 
-    // boot 补丁日期：链里是 YYYYMMDD（tag 708），和面板那套属性对齐。
-    //
-    // 面板手填了就不再拿 B 的值覆盖：patch.state（出证用）记的是伪装值，
-    // 两边谁最后跑谁赢，会造成证书和属性各说一套。
-    if authored_boot_patch().is_none() {
-        if let Some(boot) = identity_value(&identity, "boot_patchlevel") {
-            if boot.len() == 8 && boot.chars().all(|c| c.is_ascii_digit()) {
-                let (y, m, d) = (&boot[0..4], &boot[4..6], &boot[6..8]);
-                let text = format!("{y}-{m}-{d}");
-                // 同一台机器上这几个属性可能写不进去，每 10 秒重试一轮会把日志和
-                // resetprop 都刷满；同一个值一分钟内只试一次就够。
-                if boot_patch_write_due(&text) {
-                    for prop in BOOT_PATCH_PROPS {
-                        set_prop(prop, &text);
-                    }
-                    if let Some(epoch) = epoch_from_ymd(y, m, d) {
-                        set_prop("ro.bootimage.build.date.utc", &epoch.to_string());
-                    }
-                    // 出证侧只认 patch.state：这里不一起写的话，属性是 B 的值、
-                    // 证书还是 daemon 开机算的 AVB 真值，两边又分叉。
-                    write_patch_state(&text, "remote identity");
-                }
-            }
-        }
-    }
+    // 远端证书里的补丁值只记录在 remote_identity 里备查：属性、上报、出证
+    // 统一由 `refresh_patch_levels` 按「PIF > 伪装 > 真值」决定，远端不参与。
 
     lock_down_boot_state();
 
@@ -1717,11 +1519,11 @@ fn sync_remote_identity() {
     }
 }
 
-/// boot 补丁属性的重试节流：同一个值一分钟内只写一轮。
+/// 属性写入节流：同一个结果一分钟只写一轮。
 ///
 /// 这几个属性在不少 ROM 上写不进去或被 init 刷回原值，不节流就是每 10 秒一轮
 /// resetprop（每轮还要试几个候选二进制），日志和 fork 都撑不住。
-fn boot_patch_write_due(value: &str) -> bool {
+fn patch_write_due(value: &str) -> bool {
     use std::sync::Mutex;
     const RETRY: Duration = Duration::from_secs(60);
     static LAST: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
@@ -1753,10 +1555,10 @@ fn remote_identity_is_current(identity: &str, configured: &str) -> Result<(), &'
     let source_url = identity_value(identity, "source_url").ok_or("存档没有来源标记")?;
     // 装置 ID 留空（服务端自动挑 B）是合法配置：两边都空就算对得上。
     let source_device = identity_value(identity, "source_device_id").unwrap_or("");
-    let want_url = config_value(configured, "url").unwrap_or_default().trim();
-    let want_device = config_value(configured, "device_id")
-        .unwrap_or_default()
-        .trim();
+    let want_url = flat_conf::value(configured, "url").unwrap_or_default();
+    let want_url = want_url.trim();
+    let want_device = flat_conf::value(configured, "device_id").unwrap_or_default();
+    let want_device = want_device.trim();
     if source_url.trim() != want_url {
         return Err("服务器地址改过了");
     }
@@ -1816,38 +1618,9 @@ fn applied_value<'a>(applied: &'a [(String, String)], key: &str) -> Option<&'a s
 }
 
 fn identity_prop(key: &str) -> Option<&'static str> {
-    Some(match key {
-        "brand" => "ro.product.brand",
-        "device" => "ro.product.device",
-        "product" => "ro.product.name",
-        "manufacturer" => "ro.product.manufacturer",
-        "model" => "ro.product.model",
-        "serial" => "ro.serialno",
-        "vbmeta_digest" => "ro.boot.vbmeta.digest",
-        _ => return None,
-    })
-}
-
-/// `YYYY-MM-DD` → Unix 时间戳（UTC 零点）。
-fn epoch_from_ymd(year: &str, month: &str, day: &str) -> Option<i64> {
-    let year: i64 = year.parse().ok()?;
-    let month: i64 = month.parse().ok()?;
-    let day: i64 = day.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    Some(days_from_civil(year, month, day) * 86_400)
-}
-
-/// 公历日期 → day 计数。
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let yoe = year - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    IDENTITY_PROPS
+        .iter()
+        .find_map(|(field, prop)| (*field == key).then_some(*prop))
 }
 
 #[cfg(test)]
@@ -1857,9 +1630,12 @@ mod tests {
     #[test]
     fn config_value_reads_first_match() {
         let text = "# 注释\ndebug_logging: 1\nremote: true\n";
-        assert_eq!(config_value(text, "debug_logging"), Some("1"));
-        assert_eq!(config_value(text, "remote"), Some("true"));
-        assert_eq!(config_value(text, "missing"), None);
+        assert_eq!(
+            flat_conf::value(text, "debug_logging").as_deref(),
+            Some("1")
+        );
+        assert_eq!(flat_conf::value(text, "remote").as_deref(), Some("true"));
+        assert_eq!(flat_conf::value(text, "missing"), None);
     }
 
     #[test]
@@ -1868,81 +1644,6 @@ mod tests {
         assert_eq!(identity_value(text, "brand"), Some("OnePlus"));
         assert_eq!(identity_value(text, "model"), None);
         assert_eq!(identity_value(text, "serial"), Some("ABC"));
-    }
-
-    #[test]
-    fn epoch_matches_known_dates() {
-        assert_eq!(epoch_from_ymd("1970", "01", "01"), Some(0));
-        assert_eq!(epoch_from_ymd("2025", "08", "01"), Some(1_754_006_400));
-        assert_eq!(epoch_from_ymd("2025", "13", "01"), None);
-    }
-
-    #[test]
-    fn boot_patch_prefers_authored_value_over_bootloader_facts() {
-        // 伪装参数填了 9 月，优先级最高，压过 AVB/vendor/编译日期。
-        assert_eq!(
-            resolve_boot_patch_source(
-                Some("2026-09-01".into()),
-                Some("2026-07-01".into()),
-                Ok("2026-06-01".into()),
-                Some("2026-05-01".into()),
-                Some("2026-04-01".into()),
-            ),
-            Some(("2026-09-01".to_string(), "props.conf"))
-        );
-        // 没有 props.conf 时用 config.toml。
-        assert_eq!(
-            resolve_boot_patch_source(
-                None,
-                Some("2026-07-01".into()),
-                Ok("2026-06-01".into()),
-                Some("2026-05-01".into()),
-                Some("2026-04-01".into()),
-            ),
-            Some(("2026-07-01".to_string(), "config.toml"))
-        );
-    }
-
-    #[test]
-    fn boot_patch_uses_build_date_only_as_last_resort() {
-        // 有 AVB 真值：绝不用编译日期。
-        assert_eq!(
-            resolve_boot_patch_source(
-                None,
-                None,
-                Ok("2026-06-01".into()),
-                Some("2026-05-01".into()),
-                Some("2026-04-01".into()),
-            ),
-            Some(("2026-06-01".to_string(), "boot image"))
-        );
-        // AVB 读不到：退 vendor，仍不用编译日期。
-        assert_eq!(
-            resolve_boot_patch_source(
-                None,
-                None,
-                Err(anyhow::anyhow!("no avb")),
-                Some("2026-05-01".into()),
-                Some("2026-04-01".into()),
-            ),
-            Some(("2026-05-01".to_string(), "vendor"))
-        );
-        // 全都没有：才用编译日期兜底。
-        assert_eq!(
-            resolve_boot_patch_source(
-                None,
-                None,
-                Err(anyhow::anyhow!("no avb")),
-                None,
-                Some("2026-04-01".into()),
-            ),
-            Some(("2026-04-01".to_string(), "bootimage build date"))
-        );
-        // 什么都没有：放弃（返回 None，不改任何属性）。
-        assert_eq!(
-            resolve_boot_patch_source(None, None, Err(anyhow::anyhow!("no avb")), None, None),
-            None
-        );
     }
 
     #[test]

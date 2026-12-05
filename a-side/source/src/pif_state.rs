@@ -10,17 +10,12 @@
 //! values are used.  The TA itself already caches those levels, so the
 //! attestation path does no file or property I/O.
 
-use std::{
-    fs,
-    path::Path,
-    sync::{Mutex, Once, RwLock},
-    time::Duration,
-};
+use std::sync::{Mutex, Once, RwLock};
+use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
-use pif_common::{PifProfile, MAX_PROFILE_BYTES};
+use anyhow::{Context, Result};
 
-const PROFILE_PATH: &str = "/data/misc/keystore/ommega/data/pif_fingerprint.json";
+const PROFILE_PATH: &str = crate::consts::PIF_PROFILE;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Effective numeric patch levels used by the remote attestation context.
@@ -187,76 +182,27 @@ pub(crate) fn install(next: PifSnapshot) -> bool {
     true
 }
 
-/// `base` 只在真的需要回落到真实值时才算：算它要 exec resetprop，而这条路径
-/// 可能是在持配置锁时跑的，不该给普通刷新添开销。
+/// 读 profile 并翻译成补丁快照。读取与校验统一走 `pif_profile`
+/// （普通文件、属主、权限、canonical JSON），这里只管缓存语义。
+///
+/// `base` 是"没有 PIF 时该用什么"，惰性求值：算它要 exec resetprop，而这条
+/// 路径可能是在持配置锁时跑的。
 fn load_snapshot(base: &dyn Fn() -> PatchLevels, generation: u64) -> Result<PifSnapshot> {
-    use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let path = Path::new(PROFILE_PATH);
-    // O_NOFOLLOW + 只认打开后的元数据：先 symlink_metadata 再看路径会留下换文件的窗口，
-    // 也不校验属主/权限。属性文件只应属于 keystore，且不可能被组/其他人写。
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(disabled_snapshot(base(), generation))
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("open PIF profile {}", path.display()))
-        }
+    let loaded = match crate::pif_profile::load()? {
+        Some(loaded) => loaded,
+        None => return Ok(disabled_snapshot(base(), generation)),
     };
-    let metadata = file
-        .metadata()
-        .with_context(|| format!("inspect PIF profile {}", path.display()))?;
-    if !metadata.is_file() {
-        bail!("PIF profile path is not a regular file: {}", path.display());
-    }
-    if metadata.len() > MAX_PROFILE_BYTES as u64 {
-        bail!("PIF profile exceeds its size limit");
-    }
-    if metadata.uid() != kmr_common::consts::KEYSTORE_UID {
-        bail!(
-            "PIF profile is owned by uid {}, expected keystore",
-            metadata.uid()
-        );
-    }
-    if metadata.mode() & 0o022 != 0 {
-        bail!("PIF profile is writable by group/other");
-    }
-    let mut contents = Vec::new();
-    (&file)
-        .take(MAX_PROFILE_BYTES as u64 + 1)
-        .read_to_end(&mut contents)
-        .with_context(|| format!("read PIF profile {}", path.display()))?;
-    if contents.len() > MAX_PROFILE_BYTES {
-        bail!("PIF profile exceeds its size limit");
-    }
-    let profile = PifProfile::from_json(&contents).map_err(anyhow::Error::msg)?;
-    // 和 app 侧读者（pif_spoof / Zygisk 载荷）保持同一口径：非 canonical 的文件
-    // 那边直接拒载，这里如果照用就会出现“属性没伪装、证书补丁却改了”。
-    let canonical = profile.to_canonical_json().map_err(anyhow::Error::msg)?;
-    if contents != canonical.as_bytes() {
-        bail!("PIF profile is not canonical JSON");
-    }
-    // 属性伪装关掉时（面板只让改 Build 字段），属性里的安全补丁还是真值；
-    // 证书这边就不能擅自换成 PIF 的补丁，否则应用读到的属性和证书自相矛盾。
-    if !profile.spoof_props {
+    // 属性伪装关掉时，属性里的安全补丁还是真值；证书这边也不能换。
+    if !loaded.profile.spoof_props {
         log::info!("PIF profile has property spoofing disabled; patch levels stay real");
         return Ok(disabled_snapshot(base(), generation));
     }
-    let security_patch = if crate::config::is_security_patch_date(&profile.security_patch) {
-        Some(profile.security_patch)
-    } else {
+    let security_patch = loaded.patch_date().map(str::to_string);
+    if security_patch.is_none() {
         log::warn!("PIF profile security_patch is invalid; not overriding patch levels");
-        None
-    };
-    // Both consumers expand the date through `remote::pif_patch_levels`:
-    // this snapshot's `patch_levels` (read by the remote relay) and the local
-    // TA's `pif_attestation_patchlevels_from`.  A date that fails to expand
-    // therefore falls back to the real values on BOTH paths, never on just one.
+    }
+    // 两个消费方都通过 `remote::pif_patch_levels` 展开：这份快照（远程上报）
+    // 和本地 TA 的 `pif_attestation_patchlevels_from`。展开失败时两边一起回落。
     let patch_levels = match security_patch
         .as_deref()
         .and_then(crate::remote::pif_patch_levels)

@@ -1,0 +1,369 @@
+//! 三处补丁级别（os / vendor / boot）的唯一解析与落盘实现。
+//!
+//! 以前这套优先级散在三个地方各写一遍：daemon 的 `normalize_boot_patch` /
+//! `normalize_patch_props`、上报路径的 `patch_levels_from_config`、还有开机脚本
+//! 里的 props.conf 覆盖。改一处就得同时想另外两处，结果就是"这个值到底谁写的"
+//! 说不清（远端证书刷属性 → 上报读属性 → 又刷回去这类自锁）。
+//!
+//! 现在只有这里解析，顺序固定：
+//!
+//! 1. **PIF**：内置补丁伪装开着（profile 里 `spoof_props` 没关）时，三个补丁
+//!    全用它的 `security_patch`。
+//! 2. **面板伪装参数**（`props.conf`）：逐项独立，缺的往下落。
+//! 3. **config.toml 的显式值**（`boot_patchlevel` 等，`auto`/`latest` 不算）。
+//! 4. **设备真值**：boot 走 AVB → vendor → 编译日期；os/vendor 走 build.prop。
+//!
+//! 结果写进 `patch.state`（三行 + `source`），属性写入、远程上报、本地出证
+//! 都只消费这一份，不再各自去读属性或重新推导。
+
+use std::fs;
+
+use crate::{
+    consts, flat_conf,
+    plat::{resetprop, vbmeta},
+};
+
+/// daemon 归一后的最终值（出证、上报都读它）。
+pub const STATE_PATH: &str = consts::PATCH_STATE;
+
+/// 系统补丁属性名（伪装参数里也用它当键）。
+pub const OS_PROP: &str = "ro.build.version.security_patch";
+/// 厂商补丁属性名。
+pub const VENDOR_PROP: &str = "ro.vendor.build.security_patch";
+/// boot 补丁在 ROM 上的三个变体，写的时候一个都不能漏。
+pub const BOOT_PROPS: [&str; 3] = [
+    "ro.boot.image.build.security_patch",
+    "ro.boot.build.security_patch",
+    "ro.vendor.boot_security_patch",
+];
+
+/// 三处补丁的最终值。`None` 表示这一项没有任何来源。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PatchLevels {
+    pub os: Option<String>,
+    pub vendor: Option<String>,
+    pub boot: Option<String>,
+}
+
+/// 这次结果来自哪一档，只用于日志和 `patch.state` 里的 `source`。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PatchSource {
+    #[default]
+    None,
+    Pif,
+    Authored,
+    Config,
+    Truth,
+}
+
+impl PatchSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PatchSource::None => "none",
+            PatchSource::Pif => "pif",
+            PatchSource::Authored => "props.conf",
+            PatchSource::Config => "config.toml",
+            PatchSource::Truth => "device",
+        }
+    }
+
+    /// 档位序号，越大越优先；用来给三处里最高的一档命名。
+    fn rank(self) -> u8 {
+        match self {
+            PatchSource::None => 0,
+            PatchSource::Truth => 1,
+            PatchSource::Config => 2,
+            PatchSource::Authored => 3,
+            PatchSource::Pif => 4,
+        }
+    }
+}
+
+/// 解析所需的全部候选值。采集（IO）和决策（纯函数）分开，方便单测。
+#[derive(Debug, Default, Clone)]
+pub struct Candidates {
+    /// PIF profile 里的 `security_patch`（已校验过属性伪装开关）。
+    pub pif: Option<String>,
+    pub authored_os: Option<String>,
+    pub authored_vendor: Option<String>,
+    pub authored_boot: Option<String>,
+    pub declared_os: Option<String>,
+    pub declared_vendor: Option<String>,
+    pub declared_boot: Option<String>,
+    pub truth_os: Option<String>,
+    pub truth_vendor: Option<String>,
+    pub truth_boot: Option<String>,
+}
+
+/// 纯函数：按 PIF → 伪装 → config → 真值 逐项回落。
+///
+/// 三处各自独立回落，但 `source` 取实际用到的最高一档，日志里一眼能看出
+/// "这次是谁说了算"。
+pub fn resolve(c: &Candidates) -> (PatchLevels, PatchSource) {
+    if let Some(pif) = c.pif.as_deref().and_then(clean) {
+        // PIF 一档管三个补丁：证书、属性、上报必须同一套日期。
+        let levels = PatchLevels {
+            os: Some(pif.clone()),
+            vendor: Some(pif.clone()),
+            boot: Some(pif),
+        };
+        return (levels, PatchSource::Pif);
+    }
+    let pick = |authored: &Option<String>, declared: &Option<String>, truth: &Option<String>| {
+        if let Some((value, source)) = authored
+            .as_deref()
+            .and_then(clean)
+            .map(|v| (v, PatchSource::Authored))
+        {
+            return (Some(value), source);
+        }
+        if let Some((value, source)) = declared
+            .as_deref()
+            .and_then(clean)
+            .map(|v| (v, PatchSource::Config))
+        {
+            return (Some(value), source);
+        }
+        match truth.as_deref().and_then(clean) {
+            Some(value) => (Some(value), PatchSource::Truth),
+            None => (None, PatchSource::None),
+        }
+    };
+
+    let (os, os_source) = pick(&c.authored_os, &c.declared_os, &c.truth_os);
+    let (vendor, vendor_source) = pick(&c.authored_vendor, &c.declared_vendor, &c.truth_vendor);
+    let (boot, boot_source) = pick(&c.authored_boot, &c.declared_boot, &c.truth_boot);
+    let source = [os_source, vendor_source, boot_source]
+        .into_iter()
+        .max_by_key(|s| s.rank())
+        .unwrap_or(PatchSource::None);
+    (PatchLevels { os, vendor, boot }, source)
+}
+
+/// 补丁日期只认 `YYYY-MM-DD` / `YYYYMMDD` / `YYYY-MM`，其它（带注释、缺位、
+/// `auto`）一律当没写：脏值落进 patch.state 会让出证侧解析失败，连 KeyMint
+/// 都起不来。
+fn clean(value: &str) -> Option<String> {
+    let text = value.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let digits = text.bytes().filter(|b| b.is_ascii_digit()).count();
+    let dashes = text.bytes().filter(|b| *b == b'-').count();
+    if digits + dashes != text.len() || digits == 0 {
+        return None;
+    }
+    let shaped = match text.len() {
+        10 => text.as_bytes().get(4) == Some(&b'-') && text.as_bytes().get(7) == Some(&b'-'),
+        8 => dashes == 0,
+        7 => text.as_bytes().get(4) == Some(&b'-'),
+        _ => false,
+    };
+    shaped.then(|| text.to_string())
+}
+
+/// 采集 daemon 侧的全部候选值（读文件、读属性、读 AVB）。
+pub fn collect() -> Candidates {
+    let props = flat_conf::props_text();
+    // config.toml 走正式解析，不再手写行匹配：带注释、多行、转义都能正确落地，
+    // 脏值（比如 `"2026-07-01"  # 手改`）也不会被当成日期。
+    let trust = fs::read_to_string(consts::CONFIG_TOML)
+        .ok()
+        .and_then(|text| toml::from_str::<crate::config::ConfigFile>(&text).ok())
+        .map(|file| file.trust);
+    // boot 真值：AVB 是镜像事实，读不到退 vendor，再退编译日期（只信年月）。
+    let truth_boot = vbmeta::boot_image_patchlevel_date()
+        .ok()
+        .or_else(|| {
+            property("ro.vendor.build.security_patch").filter(|value| clean(value).is_some())
+        })
+        .or_else(vbmeta::bootimage_date_patchlevel);
+    Candidates {
+        pif: pif_patchlevel(),
+        authored_os: flat_conf::value(&props, OS_PROP),
+        authored_vendor: flat_conf::value(&props, VENDOR_PROP),
+        authored_boot: BOOT_PROPS
+            .iter()
+            .find_map(|key| flat_conf::value(&props, key)),
+        declared_os: trust.as_ref().and_then(|t| explicit(&t.os_patchlevel)),
+        declared_vendor: trust.as_ref().and_then(|t| explicit(&t.vendor_patchlevel)),
+        declared_boot: trust.as_ref().and_then(|t| explicit(&t.boot_patchlevel)),
+        truth_os: vbmeta::build_prop_value(OS_PROP).or_else(|| property(OS_PROP)),
+        truth_vendor: vbmeta::build_prop_value(VENDOR_PROP).or_else(|| property(VENDOR_PROP)),
+        truth_boot,
+    }
+}
+
+/// config.toml 里的值：`auto` / `latest` 等于没写。
+fn explicit(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty() && !matches!(value, "auto" | "latest")).then(|| value.to_string())
+}
+
+/// PIF 当前生效的补丁日期：属性伪装关掉时不算（那时属性还是真值，证书也不能改）。
+pub fn pif_patchlevel() -> Option<String> {
+    crate::pif_profile::load()
+        .ok()
+        .flatten()
+        .and_then(|loaded| loaded.patch_date().map(str::to_string))
+}
+/// 把最终值落进 `patch.state`。三行 + 来源，消费方只读这里。
+pub fn write_state(levels: &PatchLevels, source: PatchSource) -> std::io::Result<bool> {
+    let mut body = String::new();
+    if let Some(value) = &levels.os {
+        body.push_str(&format!("os_patch_level={value}\n"));
+    }
+    if let Some(value) = &levels.vendor {
+        body.push_str(&format!("vendor_patch_level={value}\n"));
+    }
+    if let Some(value) = &levels.boot {
+        // 字段名保持 `boot_patchlevel`：老的出证侧按这个名字读。
+        body.push_str(&format!("boot_patchlevel={value}\n"));
+    }
+    body.push_str(&format!("source={}\n", source.as_str()));
+    if fs::read_to_string(STATE_PATH).ok().as_deref() == Some(body.as_str()) {
+        return Ok(false);
+    }
+    fs::write(STATE_PATH, body.as_bytes())?;
+    // keystore 域要读这份；守护 umask 若是 077，写出来就是 0600 root。
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(STATE_PATH, fs::Permissions::from_mode(0o644));
+    Ok(true)
+}
+
+/// 读回 `patch.state`。老格式只有 `boot_patchlevel` + `source` 两行，照样认。
+pub fn read_state() -> Option<PatchLevels> {
+    let text = fs::read_to_string(STATE_PATH).ok()?;
+    let mut levels = PatchLevels::default();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "os_patch_level" => levels.os = Some(value.to_string()),
+            "vendor_patch_level" => levels.vendor = Some(value.to_string()),
+            "boot_patchlevel" => levels.boot = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    (levels.os.is_some() || levels.vendor.is_some() || levels.boot.is_some()).then_some(levels)
+}
+
+/// `patch.state` 里记的来源，只用于日志。
+pub fn state_source() -> Option<String> {
+    let text = fs::read_to_string(STATE_PATH).ok()?;
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "source").then(|| value.trim().to_string())
+    })
+}
+
+/// boot 补丁日期转 epoch 秒：写 `ro.bootimage.build.date.utc` 用（检测器会拿它换算）。
+pub fn boot_epoch(value: &str) -> Option<i64> {
+    let text = value.trim();
+    let (y, m, d) = match text.split_once('-') {
+        Some((y, rest)) => {
+            let (m, d) = rest.split_once('-')?;
+            (y, m, d)
+        }
+        None if text.len() == 8 => (&text[0..4], &text[4..6], &text[6..8]),
+        _ => return None,
+    };
+    let y: i64 = y.parse().ok()?;
+    let m: i64 = m.parse().ok()?;
+    let d: i64 = d.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d) * 86_400)
+}
+
+/// 公历日期 → 1970-01-01 起的天数（Howard Hinnant 的算法，无时区）。
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn property(name: &str) -> Option<String> {
+    resetprop::read_string_property(name).filter(|value| !value.trim().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c(pif: Option<&str>) -> Candidates {
+        Candidates {
+            pif: pif.map(str::to_string),
+            ..Candidates::default()
+        }
+    }
+
+    #[test]
+    fn pif_beats_everything_and_fills_all_three() {
+        let mut candidates = c(Some("2026-09-01"));
+        candidates.authored_boot = Some("2026-08-01".into());
+        candidates.truth_boot = Some("2026-08-01".into());
+        let (levels, source) = resolve(&candidates);
+        assert_eq!(source, PatchSource::Pif);
+        assert_eq!(levels.os.as_deref(), Some("2026-09-01"));
+        assert_eq!(levels.vendor.as_deref(), Some("2026-09-01"));
+        assert_eq!(levels.boot.as_deref(), Some("2026-09-01"));
+    }
+
+    #[test]
+    fn authored_beats_config_and_truth_per_item() {
+        let mut candidates = c(None);
+        candidates.authored_boot = Some("2026-07-01".into());
+        candidates.declared_boot = Some("2026-06-01".into());
+        candidates.truth_boot = Some("2026-05-01".into());
+        candidates.declared_vendor = Some("2026-04-01".into());
+        candidates.truth_vendor = Some("2026-03-01".into());
+        candidates.truth_os = Some("2026-02-01".into());
+        let (levels, source) = resolve(&candidates);
+        assert_eq!(levels.boot.as_deref(), Some("2026-07-01"));
+        assert_eq!(levels.vendor.as_deref(), Some("2026-04-01"));
+        assert_eq!(levels.os.as_deref(), Some("2026-02-01"));
+        assert_eq!(source, PatchSource::Authored);
+    }
+
+    #[test]
+    fn dirty_values_fall_through_instead_of_being_written() {
+        let mut candidates = c(None);
+        candidates.authored_boot = Some("2026-07-01  # 手改".into());
+        candidates.truth_boot = Some("2026-05-01".into());
+        let (levels, _) = resolve(&candidates);
+        assert_eq!(levels.boot.as_deref(), Some("2026-05-01"));
+    }
+
+    #[test]
+    fn empty_pif_profile_does_not_override() {
+        let mut candidates = c(Some(""));
+        candidates.truth_boot = Some("2026-05-01".into());
+        let (levels, source) = resolve(&candidates);
+        assert_eq!(levels.boot.as_deref(), Some("2026-05-01"));
+        assert_eq!(source, PatchSource::Truth);
+    }
+
+    #[test]
+    fn state_round_trip_keeps_three_levels() {
+        let levels = PatchLevels {
+            os: Some("2026-09-01".into()),
+            vendor: Some("2026-09-01".into()),
+            boot: Some("2026-09-01".into()),
+        };
+        assert!(write_state(&levels, PatchSource::Pif).unwrap());
+        let read = read_state().unwrap();
+        assert_eq!(read, levels);
+        assert_eq!(state_source().as_deref(), Some("pif"));
+    }
+}
