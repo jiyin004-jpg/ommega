@@ -221,7 +221,18 @@ unsafe extern "system" fn hooked_get_resource_string_array(
     let Some(certs) = APPENDED_CERTS.get() else {
         return base;
     };
-    unsafe { append_certs(env, base, certs) }.unwrap_or(base)
+    match unsafe { append_certs(env, base, certs) } {
+        Some(array) => array,
+        None => {
+            // 拼接失败只退回原数组，但绝不留挂起异常给调用方。
+            if let Ok(env) = unsafe { JNIEnv::from_raw(env) }
+                && env.exception_check().unwrap_or(false)
+            {
+                let _ = env.exception_clear();
+            }
+            base
+        }
+    }
 }
 
 /// 原有条目照抄，后面接上我们的证书。

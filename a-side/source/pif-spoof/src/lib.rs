@@ -151,6 +151,13 @@ impl ZygiskModule for PifSpoofModule {
         mut env: JNIEnv<'a>,
         args: &'a mut AppSpecializeArgs<'_>,
     ) {
+        // 只处理普通 app 进程：zygote / webview_zygote / isolated 进程连 zygisk 的
+        // 模块目录 fd 都不能碰（在 zygote 里取目录 fd 会让运行时直接 FatalError），
+        // 更不该往里写 Build 字段。
+        if !is_app_process(*args.uid) {
+            api.set_option(ZygiskOption::DlCloseModuleLibrary);
+            return;
+        }
         let process = read_java_string(&mut env, args.nice_name);
         let data_dir = read_java_string(&mut env, args.app_data_dir);
         let pif_target = target_process(process.as_deref(), data_dir.as_deref());
@@ -159,7 +166,7 @@ impl ZygiskModule for PifSpoofModule {
         // 改 ro 属性它不会跟着变。每个 app 进程都按当前属性改一次堆，这样面板切
         // PIF 之后新起的进程立刻读得到新值（GMS 那种目标进程随后还会按 profile 覆盖）。
         let flags = zygisk_flags(&api);
-        if is_app_uid(*args.uid) && flags.patch_sync {
+        if flags.patch_sync {
             match sync_security_patch(&mut env) {
                 Ok(true) => log_android("security patch synced to the live property"),
                 Ok(false) => {}
@@ -178,8 +185,9 @@ impl ZygiskModule for PifSpoofModule {
         ));
 
         // 资源数组的注入跟 PIF 分开：面板上默认开，跟 zygisk 在不在跑走同一个门。
+        let mut hook_installed = false;
         if cert_target.is_some() && flags.roots_array {
-            install_attestation_roots(&mut api, &mut env);
+            hook_installed = install_attestation_roots(&mut api, &mut env);
         }
 
         let Some(target) = pif_target else {
@@ -203,13 +211,18 @@ impl ZygiskModule for PifSpoofModule {
         };
         let Some(profile) = loaded else {
             log_android("PIF profile is disabled or unavailable");
-            api.set_option(ZygiskOption::DlCloseModuleLibrary);
+            // 本进程的 ArtMethod 已经被我们改过，卸载荷会让 data_ 指向野地址。
+            if !hook_installed {
+                api.set_option(ZygiskOption::DlCloseModuleLibrary);
+            }
             return;
         };
 
         if !target.spoof_build(&profile) && !target.spoof_props(&profile) {
             log_android("PIF spoofing is disabled for this process");
-            api.set_option(ZygiskOption::DlCloseModuleLibrary);
+            if !hook_installed {
+                api.set_option(ZygiskOption::DlCloseModuleLibrary);
+            }
             return;
         }
 
@@ -303,31 +316,37 @@ impl ZygiskModule for PifSpoofModule {
 }
 
 /// 装资源数组 hook：证书由 companion 从设备在用的那两份 keybox 里取。
-fn install_attestation_roots(api: &mut ZygiskApi<'_, V4>, env: &mut JNIEnv<'_>) {
+fn install_attestation_roots(api: &mut ZygiskApi<'_, V4>, env: &mut JNIEnv<'_>) -> bool {
     let certs = match api.with_companion(read_certs_from_companion) {
         Ok(Ok(Some(certs))) => certs,
         Ok(Ok(None)) => {
             log_android("attestation roots hook skipped: no certificates");
-            return;
+            return false;
         }
         Ok(Err(error)) => {
             log_android(&format!(
                 "attestation roots hook skipped: certificate read failed: {error}"
             ));
-            return;
+            return false;
         }
         Err(error) => {
             log_android(&format!(
                 "attestation roots hook skipped: companion failed: {error}"
             ));
-            return;
+            return false;
         }
     };
     match attest_roots::install(env, certs) {
-        Ok(count) => log_android(&format!(
-            "attestation roots hook installed ({count} certificates appended to array/vendor_required_attestation_certificates)"
-        )),
-        Err(error) => log_android(&format!("attestation roots hook unavailable: {error}")),
+        Ok(count) => {
+            log_android(&format!(
+                "attestation roots hook installed ({count} certificates appended to array/vendor_required_attestation_certificates)"
+            ));
+            true
+        }
+        Err(error) => {
+            log_android(&format!("attestation roots hook unavailable: {error}"));
+            false
+        }
     }
 }
 
@@ -2010,9 +2029,11 @@ fn read_module_conf(api: &ZygiskApi<'_, V4>, name: &CStr) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// 是不是普通 app 进程（uid >= 10000）；system/zygote 那类不碰。
-fn is_app_uid(uid: i32) -> bool {
-    uid >= 10000
+/// 是不是普通 app 进程：appid 落在 10000..19999。isolated（90000+，WebView 渲染
+/// 进程、:sandboxed_process 那些）和系统/zygote 进程都不算。
+fn is_app_process(uid: i32) -> bool {
+    let app_id = uid % 100_000;
+    (10_000..20_000).contains(&app_id)
 }
 
 /// 把进程里的 `android.os.Build$VERSION.SECURITY_PATCH` 改成当前
@@ -2020,6 +2041,9 @@ fn is_app_uid(uid: i32) -> bool {
 /// 子进程继承的是开机那份；运行时改属性只有 exec 出来的进程看得见，所以要在每个
 /// app 进程里按现在的属性改一次堆。
 fn sync_security_patch(env: &mut JNIEnv<'_>) -> Result<bool, String> {
+    // 进这个函数之前可能挂着别人的异常（framework 初始化阶段很常见），JNI 调用
+    // 带着挂起异常跑会直接崩进程，先清掉。
+    clear_exception(env);
     let Some(value) = live_property(c"ro.build.version.security_patch") else {
         return Ok(false);
     };
@@ -2051,7 +2075,45 @@ fn sync_security_patch(env: &mut JNIEnv<'_>) -> Result<bool, String> {
     )
     .map_err(|error| format!("cannot set SECURITY_PATCH: {error}"))?;
     let _ = env.delete_local_ref(object);
+    // 写 final 字段在个别 ROM 上会抛 IllegalAccessError；异常绝不能留在这儿。
+    if let Some(exception) = take_exception(env) {
+        return Err(format!("set SECURITY_PATCH raised {exception}"));
+    }
     Ok(true)
+}
+
+fn clear_exception(env: &mut JNIEnv<'_>) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
+/// 有挂起异常就取出来清掉，返回异常内容，便于日志里看清是什么。
+fn take_exception(env: &mut JNIEnv<'_>) -> Option<String> {
+    if !env.exception_check().unwrap_or(false) {
+        return None;
+    }
+    let described = match env
+        .exception_occurred()
+        .ok()
+        .and_then(|throwable| {
+            env.call_method(&throwable, "toString", "()Ljava/lang/String;", &[])
+                .ok()
+        })
+        .and_then(|value| value.l().ok())
+    {
+        Some(value) => {
+            let text = JString::from(value);
+            env.get_string(&text)
+                .map(|text| text.to_string_lossy().into_owned())
+                .ok()
+        }
+        None => None,
+    };
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    Some(described.unwrap_or_else(|| "<unknown>".to_string()))
 }
 
 /// 读一次实时属性（走 bionic 的属性区，读到的就是当前值）。
