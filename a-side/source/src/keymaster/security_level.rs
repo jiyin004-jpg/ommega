@@ -828,6 +828,8 @@ impl KeystoreSecurityLevel {
             return Err(error::Error::Km(ErrorCode::INVALID_ARGUMENT))
                 .context(ks_err!("Alias must be specified"));
         }
+        // 出证前把证书里的补丁级别对齐 patch.state（daemon 随时可能改过）。
+        crate::keymaster::keymint_device::refresh_attestation_patchlevels();
         let caller_uid = caller_uid(ctx);
 
         let key = match key.domain {

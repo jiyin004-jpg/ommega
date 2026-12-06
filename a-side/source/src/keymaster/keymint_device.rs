@@ -1592,8 +1592,34 @@ pub(crate) fn apply_attestation_patch_levels(levels: Option<(u32, u32, u32)>) ->
 ///
 /// 注意：现在证书的补丁级别统一跟 `patch.state`（见 `pif_state::refresh_and_apply`），
 /// 这个函数只留给"PIF 开关变化、但 patch.state 还没来得及重算"的瞬间兜底。
+/// 证书里的三处补丁级别：只认 `patch.state`（唯一真相），出证前现读。
+///
+/// 以前这条覆盖值是 PIF 快照算出来的，进程内缓存着；daemon 改了 patch.state 之后
+/// 证书还写着上一份 PIF 的日期（zygisk 关掉也照样写），跟属性和链对不上。
+fn attestation_patchlevels_from_state() -> Option<(u32, u32, u32)> {
+    let levels = crate::patch_policy::read_state()?;
+    fn yyyymm(date: &str) -> Option<u32> {
+        let mut parts = date.trim().split('-');
+        let year: u32 = parts.next()?.parse().ok()?;
+        let month: u32 = parts.next()?.parse().ok()?;
+        (1..=12).contains(&month).then_some(year * 100 + month)
+    }
+    Some((
+        yyyymm(levels.os.as_deref()?)?,
+        yyyymm(levels.vendor.as_deref()?)?,
+        yyyymm(levels.boot.as_deref()?)?,
+    ))
+}
+
 pub(crate) fn reapply_pif_attestation_patchlevels() -> Result<()> {
-    apply_attestation_patch_levels(pif_attestation_patchlevels())
+    apply_attestation_patch_levels(attestation_patchlevels_from_state())
+}
+
+/// 每次出证前把覆盖值刷成当前 `patch.state`：daemon 可能在任意时刻改过它。
+pub(crate) fn refresh_attestation_patchlevels() {
+    if let Err(error) = apply_attestation_patch_levels(attestation_patchlevels_from_state()) {
+        log::warn!("refresh attestation patch levels failed: {error:#}");
+    }
 }
 
 pub fn apply_runtime_config_update(
