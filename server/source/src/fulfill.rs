@@ -747,6 +747,15 @@ impl Fulfill {
             Some(h) => tracing::info!("attest: module_hash {} bytes", h.len()),
             None => tracing::info!("attest: no module_hash forwarded"),
         }
+        // UNIQUE_ID：调用方（HAL）算好的值，原样写进 KeyDescription.uniqueId。
+        if let Some(id) = ctx
+            .get("unique_id")
+            .and_then(Value::as_str)
+            .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+            .filter(|b| !b.is_empty())
+        {
+            p.unique_id = id;
+        }
         // 调用方自己的叶子公钥（SPKI DER，base64）：有值就是「只铸证」模式 ——
         // 认证绑定的 key 私钥留在 A 端，本层不生成也不缓存任何钥匙。
         if let Some(spki) = ctx

@@ -1,0 +1,8 @@
+[package]
+name = "ommega-attest-shared"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "AOSP authorization-list 分侧规则：哪些 tag 归 softwareEnforced"
+
+[dependencies]

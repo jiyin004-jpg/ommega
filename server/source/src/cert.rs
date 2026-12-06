@@ -144,6 +144,10 @@ pub struct AttestationParams {
     /// `getSupplementaryAttestationInfo(MODULE_HASH)` returns the local bundle
     /// is reported as "MODULE_HASH omitted from attestation".
     pub module_hash: Option<Vec<u8>>,
+    /// `UNIQUE_ID`：调用方要求带 ID 证明时由 HAL 算出来的值（HMAC(app_id, 创建时间)）。
+    /// AOSP 的 KeyMint 把它同时写进 `KeyDescription.uniqueId` 和授权列表的 `[707]`；
+    /// 空 = 调用方没要求，证书里就写空字节。
+    pub unique_id: Vec<u8>,
     /// 调用方自己的叶子公钥（SPKI DER）。设置了它就只铸叶子证书、**不**生成也不
     /// 返回叶子私钥：认证绑定的 key 私钥必须留在 A 端（auth token 在本机，签名
     /// 也在本机），否则远程那把钥匙永远签不出来。
@@ -185,6 +189,7 @@ impl Default for AttestationParams {
             security_level: 1,
             serial: 1,
             module_hash: None,
+            unique_id: Vec::new(),
             subject_public_key: None,
         }
     }
@@ -204,8 +209,10 @@ fn key_description_der(p: &AttestationParams) -> Vec<u8> {
             w.next().write_i64(p.keymaster_version); // keymasterVersion (matches Django's km_rv)
             w.next().write_enum(p.security_level); // keymasterSecurityLevel (ENUMERATED)
             w.next().write_bytes(&p.challenge);
-            // uniqueId: always empty bytes (matches Django's `_octet(b"")`)
-            w.next().write_bytes(b"");
+            // uniqueId：调用方要求 ID 证明时是 HAL 算出来的那串，没要求就是空字节。
+            // 以前这里恒写空，等于「本地出证有 uniqueId、服务端铸证没有」——同一种钥匙
+            // 两条形状，检测器一眼就能看出是哪边铸的。
+            w.next().write_bytes(&p.unique_id);
             // softwareEnforced —— CREATION_DATETIME (701)、ATTESTATION_APPLICATION_ID (709)，
             // 以及时间授权 400/401/402。
             //
@@ -299,15 +306,18 @@ fn key_description_der(p: &AttestationParams) -> Vec<u8> {
     })
 }
 
-/// AOSP tag 表里属于 KeystoreEnforced 的那两条用户认证标签：
-/// `ALLOW_WHILE_ON_BODY`(506)、`UNLOCKED_DEVICE_REQUIRED`(509)。
-/// 它们只该出现在证书的 softwareEnforced 一侧。
+/// 请求里带、但按 AOSP 表归 `softwareEnforced` 的用户认证标签
+/// （`ALLOW_WHILE_ON_BODY` 506、`UNLOCKED_DEVICE_REQUIRED` 509）。
+///
+/// 分侧规则来自 `ommega-attest-shared`，跟 A 端出证器同一份表。
 fn keystore_enforced_user_auth(p: &AttestationParams) -> Vec<u64> {
     let mut out: Vec<u64> = p
         .user_auth
         .iter()
         .map(|(tag, _)| *tag)
-        .filter(|tag| matches!(tag, 506 | 509))
+        .filter(|tag| ommega_attest_shared::is_keystore_enforced(*tag))
+        // 502 从不出证；保证这里只处理真正要写进证书的标签
+        .filter(|tag| *tag != 502)
         .collect();
     out.sort_unstable();
     out.dedup();
@@ -366,8 +376,8 @@ fn write_auth_list(w: yasna::DERWriter<'_>, p: &AttestationParams) {
         user_auth.push(503);
     }
     for tag in user_auth {
-        // 506/509 归 softwareEnforced（KeystoreEnforced），别在 teeEnforced 里也出现。
-        if matches!(tag, 506 | 509) {
+        // Keystore 强制的标签归 softwareEnforced，别在 teeEnforced 里也出现。
+        if ommega_attest_shared::is_keystore_enforced(tag) {
             continue;
         }
         if !tags.contains(&tag) {
@@ -3729,6 +3739,26 @@ Xt/5rgIhAKcd9MUqGQDOEBWOSMJT91iefsC+ku4SOVF9MDlUHn32
             !has_context_tag(&der, 502),
             "USER_SECURE_ID (502) must not be attested"
         );
+        // UNIQUE_ID：要求 ID 证明时 HAL 会算一串，证书的第 7 个字段必须原样带上；
+        // 不要求时是空字节。以前这里恒空，等于服务端铸的叶子永远没有 uniqueId。
+        let with_uid = AttestationParams {
+            unique_id: vec![0xaa; 16],
+            ..Default::default()
+        };
+        let der = build_attestation_extension_der(&with_uid);
+        let mut pos = 0;
+        let outer = take_tlv(&der, &mut pos).expect("KeyDescription SEQUENCE");
+        let mut p = 0;
+        let mut fields = Vec::new();
+        while let Some(tlv) = take_tlv(outer.value, &mut p) {
+            fields.push(tlv);
+        }
+        assert_eq!(
+            fields[6 - 1].value,
+            &[0xaa; 16][..],
+            "uniqueId 没写进 KeyDescription"
+        );
+
         // ALLOW_WHILE_ON_BODY(506) / UNLOCKED_DEVICE_REQUIRED(509) 是 KeystoreEnforced：
         // 真机写在 softwareEnforced，teeEnforced 里没有；而 KeyInfo 也从来看不到它们。
         // 落在 teeEnforced 会变成「证书说硬件执行 506、KeyInfo 说没开」的自相矛盾

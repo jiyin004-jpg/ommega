@@ -654,6 +654,11 @@ impl crate::KeyMintTa {
         };
         let mut request = self.build_remote_attest_params(params, false)?;
         request.subject_public_key = Some(spki_der.clone());
+        // 调用方要了 ID 证明就把本端算的 UNIQUE_ID 一起带上，让叶子跟本地出证同形。
+        let unique_id = self.calculate_unique_id(&app_id, params)?;
+        if !unique_id.is_empty() {
+            request.unique_id = Some(unique_id);
+        }
         // 委派签发的语义与这条路无关：认证绑定的 key 不是 App 自带的证明密钥。
         request.attestation_key = None;
         let alias = new_remote_alias(&mut *self.imp.rng);

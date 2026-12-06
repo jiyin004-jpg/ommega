@@ -992,6 +992,10 @@ impl RemoteRelay {
                 Value::String(base64_encode(spki)),
             );
         }
+        // UNIQUE_ID：AOSP 的 KeyDescription 有一栏专门放它，不转发就永远空着。
+        if let Some(id) = params.unique_id.as_deref().filter(|v| !v.is_empty()) {
+            ctx.insert("unique_id".to_string(), Value::String(base64_encode(id)));
+        }
         if !params.attestation_ids.is_empty() {
             ctx.insert(
                 "attestation_ids".to_string(),

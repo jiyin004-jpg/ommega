@@ -103,3 +103,29 @@ fn test_tag_tracker() {
         }
     }
 }
+
+/// 分侧规则只有一份：`crates/attest-shared`。这张表必须和它逐项对上，
+/// 否则 A 端出证和服务端出证就会把同一个标签写到不同的一侧（506/509 就是这么漏的）。
+#[test]
+fn keystore_enforced_table_matches_shared_crate() {
+    fn tag_number(tag: Tag) -> u64 {
+        // Tag 的编码是 `TagType | 编号`，TagType 都在高 4 位以上。
+        (tag as u64) & 0x0fff_ffff
+    }
+    // 共享表只收「我们确实会写进证书」的那些；MAX_BOOT_LEVEL 我们不出证，
+    // 允许它只在本表出现。
+    let skip = [Tag::MaxBootLevel];
+    let got: BTreeSet<u64> = KEYSTORE_ENFORCED_CHARACTERISTICS
+        .iter()
+        .filter(|t| !skip.contains(t))
+        .map(|t| tag_number(*t))
+        .collect();
+    let want: BTreeSet<u64> = ommega_attest_shared::KEYSTORE_ENFORCED_TAGS
+        .iter()
+        .copied()
+        .collect();
+    assert_eq!(
+        got, want,
+        "KEYSTORE_ENFORCED_CHARACTERISTICS 与 crates/attest-shared 不一致"
+    );
+}

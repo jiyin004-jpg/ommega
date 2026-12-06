@@ -33,4 +33,5 @@ spki = { version = "0.8.0"}
 zeroize = { version = "1.9.0", features = ["alloc", "zeroize_derive"] }
 
 [dev-dependencies]
+ommega-attest-shared = { path = "../../../crates/attest-shared" }
 hex = "0.4.3"

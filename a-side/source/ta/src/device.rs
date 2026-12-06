@@ -254,6 +254,10 @@ pub struct RemoteAttestParams {
     /// 证书，**不**生成也不保管私钥 —— 认证绑定的 key 私钥必须留在本机（auth token
     /// 与签名都在本机），否则远端那把钥匙永远签不出来。
     pub subject_public_key: Option<Vec<u8>>,
+    /// `UNIQUE_ID` 的值（调用方要了 ID 证明时由本端算出来）。AOSP 把它写进
+    /// `KeyDescription.uniqueId`；不传的话远端铸出的叶子这一栏永远是空的，和本地
+    /// 出证不是同一个形状。
+    pub unique_id: Option<Vec<u8>>,
 }
 
 /// 调用方指定的证据签发密钥在本端的引用（只留公开信息，私钥永远在 B）。
