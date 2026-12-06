@@ -43,6 +43,8 @@ const RES_CERT_PACKAGES: [&str; 3] = [GMS_PACKAGE, VENDING_PACKAGE, "dev.ommega.
 /// root 身份读它；模块目录里那两个只是随包的模板。
 const KEYBOX_DIR: &str = "/data/misc/keystore/ommega";
 const KEYBOX_FILES: [&str; 2] = ["keybox_tee.xml", "keybox_strongbox.xml"];
+/// 守护进程每发一条链就会覆盖这份文件。
+const SERVED_CHAIN_PATH: &str = "/data/misc/keystore/ommega/data/served_chain.pem";
 const MAX_CERTS_BYTES: usize = 32 * 1024;
 const CERT_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
 const CERT_END: &str = "-----END CERTIFICATE-----";
@@ -164,16 +166,7 @@ impl ZygiskModule for PifSpoofModule {
             data_dir.as_deref().unwrap_or("<unknown>")
         ));
 
-        if cert_target.is_some() {
-            install_attestation_roots(&mut api, &mut env);
-        }
-
-        let Some(target) = pif_target else {
-            // 只要资源数组的进程，走到这里就够了。
-            api.set_option(ZygiskOption::ForceDenylistUnmount);
-            return;
-        };
-
+        // 资源数组的注入跟内置 PIF 开不开走同一个开关：profile 没有就是面板上关着。
         let loaded = match api.with_companion(read_profile_from_companion) {
             Ok(Ok(profile)) => profile,
             Ok(Err(error)) => {
@@ -190,6 +183,16 @@ impl ZygiskModule for PifSpoofModule {
         let Some(profile) = loaded else {
             log_android("PIF profile is disabled or unavailable");
             api.set_option(ZygiskOption::DlCloseModuleLibrary);
+            return;
+        };
+
+        if cert_target.is_some() {
+            install_attestation_roots(&mut api, &mut env);
+        }
+
+        let Some(target) = pif_target else {
+            // 只要资源数组的进程，走到这里就够了。
+            api.set_option(ZygiskOption::ForceDenylistUnmount);
             return;
         };
 
@@ -1758,6 +1761,32 @@ fn load_profile_for_companion() -> Result<Vec<u8>, String> {
 }
 
 fn load_certs_for_companion() -> Result<Vec<u8>, String> {
+    // 优先用守护进程刚发出去的那条链（本地出证、远端 B 铸回来的都会落盘）。
+    if let Some(payload) = served_chain_payload() {
+        return Ok(payload);
+    }
+    load_keybox_payload()
+}
+
+/// 守护进程写完的当前链：一行一份 PEM，叶子在前，原样拿来用。
+fn served_chain_payload() -> Option<Vec<u8>> {
+    let contents = fs::read_to_string(SERVED_CHAIN_PATH).ok()?;
+    let mut payload = String::new();
+    for line in contents.lines() {
+        if !line.starts_with(CERT_BEGIN) || !line.ends_with(CERT_END) {
+            continue;
+        }
+        if line.len() <= CERT_BEGIN.len() + CERT_END.len() {
+            continue;
+        }
+        payload.push_str(line);
+        payload.push('\n');
+    }
+    (!payload.is_empty() && payload.len() <= MAX_CERTS_BYTES).then(|| payload.into_bytes())
+}
+
+/// 还没发过链（刚装完/刚重启）时，退回设备在用的 keybox 里的料。
+fn load_keybox_payload() -> Result<Vec<u8>, String> {
     let mut certs: Vec<String> = Vec::new();
     for name in KEYBOX_FILES {
         let path = format!("{KEYBOX_DIR}/{name}");

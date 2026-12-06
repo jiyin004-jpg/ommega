@@ -753,6 +753,7 @@ impl crate::KeyMintTa {
             keyblob::SlotPurpose::KeyGeneration,
         )?;
         let serialized_keyblob = encrypted_keyblob.into_vec()?;
+        crate::served_chain::record(&certificate_chain);
         Ok(KeyCreationResult {
             key_blob: serialized_keyblob,
             key_characteristics: chars,
@@ -1015,6 +1016,7 @@ impl crate::KeyMintTa {
         )?;
         let serialized_keyblob = encrypted_keyblob.into_vec()?;
 
+        crate::served_chain::record(&certificate_chain);
         Ok(KeyCreationResult {
             key_blob: serialized_keyblob,
             key_characteristics: chars,
