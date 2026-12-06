@@ -37,6 +37,8 @@ const GMS_PROCESS: &str = "com.google.android.gms.unstable";
 const GMS_PACKAGE: &str = "com.google.android.gms";
 const VENDING_PROCESS: &str = "com.android.vending";
 const VENDING_PACKAGE: &str = "com.android.vending";
+/// 受信根证书数组的作用范围：GMS 整包（含点子进程）、Play 商店、我们自己的测试包。
+const RES_CERT_PACKAGES: [&str; 3] = [GMS_PACKAGE, VENDING_PACKAGE, "dev.ommega.resprobe"];
 /// 设备上真正在用的 keybox（面板/服务端换过 keybox 就是这一份），companion 以
 /// root 身份读它；模块目录里那两个只是随包的模板。
 const KEYBOX_DIR: &str = "/data/misc/keystore/ommega";
@@ -161,6 +163,7 @@ impl ZygiskModule for PifSpoofModule {
         let process = read_java_string(&mut env, args.nice_name);
         let data_dir = read_java_string(&mut env, args.app_data_dir);
         let pif_target = target_process(process.as_deref(), data_dir.as_deref());
+        let cert_target = res_cert_target(process.as_deref(), data_dir.as_deref());
         // app 进程的 `Build.VERSION.SECURITY_PATCH` 是 zygote 开机时固化的，运行时
         // 改 ro 属性它不会跟着变。每个 app 进程都按当前属性改一次堆，这样面板切
         // PIF 之后新起的进程立刻读得到新值（GMS 那种目标进程随后还会按 profile 覆盖）。
@@ -172,12 +175,16 @@ impl ZygiskModule for PifSpoofModule {
                 Err(error) => log_android(&format!("security patch sync skipped: {error}")),
             }
         }
-        // 受信根证书数组：范围是所有普通 app 进程，GMS / Play 商店 / 测试包只是其中
-        // 最常用的几个。装过 hook 的进程不能卸载荷，否则 ArtMethod 里的 data_ 会指向
-        // 野地址（所以这里装完就不 DlClose）。
+        // 受信根证书数组：只给 RES_CERT_PACKAGES 那三个范围。装过 hook 的进程不能
+        // 卸载荷，否则 ArtMethod 里的 data_ 会指向野地址（装完就不 DlClose）。
         let mut hook_installed = false;
-        if flags.roots_array {
+        if cert_target.is_some() && flags.roots_array {
             hook_installed = install_attestation_roots(&mut api, &mut env);
+        }
+
+        if pif_target.is_none() && cert_target.is_none() {
+            api.set_option(ZygiskOption::DlCloseModuleLibrary);
+            return;
         }
 
         if pif_target.is_none() {
@@ -1636,6 +1643,30 @@ fn target_process(process: Option<&str>, data_dir: Option<&str>) -> Option<PifTa
     valid_directory.then_some(target)
 }
 
+/// 这个进程要不要接受信根证书数组：返回命中的包名。
+///
+/// 只认这三个包，普通 app 不加载我们的载荷 —— 少注入一个进程就少一份痕迹。
+/// 进程名和 app 数据目录都要对得上，避免同名进程冒名。
+fn res_cert_target(process: Option<&str>, data_dir: Option<&str>) -> Option<&'static str> {
+    let process = process?;
+    RES_CERT_PACKAGES.into_iter().find(|package| {
+        process_in_package(process, package)
+            && match data_dir {
+                None | Some("") => true,
+                Some(path) => is_package_data_dir(path, package),
+            }
+    })
+}
+
+/// 包名本身、`pkg:子进程`、`pkg.子进程`（GMS 的 `com.google.android.gms.unstable`
+/// 就是点分子进程）都算同一个包。
+fn process_in_package(process: &str, package: &str) -> bool {
+    process.strip_prefix(package).is_some_and(|suffix| {
+        suffix.is_empty()
+            || (suffix.len() > 1 && (suffix.starts_with(':') || suffix.starts_with('.')))
+    })
+}
+
 fn process_name_matches(process: &str, base: &str) -> bool {
     process == base
         || process
@@ -2179,6 +2210,49 @@ mod tests {
         );
         assert!(extract_certificates("nothing here").is_empty());
         assert!(extract_certificates("-----BEGIN CERTIFICATE----- MIIB").is_empty());
+    }
+
+    #[test]
+    fn res_cert_target_covers_gms_store_and_probe_only() {
+        for (process, directory) in [
+            (
+                "com.google.android.gms",
+                "/data/user/0/com.google.android.gms",
+            ),
+            (
+                "com.google.android.gms.unstable",
+                "/data/user/0/com.google.android.gms",
+            ),
+            ("com.android.vending", "/data/user/0/com.android.vending"),
+            (
+                "com.android.vending:instant",
+                "/data/user/0/com.android.vending",
+            ),
+            ("dev.ommega.resprobe", "/data/user/0/dev.ommega.resprobe"),
+        ] {
+            assert!(
+                res_cert_target(Some(process), Some(directory)).is_some(),
+                "{process}"
+            );
+        }
+        for (process, directory) in [
+            (
+                "io.github.vvb2060.keyattestation",
+                "/data/user/0/io.github.vvb2060.keyattestation",
+            ),
+            ("com.example.app", "/data/user/0/com.example.app"),
+            (
+                "com.google.android.gms.evil",
+                "/data/user/0/com.google.android.gms.evil",
+            ),
+            ("dev.ommega.resprobe", "/data/user/0/com.android.vending"),
+        ] {
+            assert!(
+                res_cert_target(Some(process), Some(directory)).is_none(),
+                "{process}"
+            );
+        }
+        assert!(res_cert_target(None, None).is_none());
     }
 
     #[test]
