@@ -108,6 +108,20 @@ pub fn lock_data_operation(create: bool) -> Result<File> {
 /// `name:` (Android app sub-processes).  Best effort: a process that exits
 /// mid-scan is not an error.
 pub fn kill_processes_matching(names: &[&str]) -> Result<()> {
+    kill_processes_where(|name| names.iter().any(|base| process_name_matches(name, base)))
+}
+
+/// 杀掉属于这些包的全部进程：包名本身、`pkg:子进程`、`pkg.子进程`（GMS 那种
+/// `com.google.android.gms.unstable` 就是点分子进程）。
+pub fn kill_package_processes(packages: &[&str]) -> Result<()> {
+    kill_processes_where(|name| {
+        packages
+            .iter()
+            .any(|package| process_in_package(name, package))
+    })
+}
+
+fn kill_processes_where(mut matched: impl FnMut(&str) -> bool) -> Result<()> {
     for entry in std::fs::read_dir("/proc").context("scan /proc")? {
         let entry = match entry {
             Ok(entry) => entry,
@@ -132,7 +146,7 @@ pub fn kill_processes_matching(names: &[&str]) -> Result<()> {
         let Ok(name) = std::str::from_utf8(name) else {
             continue;
         };
-        if names.iter().any(|base| process_name_matches(name, base)) {
+        if matched(name) {
             // Process may already be gone; ignore ESRCH.
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
@@ -145,4 +159,12 @@ pub(crate) fn process_name_matches(name: &str, base: &str) -> bool {
         || name
             .strip_prefix(base)
             .is_some_and(|suffix| suffix.starts_with(':') && suffix.len() > 1)
+}
+
+/// 进程是否属于这个包：包名本身，或 `:` / `.` 开头的子进程后缀。
+pub(crate) fn process_in_package(name: &str, package: &str) -> bool {
+    name.strip_prefix(package).is_some_and(|suffix| {
+        suffix.is_empty()
+            || (suffix.len() > 1 && (suffix.starts_with(':') || suffix.starts_with('.')))
+    })
 }

@@ -36,7 +36,9 @@ const JSDELIVR_HOST: &str = "fastly.jsdelivr.net";
 const RAW_HOST: &str = "raw.githubusercontent.com";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const PROCESS_NAMES: [&str; 2] = ["com.google.android.gms.unstable", "com.android.vending"];
+/// PIF 会注入的包：GMS 整包（含 `.unstable` 这些点子进程）和 Play 商店。开关变化时
+/// 把这些包下的进程都刷掉，免得进程内已经打上的补丁留到下次重启。
+const TARGET_PACKAGES: [&str; 2] = ["com.google.android.gms", "com.android.vending"];
 
 #[derive(Debug, Clone)]
 enum FeedResource {
@@ -152,7 +154,7 @@ pub fn apply_fingerprint(
 
     let _lock = ommega_data::lock_data_operation(true)?;
     persist_profile(&profile)?;
-    ommega_data::kill_processes_matching(&PROCESS_NAMES)
+    ommega_data::kill_package_processes(&TARGET_PACKAGES)
         .context("refresh processes after PIF update")?;
     state_json(Some(&profile))
 }
@@ -160,7 +162,7 @@ pub fn apply_fingerprint(
 pub fn disable_fingerprint() -> Result<String> {
     let _lock = ommega_data::lock_data_operation(true)?;
     remove_profile()?;
-    ommega_data::kill_processes_matching(&PROCESS_NAMES)
+    ommega_data::kill_package_processes(&TARGET_PACKAGES)
         .context("refresh processes after PIF update")?;
     state_json(None)
 }
@@ -429,6 +431,33 @@ mod tests {
             &profile
         )
         .is_ok());
+    }
+
+    #[test]
+    fn package_processes_cover_dot_and_colon_subprocesses() {
+        for (name, package, expected) in [
+            ("com.google.android.gms", "com.google.android.gms", true),
+            (
+                "com.google.android.gms.unstable",
+                "com.google.android.gms",
+                true,
+            ),
+            ("com.google.android.gms:ui", "com.google.android.gms", true),
+            ("com.android.vending", "com.android.vending", true),
+            ("com.android.vending:instant", "com.android.vending", true),
+            ("com.android.vending.foo", "com.google.android.gms", false),
+            (
+                "com.google.android.gms.unstable",
+                "com.android.vending",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                ommega_data::process_in_package(name, package),
+                expected,
+                "{name} / {package}"
+            );
+        }
     }
 
     #[test]
