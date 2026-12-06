@@ -72,7 +72,7 @@ fn other_rom_package_stays_out_on_global_scope() {
 
 #[test]
 fn engineermode_domain_is_intercepted_without_global_scope_when_listed() {
-    // 没开全局作用域：uid 1000 解析不出包名，靠 `system_sid_packages` 映射回包名后按 scoop 判。
+    // 没开全局作用域：uid 1000 解析不出包名，靠 `sid_fallback` 映射回包名后按 scoop 判。
     let config = base_config();
     let scope = vec!["com.oplus.engineermode".to_string()];
 

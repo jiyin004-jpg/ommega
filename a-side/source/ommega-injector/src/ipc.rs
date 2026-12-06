@@ -712,7 +712,9 @@ const UID_CACHE_TTL: Duration = Duration::from_secs(60);
 /// 只有调用方 pid 的 cmdline 能区分它们。带 2 秒缓存，免得每笔调用都读 /proc。
 pub fn package_from_pid(pid: i32) -> Option<String> {
     use std::time::Instant;
-    static CACHE: Mutex<Option<HashMap<i32, (Instant, Option<String>)>>> = Mutex::new(None);
+    /// (读出时间, 包名)；包名 None 表示这个 pid 认不出来。
+    type PidCache = HashMap<i32, (Instant, Option<String>)>;
+    static CACHE: Mutex<Option<PidCache>> = Mutex::new(None);
     const TTL: Duration = Duration::from_secs(2);
     if pid <= 0 {
         return None;

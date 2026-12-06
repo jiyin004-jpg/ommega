@@ -405,7 +405,7 @@ fn system_uid_apps_stay_in_scope_when_the_panel_replaces_the_list() {
     let base = InjectorConfig::default();
     let kept: Vec<String> = base
         .filter
-        .system_sid_packages
+        .sid_fallback
         .values()
         .flatten()
         .cloned()
@@ -417,7 +417,7 @@ fn system_uid_apps_stay_in_scope_when_the_panel_replaces_the_list() {
 
     // 面板只勾了一个普通应用。
     let mut effective = vec!["com.example.app".to_string()];
-    for packages in base.filter.system_sid_packages.values() {
+    for packages in base.filter.sid_fallback.values() {
         for pkg in packages {
             if !pkg.is_empty() && !effective.iter().any(|existing| existing == pkg) {
                 effective.push(pkg.clone());

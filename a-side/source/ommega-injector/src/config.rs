@@ -60,14 +60,19 @@ pub struct FilterConfig {
     pub allow_unknown_package: bool,
     /// 全局作用域：接管普通应用和绑定的系统 app 域，来自 A 端 WebUI。
     pub global_scope: bool,
-    /// 系统 uid（< AID_APP_START）里额外放行接管的 SELinux 域前缀。
-    /// 默认 `engineermode`。
+    /// 永远接管的组件：前缀以 `.` 结尾，其余按精确包名。默认见
+    /// [`crate::filter::DEFAULT_ALWAYS`]（GMS/商店、一加工程模式、小屏互联四套）。
+    pub always: Vec<String>,
+    /// 系统 uid 认不出调用方 pid 时的身份兜底：`SELinux 域前缀 -> 包名列表`。
+    #[serde(alias = "system_sid_packages")]
+    pub sid_fallback: BTreeMap<String, Vec<String>>,
+    /// 旧的“放行系统 uid 的域前缀”，已被身份解析取代；只为老配置还能读进来。
+    #[serde(default)]
+    #[allow(dead_code)]
     pub allow_system_sids: Vec<String>,
-    /// 系统 uid 的 app 域对应哪些包：`域前缀 -> 包名列表`。
-    pub system_sid_packages: BTreeMap<String, Vec<String>>,
-    /// 系统 uid（1000）的调用方里，允许按包名进 scope 的那几个：uid 1000 是
-    /// ROM 系统应用共用的，域也是共用的 `system_app`，只能靠调用方 pid 的
-    /// cmdline 认包名。默认是小屏互联那几套（小米互传 / 镜像 / 互联服务）。
+    /// 旧的“系统 uid 里按包名放行”，已被 `always` 取代；只为老配置还能读进来。
+    #[serde(default)]
+    #[allow(dead_code)]
     pub system_uid_scope: Vec<String>,
 }
 
@@ -123,17 +128,16 @@ impl Default for FilterConfig {
             allow_unknown_package: false,
             // 默认开：接管 app uid 和绑定的系统 app 域。
             global_scope: true,
-            allow_system_sids: vec!["engineermode".to_string()],
-            system_sid_packages: BTreeMap::from([(
+            always: crate::filter::DEFAULT_ALWAYS
+                .iter()
+                .map(|entry| entry.to_string())
+                .collect(),
+            sid_fallback: BTreeMap::from([(
                 "engineermode".to_string(),
                 vec!["com.oplus.engineermode".to_string()],
             )]),
-            system_uid_scope: vec![
-                "com.xiaomi.mi_connect_service".to_string(),
-                "com.miui.mishare.connectivity".to_string(),
-                "com.xiaomi.mirror".to_string(),
-                "com.xiaomi.continuity.sdkapp".to_string(),
-            ],
+            allow_system_sids: Vec::new(),
+            system_uid_scope: Vec::new(),
         }
     }
 }
@@ -317,20 +321,10 @@ fn apply_clienta_overrides(base: Arc<InjectorConfig>) -> Arc<InjectorConfig> {
     }
     if let Some(list) = overrides.target.as_ref() {
         // 非全局模式：作用域只看面板勾的那份（`target.txt`），不自动塞内置包。
-        // 全局模式：把 `system_sid_packages`（工程模式那类系统 app 域）补回来——它们
+        // 全局模式：`always` 表已经覆盖工程模式那类组件，这里不再补包；
         // 的包名命中 ROM 前缀，只有显式列入才过得了 `RejectedSystemPackage`；
         // `GLOBAL_SCOPE_ALWAYS` 已让 GMS / 商店不算系统包，无需补。
-        let mut effective = list.clone();
-        if merged.filter.global_scope {
-            for packages in base.filter.system_sid_packages.values() {
-                for pkg in packages {
-                    if !pkg.is_empty() && !effective.iter().any(|existing| existing == pkg) {
-                        effective.push(pkg.clone());
-                    }
-                }
-            }
-        }
-        merged.scoop = effective;
+        merged.scoop = list.clone();
     }
     Arc::new(merged)
 }

@@ -46,18 +46,28 @@ pub enum FilterReason {
     RejectedSystemPackage,
 }
 
-/// Components global scope always intercepts, listed or not: Google Play and
-/// the GMS/GFS stack are what users expect to be spoofed on every device.
-const GLOBAL_SCOPE_ALWAYS: &[&str] = &[
+/// 默认永远接管的组件（`FilterConfig::always` 的默认值）：GMS/商店、一加工程模式、
+/// 小屏互联那四套。前缀以 `.` 结尾，其余按精确包名匹配。
+pub const DEFAULT_ALWAYS: &[&str] = &[
     "com.google.",
     "com.android.vending",
-    // 小屏互联那几套虽然是预装件，但用途是设备间互认证，按用户要求全局模式下
-    // 也接管（不接管时它们走系统后端，链路里看不到我们）。
+    "com.oplus.engineermode",
     "com.xiaomi.mi_connect_service",
     "com.miui.mishare.connectivity",
     "com.xiaomi.mirror",
     "com.xiaomi.continuity.sdkapp",
 ];
+
+/// `always` 表命中：前缀项以 `.` 结尾，其余精确匹配。
+pub fn always_matches(always: &[String], package: &str) -> bool {
+    always.iter().any(|entry| {
+        if entry.ends_with('.') {
+            package.starts_with(entry.as_str())
+        } else {
+            package == entry
+        }
+    })
+}
 
 /// Package-name prefixes of ROM/vendor system components.  Global scope leaves
 /// these on the system backend (unless listed in `scoop`): they hold keys minted
@@ -97,11 +107,8 @@ const SYSTEM_PACKAGE_PREFIXES: &[&str] = &[
 /// names are all the filter has (the caller's ApplicationInfo is not reachable
 /// from inside keystore2), so this is a prefix heuristic; `scoop` overrides it,
 /// and `GLOBAL_SCOPE_ALWAYS` wins over the heuristic.
-fn is_system_package_name(package: &str) -> bool {
-    if GLOBAL_SCOPE_ALWAYS
-        .iter()
-        .any(|prefix| package.starts_with(prefix))
-    {
+fn is_system_package_name(package: &str, always: &[String]) -> bool {
+    if always_matches(always, package) {
         return false;
     }
     SYSTEM_PACKAGE_PREFIXES.iter().any(|prefix| {
@@ -123,38 +130,17 @@ pub struct FilterDecision {
     pub packages: Vec<String>,
 }
 
-/// 系统 uid（< AID_APP_START）里额外放行接管的 app 域。
-///
-/// 只认 `u:r:xxx_app:s0` 形式的域，按 `allow_system_sids` 做前缀匹配。
-fn sid_allows_system_uid(sid: &str, config: &FilterConfig) -> bool {
-    let domain = sid.split(':').nth(2).unwrap_or("");
-    if !domain.ends_with("_app") {
-        return false;
-    }
-    if config
-        .allow_system_sids
-        .iter()
-        .any(|prefix| !prefix.is_empty() && domain.contains(prefix.as_str()))
-    {
-        return true;
-    }
-    config
-        .system_sid_packages
-        .keys()
-        .any(|prefix| !prefix.is_empty() && domain.contains(prefix.as_str()))
-}
-
-/// 系统 uid 的 app 域对应的包名（见 [`FilterConfig::system_sid_packages`]）。
+/// 系统 uid 认不出 pid 时的身份兜底（见 [`FilterConfig::sid_fallback`]）。
 ///
 /// `getKeyAttestationApplicationId` 对 uid 1000 返回空，包名解析不出来，按包
 /// 判定的 scope 就永远命不中；这里把域映射回包名，后面照常走 scope 判定。
-fn sid_mapped_packages(sid: &str, config: &FilterConfig) -> Vec<String> {
+pub fn sid_mapped_packages(sid: &str, config: &FilterConfig) -> Vec<String> {
     let domain = sid.split(':').nth(2).unwrap_or("");
     if domain.is_empty() {
         return Vec::new();
     }
     config
-        .system_sid_packages
+        .sid_fallback
         .iter()
         .filter(|(prefix, _)| !prefix.is_empty() && domain.contains(prefix.as_str()))
         .flat_map(|(_, packages)| packages.iter().cloned())
@@ -170,8 +156,7 @@ pub fn evaluate(
     evaluate_with_sid(scoop, config, uid, "", resolution)
 }
 
-/// [`evaluate`] 带调用方 SELinux 上下文：系统 uid 的 ROM app（见
-/// [`sid_allows_system_uid`]）也能走到接管分支。
+/// [`evaluate`] 带调用方 SELinux 上下文：系统 uid 认不出 pid 时用域→包兜底。
 pub fn evaluate_with_sid(
     scoop: &[String],
     config: &FilterConfig,
@@ -184,15 +169,14 @@ pub fn evaluate_with_sid(
     // 判定两头不占好——`android` 前缀会把每笔调用当平台流量拒掉，scoop 里也永远
     // 对不上。sid 命中映射时就用映射的包名整个换掉，之后照常走 scope 判定。
     let mapped = sid_mapped_packages(sid, config);
-    let sid_bound = !mapped.is_empty();
-    if sid_bound {
+    if !mapped.is_empty() {
         resolution = PackageResolution::Known(mapped);
     }
 
     if !config.enabled {
-        // 主开关关着：放行普通应用和绑定的系统 app 域，其余调用方走系统后端。
+        // 主开关关着：放行普通应用和认出身份的系统调用方，其余走系统后端。
         let app_uid = uid % AID_USER_OFFSET >= AID_APP_START;
-        let allowed = app_uid || sid_allows_system_uid(sid, config);
+        let allowed = app_uid || matches!(resolution, PackageResolution::Known(_));
         return FilterDecision {
             allowed,
             reason: if allowed {
@@ -212,19 +196,12 @@ pub fn evaluate_with_sid(
     // not.  Intercepting system_server's own keystore traffic during boot makes
     // the system take a reply it cannot use and restart - observed on-device as
     // "boots and immediately powers off/reboots" with `global_scope: true`.
-    // 系统 uid 默认整片拒掉（system_server / keystore 自己的流量接管了会开机重启），
-    // 例外是 `system_uid_scope` 里那几个包：它们同属 uid 1000，只能靠解析出来的包名认。
-    let resolved_in_system_uid_scope = match &resolution {
-        PackageResolution::Known(packages) => packages
-            .iter()
-            .any(|pkg| config.system_uid_scope.iter().any(|allowed| allowed == pkg)),
-        PackageResolution::Unknown => false,
-    };
-    if config.block_android_package
-        && uid % AID_USER_OFFSET < AID_APP_START
-        && !sid_allows_system_uid(sid, config)
-        && !resolved_in_system_uid_scope
-    {
+    // 系统 uid 的闸门：认不出身份就整片放行到系统后端（system_server、keystore 自己
+    // 的流量接管了会开机重启）。认出来了（比如按 pid 读到 com.xiaomi.mi_connect_service）
+    // 就照下面的 scope 规则统一判，不再有系统 uid 专属的旁路。
+    let system_uid_unresolved =
+        uid % AID_USER_OFFSET < AID_APP_START && matches!(resolution, PackageResolution::Unknown);
+    if config.block_android_package && system_uid_unresolved {
         return FilterDecision {
             allowed: false,
             reason: FilterReason::RejectedAndroidPackage,
@@ -234,8 +211,8 @@ pub fn evaluate_with_sid(
             },
         };
     }
-    // 全局作用域：接管普通应用、作用域里显式列出的组件，以及 system_sid_packages
-    // 绑定的系统应用域；其余 ROM 系统包留在系统后端。deny_packages 优先以上全部。
+    // 全局作用域：接管普通应用、scoop 显式列出的组件、`always` 表里的组件；其余
+    // ROM 系统包留在系统后端。deny_packages 优先以上全部。
     if config.global_scope {
         let packages = match resolution {
             PackageResolution::Known(packages) => packages,
@@ -246,8 +223,10 @@ pub fn evaluate_with_sid(
         let denied = packages
             .iter()
             .any(|pkg| config.deny_packages.contains(pkg));
-        let system_like = packages.iter().any(|pkg| is_system_package_name(pkg));
-        let allowed = !denied && (explicitly_in_scope || !system_like || sid_bound);
+        let system_like = packages
+            .iter()
+            .any(|pkg| is_system_package_name(pkg, &config.always));
+        let allowed = !denied && (explicitly_in_scope || !system_like);
         return FilterDecision {
             allowed,
             reason: if allowed {
@@ -261,19 +240,12 @@ pub fn evaluate_with_sid(
         };
     }
 
-    // 系统 uid 默认整片拒掉（system_server / keystore 自己的流量接管了会开机重启），
-    // 例外是 `system_uid_scope` 里那几个包：它们同属 uid 1000，只能靠解析出来的包名认。
-    let resolved_in_system_uid_scope = match &resolution {
-        PackageResolution::Known(packages) => packages
-            .iter()
-            .any(|pkg| config.system_uid_scope.iter().any(|allowed| allowed == pkg)),
-        PackageResolution::Unknown => false,
-    };
-    if config.block_android_package
-        && uid % AID_USER_OFFSET < AID_APP_START
-        && !sid_allows_system_uid(sid, config)
-        && !resolved_in_system_uid_scope
-    {
+    // 系统 uid 的闸门：认不出身份就整片放行到系统后端（system_server、keystore 自己
+    // 的流量接管了会开机重启）。认出来了（比如按 pid 读到 com.xiaomi.mi_connect_service）
+    // 就照下面的 scope 规则统一判，不再有系统 uid 专属的旁路。
+    let system_uid_unresolved =
+        uid % AID_USER_OFFSET < AID_APP_START && matches!(resolution, PackageResolution::Unknown);
+    if config.block_android_package && system_uid_unresolved {
         return FilterDecision {
             allowed: false,
             reason: FilterReason::RejectedAndroidPackage,
