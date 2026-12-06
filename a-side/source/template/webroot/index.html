@@ -163,10 +163,9 @@
       --tab-gap:3px;--tab-inset:4px;
       display:flex;gap:var(--tab-gap);padding:var(--tab-inset);border:1px solid var(--nav-line);border-radius:var(--radius-pill);
       background:var(--nav-bg);box-shadow:var(--nav-shadow);touch-action:none;user-select:none}
-  /* 底部导航不再做背景模糊：它盖在分页轨道上，滑动时每帧都要重算一次模糊，
-     低端机上就是左右滑发涩的主因。用不透明底色替代，观感差别很小。 */
   @supports ((backdrop-filter:blur(9px)) or (-webkit-backdrop-filter:blur(9px))){
-    .tabs{background:var(--nav-bg)}
+    .tabs{background:var(--nav-glass);
+      -webkit-backdrop-filter:var(--nav-filter);backdrop-filter:var(--nav-filter)}
   }
   .tab-pill{position:absolute;left:var(--tab-inset);top:var(--tab-inset);bottom:var(--tab-inset);border-radius:var(--radius-pill);
       width:calc((100% - 2 * (var(--tab-inset) + var(--tab-gap))) / 3);
@@ -380,9 +379,8 @@
   .rkp-item .acts .danger{color:var(--bad)}
   .tool-status{color:var(--dim);font-size:13px}
   .pif-device-actions{display:flex;justify-content:flex-end;margin:0 0 8px}
-  /* Zygisk 未运行时：这一页其余设置变淡且点不动。
-     不用 filter:blur() —— 模糊要在每次分页滑动时重新栅格化，低端机上就是明显的掉帧。 */
-  #settings-pif.zygisk-off > .card:not(#zygisk-card){opacity:.45;pointer-events:none;user-select:none}
+  /* Zygisk 未运行时：整页卡片一起模糊、点不动（状态在概览页也有一份，这里糊掉不影响判断） */
+  #settings-pif.zygisk-off > .card{filter:blur(3px);pointer-events:none;user-select:none}
   #settings-pif.zygisk-off #zygisk-hint{display:block}
   .kv{display:flex;gap:10px;font-size:13px;padding:6px 0;border-top:1px solid var(--line)}
   .kv:first-of-type{border-top:0}
@@ -415,7 +413,7 @@
       background:linear-gradient(to bottom,transparent,var(--apps-edge-tint) 28%,transparent)}
   .apps-scrolled .apps-heading::after{opacity:1}
   @supports ((backdrop-filter:blur(7px)) or (-webkit-backdrop-filter:blur(7px))){
-    .apps-heading::after{
+    .apps-heading::after{-webkit-backdrop-filter:blur(7px);backdrop-filter:blur(7px);
       -webkit-mask-image:linear-gradient(to bottom,transparent,#000 20%,#000 38%,transparent);
       mask-image:linear-gradient(to bottom,transparent,#000 20%,#000 38%,transparent)}
   }
