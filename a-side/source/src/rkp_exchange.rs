@@ -27,6 +27,10 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Maximum single field accepted from a CSR exchange.
+///
+/// 只有 aarch64 Android 走这条隔离 worker 的路（以及跑单测时），别的 ABI 上
+/// `MAX_REPLY` 整块被 cfg 掉了，这个常量也得跟着同一套 cfg，否则那边报 dead_code。
+#[cfg(any(all(target_os = "android", target_arch = "aarch64"), test))]
 pub(crate) const MAX_FIELD: usize = 0xa000;
 /// Maximum reply file size (status word plus up to three bounded fields).
 #[cfg(any(all(target_os = "android", target_arch = "aarch64"), test))]
