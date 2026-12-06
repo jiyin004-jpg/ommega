@@ -705,6 +705,49 @@ pub fn bump_counter(uid: i32, memory_floor: u64) -> Result<u64> {
 /// 等着的那条 binder 线程），缓存一分钟能省掉绝大多数 RPC。
 const UID_CACHE_TTL: Duration = Duration::from_secs(60);
 
+/// 系统 uid 的调用方按 pid 认包名。
+///
+/// uid 1000（system）经由 PackageManager 解析出来的是「所有系统包 + android」，
+/// 按包判 scope 永远命不中；这些 ROM 服务共用一个 uid 和一个 `system_app` 域，
+/// 只有调用方 pid 的 cmdline 能区分它们。带 2 秒缓存，免得每笔调用都读 /proc。
+pub fn package_from_pid(pid: i32) -> Option<String> {
+    use std::time::Instant;
+    static CACHE: Mutex<Option<HashMap<i32, (Instant, Option<String>)>>> = Mutex::new(None);
+    const TTL: Duration = Duration::from_secs(2);
+    if pid <= 0 {
+        return None;
+    }
+    {
+        let guard = CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((stamp, hit)) = guard.as_ref().and_then(|map| map.get(&pid)) {
+            if stamp.elapsed() < TTL {
+                return hit.clone();
+            }
+        }
+    }
+    let resolved = std::fs::read(format!("/proc/{pid}/cmdline"))
+        .ok()
+        .and_then(|raw| {
+            let first = raw.split(|byte| *byte == 0).next()?;
+            let name = std::str::from_utf8(first).ok()?.trim().to_string();
+            Some(name)
+        })
+        .filter(|name| !name.is_empty() && !name.contains('/'))
+        .and_then(|name| name.split(':').next().map(str::to_string))
+        .filter(|name| !name.is_empty());
+    let mut guard = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() > 256 {
+        map.clear();
+    }
+    map.insert(pid, (Instant::now(), resolved.clone()));
+    resolved
+}
+
 pub fn resolve_packages_for_uid(uid: u32) -> PackageResolution {
     static CACHE: Mutex<Option<HashMap<u32, (Instant, PackageResolution)>>> = Mutex::new(None);
     {

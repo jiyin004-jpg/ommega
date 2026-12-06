@@ -48,7 +48,16 @@ pub enum FilterReason {
 
 /// Components global scope always intercepts, listed or not: Google Play and
 /// the GMS/GFS stack are what users expect to be spoofed on every device.
-const GLOBAL_SCOPE_ALWAYS: &[&str] = &["com.google.", "com.android.vending"];
+const GLOBAL_SCOPE_ALWAYS: &[&str] = &[
+    "com.google.",
+    "com.android.vending",
+    // 小屏互联那几套虽然是预装件，但用途是设备间互认证，按用户要求全局模式下
+    // 也接管（不接管时它们走系统后端，链路里看不到我们）。
+    "com.xiaomi.mi_connect_service",
+    "com.miui.mishare.connectivity",
+    "com.xiaomi.mirror",
+    "com.xiaomi.continuity.sdkapp",
+];
 
 /// Package-name prefixes of ROM/vendor system components.  Global scope leaves
 /// these on the system backend (unless listed in `scoop`): they hold keys minted
@@ -203,9 +212,18 @@ pub fn evaluate_with_sid(
     // not.  Intercepting system_server's own keystore traffic during boot makes
     // the system take a reply it cannot use and restart - observed on-device as
     // "boots and immediately powers off/reboots" with `global_scope: true`.
+    // 系统 uid 默认整片拒掉（system_server / keystore 自己的流量接管了会开机重启），
+    // 例外是 `system_uid_scope` 里那几个包：它们同属 uid 1000，只能靠解析出来的包名认。
+    let resolved_in_system_uid_scope = match &resolution {
+        PackageResolution::Known(packages) => packages
+            .iter()
+            .any(|pkg| config.system_uid_scope.iter().any(|allowed| allowed == pkg)),
+        PackageResolution::Unknown => false,
+    };
     if config.block_android_package
         && uid % AID_USER_OFFSET < AID_APP_START
         && !sid_allows_system_uid(sid, config)
+        && !resolved_in_system_uid_scope
     {
         return FilterDecision {
             allowed: false,
@@ -243,9 +261,18 @@ pub fn evaluate_with_sid(
         };
     }
 
+    // 系统 uid 默认整片拒掉（system_server / keystore 自己的流量接管了会开机重启），
+    // 例外是 `system_uid_scope` 里那几个包：它们同属 uid 1000，只能靠解析出来的包名认。
+    let resolved_in_system_uid_scope = match &resolution {
+        PackageResolution::Known(packages) => packages
+            .iter()
+            .any(|pkg| config.system_uid_scope.iter().any(|allowed| allowed == pkg)),
+        PackageResolution::Unknown => false,
+    };
     if config.block_android_package
         && uid % AID_USER_OFFSET < AID_APP_START
         && !sid_allows_system_uid(sid, config)
+        && !resolved_in_system_uid_scope
     {
         return FilterDecision {
             allowed: false,

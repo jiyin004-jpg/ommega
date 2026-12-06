@@ -65,6 +65,10 @@ pub struct FilterConfig {
     pub allow_system_sids: Vec<String>,
     /// 系统 uid 的 app 域对应哪些包：`域前缀 -> 包名列表`。
     pub system_sid_packages: BTreeMap<String, Vec<String>>,
+    /// 系统 uid（1000）的调用方里，允许按包名进 scope 的那几个：uid 1000 是
+    /// ROM 系统应用共用的，域也是共用的 `system_app`，只能靠调用方 pid 的
+    /// cmdline 认包名。默认是小屏互联那几套（小米互传 / 镜像 / 互联服务）。
+    pub system_uid_scope: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -124,6 +128,12 @@ impl Default for FilterConfig {
                 "engineermode".to_string(),
                 vec!["com.oplus.engineermode".to_string()],
             )]),
+            system_uid_scope: vec![
+                "com.xiaomi.mi_connect_service".to_string(),
+                "com.miui.mishare.connectivity".to_string(),
+                "com.xiaomi.mirror".to_string(),
+                "com.xiaomi.continuity.sdkapp".to_string(),
+            ],
         }
     }
 }

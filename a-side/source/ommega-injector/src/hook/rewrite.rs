@@ -109,7 +109,17 @@ fn evaluate_caller(
         return preflight;
     }
 
-    let package_resolution = {
+    // 系统 uid（1000）：PackageManager 那边解析出来的是「所有系统包」，
+    // 按包判 scope 命不中任何一个具体包，改按调用方 pid 认包名。
+    let package_resolution = if uid % 100_000 < 10_000 {
+        match ipc::package_from_pid(caller.pid as i32) {
+            Some(package) => PackageResolution::Known(vec![package]),
+            None => {
+                let _guard = BypassGuard::enter();
+                ipc::resolve_packages_for_uid(uid)
+            }
+        }
+    } else {
         let _guard = BypassGuard::enter();
         ipc::resolve_packages_for_uid(uid)
     };
