@@ -1,5 +1,6 @@
-//! 把这一次真正发给客户端的证明链（叶子在前，DER）落一份到
-//! `/data/misc/keystore/ommega/data/served_chain.pem`。
+//! 把这一次真正发给客户端的证明链里的 CA 部分（叶子之后那张到最后一张）落一份到
+//! `/data/misc/keystore/ommega/data/served_chain.pem`。叶子是每把钥匙各一张、还会
+//! 随进程启动时机错位，所以只记 CA。
 //!
 //! 本地软件 keybox 出的链和远端 B 铸回来的链都从这里过，所以文件里永远是
 //! 当前这套链；zygisk 那个资源数组 hook 读的就是它，数组里跟的也就是当前链。
@@ -22,7 +23,8 @@ pub(crate) fn record(chain: &[Certificate]) {
         return;
     }
     let mut text = String::new();
-    for cert in chain.iter().take(MAX_SERVED_CERTS) {
+    // 第 1 张是这把钥匙自己的叶子证书，不是签发者，跳过。
+    for cert in chain.iter().skip(1).take(MAX_SERVED_CERTS) {
         if cert.encoded_certificate.is_empty() {
             continue;
         }
@@ -34,6 +36,7 @@ pub(crate) fn record(chain: &[Certificate]) {
         text.push('\n');
     }
     if text.is_empty() {
+        // 没有 CA 的链（自签叶子）不动上一份，免得更早的 CA 也被抹掉。
         return;
     }
     if let Ok(mut last) = LAST_WRITTEN.lock() {

@@ -1793,7 +1793,8 @@ fn load_keybox_payload() -> Result<Vec<u8>, String> {
         let Ok(contents) = fs::read_to_string(&path) else {
             continue;
         };
-        for cert in extract_certificates(&contents) {
+        // keybox 里第一份是这把证明钥自己的证书，不是签发者，跟 served_chain 一样跳过。
+        for cert in extract_certificates(&contents).into_iter().skip(1) {
             if !certs.contains(&cert) {
                 certs.push(cert);
             }
