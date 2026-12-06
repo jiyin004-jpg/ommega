@@ -1949,9 +1949,10 @@ mod tests {
             machine_id: String::new(),
             created_at: String::new(),
         };
-        let (chain, fingerprint) = f
+        let (chain, fingerprint, chain_only) = f
             .attest_and_cache(&identity, "alias", &json!({}), b"different")
             .unwrap();
+        assert!(!chain_only, "普通请求应走 session，不是只铸证");
         assert_eq!(chain, old.chain_pem);
         assert_eq!(
             fingerprint,
