@@ -138,6 +138,38 @@ resetprop ro.debuggable 0
 resetprop sys.oem_unlock_allowed ""
 resetprop ro.secureboot.devicelock 1
 
+# 厂商 ROM 的锁状态 / 机型指纹属性。
+#
+# 检测器把这几项放在同一张表里比对：ro.secureboot.lockstate 取到 unlocked 直接命中，
+# 其余几条是厂商 ROM 的身份串。规则只有一条 —— **设备上本来有才动，没有绝不添加**，
+# 凭空多出一条属性本身就是痕迹。
+#   属性名=目标值 ：存在就写成这个值
+#   属性名=       ：存在就保留原值（只确认它没被删空），不写不改
+_rom_props="
+ro.secureboot.lockstate=locked
+ro.lenovo.series=
+ro.lewa.version=
+ro.meizu.product.model=
+ro.miui.ui.version.name=
+ro.vivo.os.build.display.id=
+"
+_old_ifs=$IFS
+IFS='
+'
+for _line in $_rom_props; do
+  IFS=$_old_ifs
+  _k=${_line%%=*}
+  _v=${_line#*=}
+  [ -n "$_k" ] || continue
+  if [ -n "$(getprop "$_k" 2>/dev/null)" ] && [ -n "$_v" ]; then
+    resetprop "$_k" "$_v"
+  fi
+  IFS='
+'
+done
+IFS=$_old_ifs
+unset _rom_props _line _k _v _old_ifs
+
 # 开机时就把 B 真机声明的身份对齐到本机（文件由 TA 在远程出链时写入）：
 # 链是真机出的，本机属性必须说同一台机器，否则检测器报 device_properties /
 # VBMeta 摘要不一致。daemon 运行期也会再同步一次（带 zygote 软重启）。
