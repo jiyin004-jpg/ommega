@@ -1541,6 +1541,9 @@ pub async fn admin_attest_policy_status(
         "attest_order": attest.as_str(),
         "id_attest_order": id_attest.as_str(),
         "attest_key_order": attest_key.as_str(),
+        // 认证绑定 key 的落点：auto 时按模式展开（服务端密钥模式 → server，物理模式 → local）。
+        "auth_bound": crate::attest_policy::auth_bound().as_str(),
+        "auth_bound_effective": crate::attest_policy::effective_auth_bound(serverbox).as_str(),
         "mode": if serverbox { "server_keybox" } else { "physical" },
         "persisted": persisted,
         "path": crate::attest_policy::PATH,
@@ -1659,6 +1662,9 @@ pub struct AttestPolicyBody {
     /// `smart`（服务端 keybox，物理模式下不占 B）| `follow`（跟普通认证一条路）。
     #[serde(default)]
     pub attest_key_order: Option<String>,
+    /// 认证绑定 key 走哪条路：`auto` | `local` | `device` | `server`。
+    #[serde(default)]
+    pub auth_bound: Option<String>,
     /// Legacy boolean: true -> keybox_first, false -> auto.
     #[serde(default)]
     pub keybox_first: Option<bool>,
@@ -1731,10 +1737,24 @@ pub async fn admin_attest_policy_set(
             }
         },
     };
-    if attest.is_none() && id_attest.is_none() && attest_key.is_none() {
+    let auth_bound = match body.auth_bound.as_ref() {
+        None => None,
+        Some(tok) => match tok.parse::<crate::attest_policy::AuthBound>() {
+            Ok(v) => Some(v),
+            Err(_) => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "invalid auth_bound {tok:?}: expected \"auto\" | \"local\" | \"device\" | \"server\""
+                    ),
+                )
+            }
+        },
+    };
+    if attest.is_none() && id_attest.is_none() && attest_key.is_none() && auth_bound.is_none() {
         return json_err(
             StatusCode::BAD_REQUEST,
-            "nothing to change: pass attest_order, id_attest_order and/or attest_key_order",
+            "nothing to change: pass attest_order, id_attest_order, attest_key_order and/or auth_bound",
         );
     }
     if let Err(e) = crate::attest_policy::set(attest, id_attest, attest_key) {
@@ -1743,12 +1763,23 @@ pub async fn admin_attest_policy_set(
             &format!("failed to persist attest policy: {e}"),
         );
     }
+    if let Some(v) = auth_bound {
+        if let Err(e) = crate::attest_policy::set_auth_bound(v) {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("failed to persist auth_bound policy: {e}"),
+            );
+        }
+    }
     let (attest, id_attest, attest_key) = crate::attest_policy::snapshot();
+    let serverbox = crate::config::Config::load().server_keybox_enabled();
     Json(json!({
         "status": "ok",
         "attest_order": attest.as_str(),
         "id_attest_order": id_attest.as_str(),
         "attest_key_order": attest_key.as_str(),
+        "auth_bound": crate::attest_policy::auth_bound().as_str(),
+        "auth_bound_effective": crate::attest_policy::effective_auth_bound(serverbox).as_str(),
     }))
     .into_response()
 }

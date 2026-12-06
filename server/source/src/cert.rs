@@ -144,6 +144,10 @@ pub struct AttestationParams {
     /// `getSupplementaryAttestationInfo(MODULE_HASH)` returns the local bundle
     /// is reported as "MODULE_HASH omitted from attestation".
     pub module_hash: Option<Vec<u8>>,
+    /// 调用方自己的叶子公钥（SPKI DER）。设置了它就只铸叶子证书、**不**生成也不
+    /// 返回叶子私钥：认证绑定的 key 私钥必须留在 A 端（auth token 在本机，签名
+    /// 也在本机），否则远程那把钥匙永远签不出来。
+    pub subject_public_key: Option<Vec<u8>>,
 }
 
 impl Default for AttestationParams {
@@ -181,6 +185,7 @@ impl Default for AttestationParams {
             security_level: 1,
             serial: 1,
             module_hash: None,
+            subject_public_key: None,
         }
     }
 }
@@ -1330,9 +1335,24 @@ fn build_chain_signed_by(
         .to_der()
         .map_err(|e| anyhow::anyhow!("failed to encode issuer subject: {e}"))?;
 
-    // 3) Generate a NEW leaf key (EC P-256 or RSA 2048).
-    let (leaf_key, leaf_key_pem) = generate_leaf_key(p)?;
-    let spki = public_key_der(&leaf_key)?;
+    // 3) Generate a NEW leaf key (EC P-256 or RSA 2048), unless the caller
+    //    supplied its own SPKI (cert-only mode: the private key stays on the
+    //    A side).
+    let (spki, leaf_key_pem, leaf_key) = match p.subject_public_key.clone() {
+        Some(spki) => {
+            // 自签占位（无 challenge）不可能跟调用方公钥共存：那时 issuer = subject，
+            // 要用叶子私钥签，而我们手上只有一把公钥。
+            if p.synthetic_challenge || p.challenge.is_empty() {
+                anyhow::bail!("cert-only attestation requires a real challenge");
+            }
+            (spki, String::new(), None)
+        }
+        None => {
+            let (key, pem) = generate_leaf_key(p)?;
+            let spki = public_key_der(&key)?;
+            (spki, pem, Some(key))
+        }
+    };
 
     // Serial number bytes from params (AOSP convention: serial=1).
     let mut serial_bytes = p.serial.to_be_bytes().to_vec();
@@ -1386,7 +1406,9 @@ fn build_chain_signed_by(
     t.int(&serial_bytes);
     // The SignatureAlgorithm in TBSCertificate uses the ISSUER key's algorithm.
     let signing_key = if p.synthetic_challenge {
-        &leaf_key
+        leaf_key
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("self-signed leaf needs a generated key"))?
     } else {
         &issuer_key
     };

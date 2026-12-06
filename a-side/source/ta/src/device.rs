@@ -250,6 +250,10 @@ pub struct RemoteAttestParams {
     /// `getSupplementaryAttestationInfo(MODULE_HASH)` still returned the local
     /// bundle — the mismatch verifiers report as "module hash omitted".
     pub module_hash: Option<Vec<u8>>,
+    /// 调用方自己的叶子公钥（SPKI DER）。有值是「只铸证」模式：服务端只签一张叶子
+    /// 证书，**不**生成也不保管私钥 —— 认证绑定的 key 私钥必须留在本机（auth token
+    /// 与签名都在本机），否则远端那把钥匙永远签不出来。
+    pub subject_public_key: Option<Vec<u8>>,
 }
 
 /// 调用方指定的证据签发密钥在本端的引用（只留公开信息，私钥永远在 B）。
@@ -277,6 +281,22 @@ pub struct RemoteAttestationKey {
 /// 远程铸回来的证链（DER，叶子在前），以及铸它的那台 B（服务端 keybox 层为空）。
 pub type RemoteAttestChain = (Vec<Vec<u8>>, Option<String>);
 
+/// 认证绑定（`USER_AUTH_TYPE` / `AUTH_TIMEOUT`）的 key 出证落在哪里。由中继的策略
+/// 决定，本端只照着做：
+///
+/// * `Local` —— 本机软件 keybox 铸，签名与认证都在本机（旧行为，也是默认）。
+/// * `Device` —— 走 B 真机：真 TEE 铸证，私钥在 B，签名要 B 的 auth token（拿不到
+///   时恒 -26，AOSP 语义上「没认证不让签」是对的）。
+/// * `Server` —— 服务端 keybox 只铸叶子证书，私钥留本机：证书来自服务端对应级别的
+///   身份，签名与认证仍在本机。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuthBoundRoute {
+    #[default]
+    Local,
+    Device,
+    Server,
+}
+
 /// 远程 TEE 后端（A 端 relay）。开启时 A 端钥匙的证明由 B 端真 TEE 铸造，
 /// 远程钥匙的 sign/decrypt 也转发过去。各方法在远端不可用时返回 `Ok(None)`，
 /// TA 据此回落本地软件 keybox。
@@ -284,6 +304,12 @@ pub trait RemoteBackend: Send {
     /// Forward an attestation request.  Returns the B-side certificate chain
     /// (DER, leaf first) plus the B device that minted it (empty for the
     /// server keybox layer), or `None` if the remote is unavailable.
+    /// 认证绑定 key 该走哪条路。默认本地：读不到策略（老中继 / 网络不通）时保持
+    /// 现有行为，不会因为拿不准就把认证绑定的钥匙送去远程。
+    fn auth_bound_route(&self) -> AuthBoundRoute {
+        AuthBoundRoute::Local
+    }
+
     fn attest(
         &self,
         challenge: &[u8],

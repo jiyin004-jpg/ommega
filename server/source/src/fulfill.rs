@@ -747,6 +747,16 @@ impl Fulfill {
             Some(h) => tracing::info!("attest: module_hash {} bytes", h.len()),
             None => tracing::info!("attest: no module_hash forwarded"),
         }
+        // 调用方自己的叶子公钥（SPKI DER，base64）：有值就是「只铸证」模式 ——
+        // 认证绑定的 key 私钥留在 A 端，本层不生成也不缓存任何钥匙。
+        if let Some(spki) = ctx
+            .get("subject_public_key")
+            .and_then(Value::as_str)
+            .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+            .filter(|b| !b.is_empty())
+        {
+            p.subject_public_key = Some(spki);
+        }
         // User-authentication / authorization-list entries ([tag, value] pairs,
         // tags 502..=509). 502 is kept in the list for the B-side layer;
         // `write_auth_list` skips it when writing the leaf.
@@ -922,13 +932,16 @@ impl Fulfill {
     }
 
     /// Generate the leaf + attested chain, cache it in the session.
+    ///
+    /// 返回 `(chain_pem, key_fingerprint, chain_only)`。`chain_only = true` 表示
+    /// 这属于「只铸证」：调用方自己带公钥，本层没生成也没缓存任何钥匙。
     fn attest_and_cache(
         &self,
         identity: &DeviceIdentity,
         alias: &str,
         ctx: &Value,
         challenge: &[u8],
-    ) -> anyhow::Result<(String, String)> {
+    ) -> anyhow::Result<(String, String, bool)> {
         let params = self.parse_ctx(ctx, challenge, &identity.device_id);
         // 一条链只能有一个安全级别标签：CA 是 TEE 则全链 TEE，是 StrongBox 则全链
         // StrongBox。同时出现两种（如 TEE 中间 CA 配 StrongBox 根）说明材料不一致，
@@ -939,6 +952,17 @@ impl Fulfill {
                 "attest_and_cache: device={} alias={alias} 链上标了多个级别 {tagged:?}，这份身份是拼的",
                 identity.device_id
             );
+        }
+        // 只铸证：叶子公钥由调用方给，私钥在调用方。这里**不碰 session**，也不把
+        // 任何钥匙落盘 —— session 是给「钥匙在服务端」的普通远程模式用的。
+        if params.subject_public_key.is_some() {
+            let (chain_pem, _) = cert::build_attested_chain(identity, &params)?;
+            let level = cert::chain_security_level(&chain_pem).unwrap_or(-1);
+            tracing::info!(
+                "attest_and_cache: device={} alias={alias} cert-only (leaf_spki from caller) level={level}",
+                identity.device_id
+            );
+            return Ok((chain_pem, String::new(), true));
         }
         // 调用方带了证明密钥（App AttestKey 委派）：那把 key 在本服务端
         // （serverbox 模式的 session）时用它签发子证书；不在本端则交给下一层
@@ -1011,7 +1035,7 @@ impl Fulfill {
             key_fp
         );
 
-        Ok((chain_pem, key_fp))
+        Ok((chain_pem, key_fp, false))
     }
 
     fn chain_as_b64(chain_pem: &str) -> Vec<String> {
@@ -1087,9 +1111,11 @@ impl Fulfill {
             }));
         }
         match self.attest_and_cache(identity, &alias, &ctx, &challenge) {
-            Ok((chain_pem, key_fp)) => {
+            Ok((chain_pem, key_fp, chain_only)) => {
                 let c = Self::chain_as_b64(&chain_pem);
                 Some(json!({
+                    // true = 只铸了叶子证书，私钥在调用方（认证绑定 key 的服务端模式）
+                    "chain_only": chain_only,
                     "cert_chain": c,
                     "leaf_certificate": c.first().cloned().unwrap_or_default(),
                     "key_fingerprint": key_fp,

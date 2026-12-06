@@ -14,6 +14,7 @@
 
 //! TA functionality related to key generation/import/upgrade.
 
+use crate::device::AuthBoundRoute;
 use crate::{cert, device, AttestationChainInfo};
 use core::{borrow::Borrow, cmp::Ordering, convert::TryFrom};
 use der::{Decode, Encode, Sequence};
@@ -488,10 +489,63 @@ impl crate::KeyMintTa {
             }
             _ => None,
         };
-        // 认证绑定的 key 恒本地生成：B 端拿不到 A 的 auth token，远程铸的 key 签名
-        // 必然 -26；丢掉 504/505 又会让叶子与请求对不上。
+        // 认证绑定的 key：落点由中继的策略决定（见 `AuthBoundRoute`）。
+        //   * Local  —— 本机软件 keybox 铸（旧行为，也是读不到策略时的默认）；
+        //   * Server —— 本机生成钥匙，只找服务端要一张叶子证书；
+        //   * Device —— 照常送 B 端真 TEE 铸（叶子上的 504/505 由真 TEE 盖章）。
+        let auth_bound = requests_user_auth(&params) && !agrees_only(&params) && remote_on;
+        let auth_route = if auth_bound {
+            self.dev
+                .remote
+                .as_ref()
+                .map(|r| r.auth_bound_route())
+                .unwrap_or_default()
+        } else {
+            AuthBoundRoute::Local
+        };
+        if auth_bound {
+            match auth_route {
+                AuthBoundRoute::Local => {
+                    log::debug!("auth-bound key: minting locally (relay policy = local)");
+                    return self
+                        .generate_key_locally(&params, attestation_key)
+                        .map(PreparedKeyGeneration::Complete);
+                }
+                AuthBoundRoute::Server => {
+                    // 调用方自带证明密钥（App AttestKey 委派）时不走这条路：叶子必须由
+                    // 那把 AK 签，服务端身份不能顶替。
+                    if attestation_key.is_some() {
+                        log::info!(
+                            "auth-bound key: caller supplied an attestation key; minting locally"
+                        );
+                        return self
+                            .generate_key_locally(&params, attestation_key)
+                            .map(PreparedKeyGeneration::Complete);
+                    }
+                    return match self
+                        .generate_key_with_server_chain(&params, attestation_key.clone())?
+                    {
+                        Some(result) => Ok(PreparedKeyGeneration::Complete(result)),
+                        None => {
+                            // 服务端没给链（策略变了 / 没钉身份 / 网络不通）：本地兜底。
+                            log::info!(
+                                "auth-bound key: relay did not mint a cert-only chain; minting locally"
+                            );
+                            self.generate_key_locally(&params, attestation_key)
+                                .map(PreparedKeyGeneration::Complete)
+                        }
+                    };
+                }
+                AuthBoundRoute::Device => {
+                    // 走下面那条常规远程路径；它原本把认证绑定的 key 排除了。
+                }
+            }
+        }
+        // 认证绑定的 key 本来恒本地生成（B 拿不到 A 的 auth token，远端签必然 -26），
+        // 现在只有策略显式选 `device` 时才放行。
+        let auth_remote_allowed = auth_bound && auth_route == AuthBoundRoute::Device;
         let remote_attest = (wants_attest_challenge || auto_challenge)
-            && !requests_user_auth(&params)
+            && (auth_remote_allowed || !requests_user_auth(&params))
             && !agrees_only(&params)
             && remote_on
             && (attestation_key.is_none() || remote_issuer.is_some());
@@ -560,6 +614,123 @@ impl crate::KeyMintTa {
         Ok(result)
     }
 
+    /// 认证绑定的 key 走「只铸证」：本机生成密钥，叶子证书由服务端用对应安全级别的
+    /// 身份 keybox 签发。私钥、auth 校验、签名都在本机，所以叶子上的 504/505 既真
+    /// 写进证书，也确实被执行。
+    ///
+    /// 返回 `Ok(None)` 表示这次不适用 / 远端给不出链（策略变了、没钉身份、网络不通），
+    /// 调用方按本地路径出证。
+    fn generate_key_with_server_chain(
+        &mut self,
+        params: &[KeyParam],
+        attestation_key: Option<AttestationKey>,
+    ) -> Result<Option<KeyCreationResult>, Error> {
+        if self.dev.remote.is_none() {
+            return Ok(None);
+        }
+        // 只铸证必须有真的 challenge 与 appid：没有 challenge 就没有证明扩展，
+        // 那张叶子本来就是自签占位，本地做和远端做没有区别。
+        let Some(challenge) = get_opt_tag_value!(params, AttestationChallenge)? else {
+            return Ok(None);
+        };
+        let Some(app_id) = get_opt_tag_value!(params, AttestationApplicationId)? else {
+            return Ok(None);
+        };
+        let (key_material, chars) = self.generate_key_material(params)?;
+        let mut spki_buf = Vec::<u8>::new();
+        let spki_der = {
+            let Some(spki) = key_material.subject_public_key_info(
+                &mut spki_buf,
+                &*self.imp.ec,
+                &*self.imp.rsa,
+                &*self.imp.mldsa,
+            )?
+            else {
+                // 对称密钥没有证书，本来就出不了链。
+                return Ok(None);
+            };
+            cert::asn1_der_encode(&spki)
+                .map_err(|e| der_err!(e, "failed to encode SubjectPublicKeyInfo"))?
+        };
+        let mut request = self.build_remote_attest_params(params, false)?;
+        request.subject_public_key = Some(spki_der.clone());
+        // 委派签发的语义与这条路无关：认证绑定的 key 不是 App 自带的证明密钥。
+        request.attestation_key = None;
+        let alias = new_remote_alias(&mut *self.imp.rng);
+        // 远端借用在发送期间才成立：`finish_keyblob_creation_with_chain` 要独占 &mut self。
+        let response = {
+            let Some(remote) = self.dev.remote.as_deref() else {
+                return Ok(None);
+            };
+            match remote.attest(&challenge, &app_id, &alias, None, &request) {
+                Ok(v) => v,
+                Err(e) => {
+                    // 远端明确拒绝不是错误：本地就是合法落点，别把建钥打死。
+                    log::warn!("cert-only attest failed ({e:?}); minting locally instead");
+                    return Ok(None);
+                }
+            }
+        };
+        let Some((chain, _born_on)) = response else {
+            return Ok(None);
+        };
+        if chain.is_empty() {
+            return Ok(None);
+        }
+        if !leaf_matches_public_key(&chain[0], &spki_der) {
+            // 回来的叶子不是这把钥匙：宁可本地重铸，也不能把对不上的证书发给应用。
+            log::warn!(
+                "cert-only attest returned a leaf for a different public key; minting locally"
+            );
+            return Ok(None);
+        }
+        let result = self.finish_keyblob_creation_with_chain(
+            params,
+            attestation_key,
+            chars,
+            key_material,
+            keyblob::SlotPurpose::KeyGeneration,
+            Some(&chain),
+        )?;
+        Ok(Some(result))
+    }
+
+    /// 组装要发给中继的出证上下文：请求参数 + 安全级别 + 设备 ID + module hash。
+    /// 常规远程出证和「只铸证」两条路都用它，保证两边的叶子标签一致。
+    fn build_remote_attest_params(
+        &mut self,
+        params: &[KeyParam],
+        synthetic_challenge: bool,
+    ) -> Result<device::RemoteAttestParams, Error> {
+        let mut remote_params = extract_remote_attest_params(params);
+        remote_params.synthetic_challenge = synthetic_challenge;
+        // Tag the relay-minted chain with the requesting security level so a
+        // STRONGBOX request is not misreported as TEE by the relay's default.
+        remote_params.security_level = Some(self.hw_info.security_level as i32);
+        // 设备 ID 证明：调用方要了就随请求带上本机那套值（`remote_attestation_ids`）。
+        if needs_attestation_ids(params) {
+            let ids = self
+                .get_attestation_ids()
+                .ok_or_else(|| km_err!(CannotAttestIds, "no attestation IDs provisioned"))?;
+            remote_params.attestation_ids = remote_attestation_ids(params, &ids)?;
+        }
+        // MODULE_HASH（tag 724）：本机路径经 `SetAdditionalAttestationInfo` 进来，
+        // 远程路径原样转发同一份摘要。
+        remote_params.module_hash =
+            self.additional_attestation_info
+                .iter()
+                .find_map(|param| match param {
+                    KeyParam::ModuleHash(hash) if !hash.is_empty() => Some(hash.clone()),
+                    _ => None,
+                });
+        log::info!(
+            "remote attest: forwarding module_hash={:?} (additional_attestation_info={} entries)",
+            remote_params.module_hash.as_deref().map(<[u8]>::len),
+            self.additional_attestation_info.len()
+        );
+        Ok(remote_params)
+    }
+
     fn prepare_remote_key_generation(
         &mut self,
         params: Vec<KeyParam>,
@@ -595,34 +766,9 @@ impl crate::KeyMintTa {
             Some(s) if !s.is_empty() => Some(s.clone()),
             _ => derived_serial,
         };
-        let mut remote_params = extract_remote_attest_params(&params);
-        remote_params.synthetic_challenge = synthetic_challenge;
+        let mut remote_params = self.build_remote_attest_params(&params, synthetic_challenge)?;
         // 显式委派：告诉 B「用这把已有的证明密钥签发子证书」。
         remote_params.attestation_key = remote_issuer;
-        // Tag the relay-minted chain with the requesting security level so a
-        // STRONGBOX request is not misreported as TEE by the relay's default.
-        remote_params.security_level = Some(self.hw_info.security_level as i32);
-        // 设备 ID 证明：调用方要了就随请求带上本机那套值（`remote_attestation_ids`）。
-        if needs_attestation_ids(&params) {
-            let ids = self
-                .get_attestation_ids()
-                .ok_or_else(|| km_err!(CannotAttestIds, "no attestation IDs provisioned"))?;
-            remote_params.attestation_ids = remote_attestation_ids(&params, &ids)?;
-        }
-        // MODULE_HASH（tag 724）：本机路径经 `SetAdditionalAttestationInfo` 进来，
-        // 远程路径原样转发同一份摘要。
-        remote_params.module_hash =
-            self.additional_attestation_info
-                .iter()
-                .find_map(|param| match param {
-                    KeyParam::ModuleHash(hash) if !hash.is_empty() => Some(hash.clone()),
-                    _ => None,
-                });
-        log::info!(
-            "remote attest: forwarding module_hash={:?} (additional_attestation_info={} entries)",
-            remote_params.module_hash.as_deref().map(<[u8]>::len),
-            self.additional_attestation_info.len()
-        );
 
         Ok(RemoteKeyGeneration {
             key_params: params,
@@ -862,6 +1008,30 @@ impl crate::KeyMintTa {
         key_material: KeyMaterial,
         purpose: keyblob::SlotPurpose,
     ) -> Result<KeyCreationResult, Error> {
+        self.finish_keyblob_creation_with_chain(
+            params,
+            attestation_key,
+            chars,
+            key_material,
+            purpose,
+            None,
+        )
+    }
+
+    /// Same, but with a ready-made certificate chain.
+    ///
+    /// `served_chain`（叶子在前）是服务端「只铸证」拿回来的那条：链原样进 keyblob，
+    /// 本机不再建叶子证书，也不碰本地 keybox —— 钥匙自己的私钥仍在本机，签名与
+    /// auth 校验都在本机做。
+    pub fn finish_keyblob_creation_with_chain(
+        &mut self,
+        params: &[KeyParam],
+        attestation_key: Option<AttestationKey>,
+        chars: Vec<KeyCharacteristics>,
+        key_material: KeyMaterial,
+        purpose: keyblob::SlotPurpose,
+        served_chain: Option<&[Vec<u8>]>,
+    ) -> Result<KeyCreationResult, Error> {
         let keyblob = keyblob::PlaintextKeyBlob {
             // Don't include any `SecurityLevel::Keystore` characteristics in the set that is bound
             // to the key.
@@ -874,7 +1044,14 @@ impl crate::KeyMintTa {
         };
         let attest_keyblob;
         let mut certificate_chain = Vec::new();
-        if let Some(spki) = keyblob.key_material.subject_public_key_info(
+        if let Some(chain) = served_chain {
+            // 现成的链（服务端只铸证）：逐张塞进去，本机不做任何签发。
+            for der in chain {
+                certificate_chain.try_push(keymint::Certificate {
+                    encoded_certificate: der.clone(),
+                })?;
+            }
+        } else if let Some(spki) = keyblob.key_material.subject_public_key_info(
             &mut Vec::<u8>::new(),
             &*self.imp.ec,
             &*self.imp.rsa,
@@ -1684,6 +1861,19 @@ fn remote_attestation_ids(
         out.try_push((tag, value.to_vec()))?;
     }
     Ok(out)
+}
+
+/// 回来的叶子证书是不是这把公钥。「只铸证」时用它兜住「服务端签的却是别人的钥匙」：
+/// 对不上就本地重铸，绝不把一张配不上私钥的证书发给应用。
+fn leaf_matches_public_key(leaf_der: &[u8], spki_der: &[u8]) -> bool {
+    let Ok(cert) = x509_cert::Certificate::from_der(leaf_der) else {
+        return false;
+    };
+    cert.tbs_certificate()
+        .subject_public_key_info()
+        .to_der()
+        .map(|der| der == spki_der)
+        .unwrap_or(false)
 }
 
 /// 此次 generateKey 是否要求「必须用户认证」的 key。

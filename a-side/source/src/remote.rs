@@ -980,6 +980,18 @@ impl RemoteRelay {
         // validated by the TA — the caller's declared values are never trusted.
         // Without these the relay-minted leaf carries no device properties at
         // all and self-check apps report `hardware.attestation.device_properties`.
+        // 只铸证：把本机的叶子公钥送上去，让中继用对应级别的身份 keybox 签一张
+        // 叶子证书就收工 —— 私钥、auth 校验、签名都留在本机。
+        if let Some(spki) = params
+            .subject_public_key
+            .as_deref()
+            .filter(|v| !v.is_empty())
+        {
+            ctx.insert(
+                "subject_public_key".to_string(),
+                Value::String(base64_encode(spki)),
+            );
+        }
         if !params.attestation_ids.is_empty() {
             ctx.insert(
                 "attestation_ids".to_string(),
@@ -1378,10 +1390,84 @@ pub fn fallback_local() -> bool {
     }
 }
 
+// ── 认证绑定 key 的落点策略 ────────────────────────────────────────────
+
+/// 中继 `/api/health/` 报的 `auth_bound` 缓存多久。这是运维在控制台改的策略，
+/// 分钟级足够新；每笔建钥都去问一次就太贵了。
+const AUTH_BOUND_TTL: Duration = Duration::from_secs(60);
+/// 拿不到策略（旧中继没这个字段 / 网络不通）时的退避：这段时间一律按本地走，
+/// 也就是改这一版之前的行为，不会因为问不到就把认证绑定的钥匙送去远程。
+const AUTH_BOUND_FAIL_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+struct AuthBoundCache {
+    at: Instant,
+    /// `None` = 上一次没问到。
+    route: Option<kmr_ta::device::AuthBoundRoute>,
+}
+
+static AUTH_BOUND_CACHE: Mutex<Option<AuthBoundCache>> = Mutex::new(None);
+
+/// 认证绑定（504/505）的 key 该在哪铸证。问中继，问不到就当本地。
+fn auth_bound_route() -> kmr_ta::device::AuthBoundRoute {
+    if !remote_enabled() {
+        return kmr_ta::device::AuthBoundRoute::Local;
+    }
+    let now = Instant::now();
+    if let Ok(guard) = AUTH_BOUND_CACHE.lock() {
+        if let Some(hit) = *guard {
+            let ttl = if hit.route.is_some() {
+                AUTH_BOUND_TTL
+            } else {
+                AUTH_BOUND_FAIL_TTL
+            };
+            if now.duration_since(hit.at) < ttl {
+                return hit.route.unwrap_or_default();
+            }
+        }
+    }
+    let route = fetch_auth_bound();
+    if let Ok(mut guard) = AUTH_BOUND_CACHE.lock() {
+        *guard = Some(AuthBoundCache { at: now, route });
+    }
+    if route.is_none() {
+        log::debug!("relay auth_bound policy unavailable; treating as local");
+    }
+    route.unwrap_or_default()
+}
+
+/// 读 `/api/health/` 里的 `auth_bound`（`server` / `device` / `local`）。
+fn fetch_auth_bound() -> Option<kmr_ta::device::AuthBoundRoute> {
+    let url = format!("{}/api/health/", RemoteRelay::base_url().ok()?);
+    let client = get_client().ok()?;
+    let headers = vec![("X-Relay-Token".to_string(), RemoteRelay::token().ok()?)];
+    let (status, body) = http_request_with(&client, "GET", &url, &headers, None).ok()?;
+    if !(200..300).contains(&status) {
+        log::debug!("relay health returned HTTP {status}");
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&body).ok()?;
+    let route = match v.get("auth_bound").and_then(Value::as_str)? {
+        "server" => kmr_ta::device::AuthBoundRoute::Server,
+        "device" => kmr_ta::device::AuthBoundRoute::Device,
+        "local" => kmr_ta::device::AuthBoundRoute::Local,
+        other => {
+            log::debug!("relay auth_bound policy {other:?} unknown; treating as local");
+            return None;
+        }
+    };
+    log::info!("relay auth_bound policy = {route:?}");
+    Some(route)
+}
+
 /// Adapts [`RemoteRelay`] to the TA's [`kmr_ta::device::RemoteBackend`] trait.
 pub struct RemoteRelayBackend;
 
 impl kmr_ta::device::RemoteBackend for RemoteRelayBackend {
+    fn auth_bound_route(&self) -> kmr_ta::device::AuthBoundRoute {
+        auth_bound_route()
+    }
+
     fn attest(
         &self,
         challenge: &[u8],
@@ -1434,6 +1520,12 @@ impl kmr_ta::device::RemoteBackend for RemoteRelayBackend {
                 // 换别的签发密钥。回 InvalidKeyBlob 让 keystore2 / 应用把这把
                 // 证明密钥作废重建，而不是笼统的 UnknownError 一直重试。
                 "issuer_missing" => kmr_common::km_err!(InvalidKeyBlob, "{msg}"),
+                // 认证绑定 key 的「只铸证」请求被策略挡下（物理模式默认就是这条）：
+                // 这不是错误，本地出证就是合法落点。
+                "chain_only_refused" => {
+                    log::info!("relay declined cert-only attestation ({msg}); minting locally");
+                    return Ok(None);
+                }
                 _ => kmr_common::km_err!(UnknownError, "{msg}"),
             });
         }

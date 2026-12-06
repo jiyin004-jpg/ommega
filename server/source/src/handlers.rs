@@ -394,6 +394,16 @@ async fn try_b_device_layer(
     Some(v)
 }
 
+/// 请求是不是「只铸证」：调用方在 `device_attest_context.subject_public_key` 里
+/// 自带叶子公钥，私钥留在 A 端。
+fn chain_only_requested(body: &Value) -> bool {
+    body.get("device_attest_context")
+        .and_then(|c| c.get("subject_public_key"))
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
 /// Whether the A-side request explicitly asked for StrongBox (security_level=2).
 fn is_strongbox_request(body: &Value) -> bool {
     body.get("device_attest_context")
@@ -948,6 +958,61 @@ async fn run_a_side_task(
 
     let connected = state.store.get_connected_devices().await;
     let any_b_online = !connected.is_empty();
+    let serverbox_mode = state.fulfill.is_enabled();
+
+    // 认证绑定 key 的「只铸证」请求（私钥在 A 端）：B 端那一层做不到 —— 它要么自己
+    // 生成钥匙、要么拿不到 A 的 auth token —— 所以这条路只走服务端 keybox 层。
+    // 走不走由策略决定（默认：服务端密钥模式 → 服务端；物理模式 → 打回本地）。
+    if task_type == "attest" && chain_only_requested(body) {
+        let decision = crate::attest_policy::effective_auth_bound(serverbox_mode);
+        let mode = if serverbox_mode {
+            "server_keybox"
+        } else {
+            "physical"
+        };
+        if decision != crate::attest_policy::AuthBound::Server {
+            tracing::info!(
+                "run_a_side_task: cert-only attest refused (auth_bound={} mode={mode})",
+                decision.as_str()
+            );
+            return Json(json!({
+                "error": "auth-bound key: cert-only attestation is disabled by policy",
+                "relay_error_kind": "chain_only_refused",
+                "auth_bound": decision.as_str(),
+                "mode": mode,
+            }))
+            .into_response();
+        }
+        let served = run_layer_keybox(state, task_type, body, &device_id, false).await;
+        let usable = served
+            .as_ref()
+            .is_some_and(|v| v.get("error").is_none() && !attest_chain_empty(task_type, v));
+        if !usable {
+            let reason = served
+                .as_ref()
+                .map(|v| layer_failure_msg(task_type, "keybox", v))
+                .unwrap_or_else(|| "server keybox layer unavailable".to_string());
+            tracing::warn!(
+                "run_a_side_task: cert-only attest not minted by the server ({reason}); A side will mint locally"
+            );
+            return Json(json!({
+                "error": reason,
+                "relay_error_kind": "chain_only_refused",
+                "auth_bound": decision.as_str(),
+                "mode": mode,
+            }))
+            .into_response();
+        }
+        let mut v = served.unwrap_or(Value::Null);
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("mode".to_string(), Value::from(mode));
+            obj.insert("auth_bound".to_string(), Value::from(decision.as_str()));
+        }
+        tracing::info!(
+            "run_a_side_task: cert-only attest minted by the server keybox (device={device_id} mode={mode})"
+        );
+        return Json(v).into_response();
+    }
 
     // Smart (middle) mode: StrongBox attestations come from the strongest honest
     // source (real B StrongBox -> stored keybox -> A-side local keybox). A
@@ -1203,9 +1268,12 @@ pub async fn health(State(state): State<AppState>) -> Response {
             })
         })
         .collect();
+    let serverbox = state.fulfill.is_enabled();
     Json(json!({
         "status": "ok",
-        "mode": if state.fulfill.is_enabled() { "server_keybox" } else { "physical" },
+        "mode": if serverbox { "server_keybox" } else { "physical" },
+        // 认证绑定 key（504/505）该走哪条路：A 端按它决定本地 / 真机 / 服务端铸证。
+        "auth_bound": crate::attest_policy::effective_auth_bound(serverbox).as_str(),
         "tasks": {
             "pending": counts.pending,
             "assigned": counts.assigned,
