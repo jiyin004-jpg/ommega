@@ -163,9 +163,10 @@
       --tab-gap:3px;--tab-inset:4px;
       display:flex;gap:var(--tab-gap);padding:var(--tab-inset);border:1px solid var(--nav-line);border-radius:var(--radius-pill);
       background:var(--nav-bg);box-shadow:var(--nav-shadow);touch-action:none;user-select:none}
+  /* 底部导航不再做背景模糊：它盖在分页轨道上，滑动时每帧都要重算一次模糊，
+     低端机上就是左右滑发涩的主因。用不透明底色替代，观感差别很小。 */
   @supports ((backdrop-filter:blur(9px)) or (-webkit-backdrop-filter:blur(9px))){
-    .tabs{background:var(--nav-glass);
-      -webkit-backdrop-filter:var(--nav-filter);backdrop-filter:var(--nav-filter)}
+    .tabs{background:var(--nav-bg)}
   }
   .tab-pill{position:absolute;left:var(--tab-inset);top:var(--tab-inset);bottom:var(--tab-inset);border-radius:var(--radius-pill);
       width:calc((100% - 2 * (var(--tab-inset) + var(--tab-gap))) / 3);
@@ -183,7 +184,7 @@
   .tab.on{color:var(--nav-active-ink)}
   /* 分页 */
   .pages{flex:1;position:relative;overflow:hidden;overflow:clip;min-width:0;touch-action:pan-y}
-  .page-track{position:absolute;inset:0;display:flex;transform:translate3d(0,0,0)}
+  .page-track{position:absolute;inset:0;display:flex;transform:translate3d(0,0,0);will-change:transform}
   .page{position:relative;flex:0 0 100%;min-width:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior-y:contain;
       padding:0 var(--gutter) calc(var(--nav-space) + 12px);
       scroll-padding:var(--safe-top) 0 var(--nav-space);scrollbar-width:thin;scrollbar-color:var(--scroll-thumb) transparent;
@@ -379,8 +380,9 @@
   .rkp-item .acts .danger{color:var(--bad)}
   .tool-status{color:var(--dim);font-size:13px}
   .pif-device-actions{display:flex;justify-content:flex-end;margin:0 0 8px}
-  /* Zygisk 未运行时：这一页其余设置模糊且点不动（开关状态仍按真实配置显示） */
-  #settings-pif.zygisk-off > .card:not(#zygisk-card){filter:blur(3px);pointer-events:none;user-select:none}
+  /* Zygisk 未运行时：这一页其余设置变淡且点不动。
+     不用 filter:blur() —— 模糊要在每次分页滑动时重新栅格化，低端机上就是明显的掉帧。 */
+  #settings-pif.zygisk-off > .card:not(#zygisk-card){opacity:.45;pointer-events:none;user-select:none}
   #settings-pif.zygisk-off #zygisk-hint{display:block}
   .kv{display:flex;gap:10px;font-size:13px;padding:6px 0;border-top:1px solid var(--line)}
   .kv:first-of-type{border-top:0}
@@ -413,7 +415,7 @@
       background:linear-gradient(to bottom,transparent,var(--apps-edge-tint) 28%,transparent)}
   .apps-scrolled .apps-heading::after{opacity:1}
   @supports ((backdrop-filter:blur(7px)) or (-webkit-backdrop-filter:blur(7px))){
-    .apps-heading::after{-webkit-backdrop-filter:blur(7px);backdrop-filter:blur(7px);
+    .apps-heading::after{
       -webkit-mask-image:linear-gradient(to bottom,transparent,#000 20%,#000 38%,transparent);
       mask-image:linear-gradient(to bottom,transparent,#000 20%,#000 38%,transparent)}
   }
@@ -2134,9 +2136,6 @@ function wireTabs(){
   }
 
   function selectTab(index, speed){
-    if (index === 1 && typeof loadApps === "function" && !appRows.length) {
-      loadApps().catch(function(){});
-    }
     var openingSettings = index === 2 && activeTab !== 2;
     resetDrag();
     selectPage(index, true, speed);
@@ -4596,7 +4595,8 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
        不需要额外重算窗口。 */
     refreshOverview().catch(function(){});
     refreshAttk().catch(function(){});
-    /* 应用列表（几百个包 + 图标）不在首屏加载，等第一次打开作用域那页再拉。 */
+    /* 应用列表（几百个包 + 图标）延后一拍再拉：首屏先出，列表随后补上。 */
+    setTimeout(function(){ loadApps().catch(function(){}); }, 300);
     /* PIF / Zygisk 开关先用上次的状态摆好，再等 CLI 校正。 */
     var cachedPif = readPifCache();
     if (cachedPif) paintPifState(cachedPif, false);
