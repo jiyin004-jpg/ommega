@@ -1604,10 +1604,19 @@ fn attestation_patchlevels_from_state() -> Option<(u32, u32, u32)> {
         let month: u32 = parts.next()?.parse().ok()?;
         (1..=12).contains(&month).then_some(year * 100 + month)
     }
+    fn yyyymmdd(date: &str) -> Option<u32> {
+        let mut parts = date.trim().split('-');
+        let year: u32 = parts.next()?.parse().ok()?;
+        let month: u32 = parts.next()?.parse().ok()?;
+        let day: u32 = parts.next()?.parse().ok()?;
+        ((1..=12).contains(&month) && (1..=31).contains(&day))
+            .then_some(year * 10000 + month * 100 + day)
+    }
+    // AOSP 的形状：os 是 YYYYMM，vendor / boot 是 YYYYMMDD（跟 remote::pif_patch_levels 一致）。
     Some((
         yyyymm(levels.os.as_deref()?)?,
-        yyyymm(levels.vendor.as_deref()?)?,
-        yyyymm(levels.boot.as_deref()?)?,
+        yyyymmdd(levels.vendor.as_deref()?)?,
+        yyyymmdd(levels.boot.as_deref()?)?,
     ))
 }
 
