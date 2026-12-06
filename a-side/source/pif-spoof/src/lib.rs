@@ -155,6 +155,16 @@ impl ZygiskModule for PifSpoofModule {
         let data_dir = read_java_string(&mut env, args.app_data_dir);
         let pif_target = target_process(process.as_deref(), data_dir.as_deref());
         let cert_target = resource_cert_target(process.as_deref(), data_dir.as_deref());
+        // app 进程的 `Build.VERSION.SECURITY_PATCH` 是 zygote 开机时固化的，运行时
+        // 改 ro 属性它不会跟着变。每个 app 进程都按当前属性改一次堆，这样面板切
+        // PIF 之后新起的进程立刻读得到新值（GMS 那种目标进程随后还会按 profile 覆盖）。
+        if is_app_uid(*args.uid) {
+            match sync_security_patch(&mut env) {
+                Ok(true) => log_android("security patch synced to the live property"),
+                Ok(false) => {}
+                Err(error) => log_android(&format!("security patch sync skipped: {error}")),
+            }
+        }
         if pif_target.is_none() && cert_target.is_none() {
             api.set_option(ZygiskOption::DlCloseModuleLibrary);
             return;
@@ -1949,6 +1959,63 @@ fn apply_build_fields(
     Ok(())
 }
 
+/// 是不是普通 app 进程（uid >= 10000）；system/zygote 那类不碰。
+fn is_app_uid(uid: i32) -> bool {
+    uid >= 10000
+}
+
+/// 把进程里的 `android.os.Build$VERSION.SECURITY_PATCH` 改成当前
+/// `ro.build.version.security_patch` 的值。zygote 在开机时就把这个静态字段定了，
+/// 子进程继承的是开机那份；运行时改属性只有 exec 出来的进程看得见，所以要在每个
+/// app 进程里按现在的属性改一次堆。
+fn sync_security_patch(env: &mut JNIEnv<'_>) -> Result<bool, String> {
+    let Some(value) = live_property(c"ro.build.version.security_patch") else {
+        return Ok(false);
+    };
+    let version = env
+        .find_class("android/os/Build$VERSION")
+        .map_err(|error| format!("cannot find android.os.Build$VERSION: {error}"))?;
+    let current: String = match env
+        .get_static_field(&version, "SECURITY_PATCH", "Ljava/lang/String;")
+        .ok()
+        .and_then(|value| value.l().ok())
+    {
+        Some(value) => {
+            let text = JString::from(value);
+            env.get_string(&text).map(Into::into).unwrap_or_default()
+        }
+        None => String::new(),
+    };
+    if current == value {
+        return Ok(false);
+    }
+    let patched = env
+        .new_string(&value)
+        .map_err(|error| format!("cannot build the security patch string: {error}"))?;
+    let object = JObject::from(patched);
+    env.set_static_field(
+        &version,
+        (&version, "SECURITY_PATCH", "Ljava/lang/String;"),
+        JValue::Object(&object),
+    )
+    .map_err(|error| format!("cannot set SECURITY_PATCH: {error}"))?;
+    let _ = env.delete_local_ref(object);
+    Ok(true)
+}
+
+/// 读一次实时属性（走 bionic 的属性区，读到的就是当前值）。
+fn live_property(name: &CStr) -> Option<String> {
+    let mut buffer = [0 as libc::c_char; PROPERTY_VALUE_MAX];
+    let length = unsafe { __system_property_get(name.as_ptr(), buffer.as_mut_ptr()) };
+    if length <= 0 {
+        return None;
+    }
+    let bytes: Vec<u8> = buffer[..length as usize].iter().map(|c| *c as u8).collect();
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
 fn log_android(message: &str) {
     let tag = c"Ommega-PIF";
     let Ok(message) = std::ffi::CString::new(message) else {
@@ -1970,6 +2037,11 @@ unsafe extern "C" {
 
 zygisk_api::register_module!(PifSpoofModule);
 zygisk_api::register_companion!(companion);
+
+unsafe extern "C" {
+    /// bionic 的属性读取入口（`__system_property_get`）。
+    fn __system_property_get(name: *const libc::c_char, value: *mut libc::c_char) -> libc::c_int;
+}
 
 #[cfg(test)]
 mod tests {
