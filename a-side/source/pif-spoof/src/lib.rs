@@ -37,8 +37,6 @@ const GMS_PROCESS: &str = "com.google.android.gms.unstable";
 const GMS_PACKAGE: &str = "com.google.android.gms";
 const VENDING_PROCESS: &str = "com.android.vending";
 const VENDING_PACKAGE: &str = "com.android.vending";
-/// 受信根证书数组的作用范围：GMS 整包、Play 商店、我们自己的测试包。
-const RES_CERT_PACKAGES: [&str; 3] = [GMS_PACKAGE, VENDING_PACKAGE, "dev.ommega.resprobe"];
 /// 设备上真正在用的 keybox（面板/服务端换过 keybox 就是这一份），companion 以
 /// root 身份读它；模块目录里那两个只是随包的模板。
 const KEYBOX_DIR: &str = "/data/misc/keystore/ommega";
@@ -163,7 +161,6 @@ impl ZygiskModule for PifSpoofModule {
         let process = read_java_string(&mut env, args.nice_name);
         let data_dir = read_java_string(&mut env, args.app_data_dir);
         let pif_target = target_process(process.as_deref(), data_dir.as_deref());
-        let cert_target = in_res_cert_packages(process.as_deref(), data_dir.as_deref());
         // app 进程的 `Build.VERSION.SECURITY_PATCH` 是 zygote 开机时固化的，运行时
         // 改 ro 属性它不会跟着变。每个 app 进程都按当前属性改一次堆，这样面板切
         // PIF 之后新起的进程立刻读得到新值（GMS 那种目标进程随后还会按 profile 覆盖）。
@@ -175,11 +172,11 @@ impl ZygiskModule for PifSpoofModule {
                 Err(error) => log_android(&format!("security patch sync skipped: {error}")),
             }
         }
-        // 受信根证书数组：只给 GMS 整包 / Play 商店 / 测试包，普通 app 不加载我们的
-        // 载荷（maps 里能看到 .so 路径，范围越大越容易暴露）。
-        // 装过 hook 的进程不能卸载荷，否则 ArtMethod 里的 data_ 会指向野地址。
+        // 受信根证书数组：范围是所有普通 app 进程，GMS / Play 商店 / 测试包只是其中
+        // 最常用的几个。装过 hook 的进程不能卸载荷，否则 ArtMethod 里的 data_ 会指向
+        // 野地址（所以这里装完就不 DlClose）。
         let mut hook_installed = false;
-        if cert_target && flags.roots_array {
+        if flags.roots_array {
             hook_installed = install_attestation_roots(&mut api, &mut env);
         }
 
@@ -1637,29 +1634,6 @@ fn target_process(process: Option<&str>, data_dir: Option<&str>) -> Option<PifTa
         },
     };
     valid_directory.then_some(target)
-}
-
-/// 进程是否属于这三个包之一（数据目录也得对得上，别被同名进程骗）。
-fn in_res_cert_packages(process: Option<&str>, data_dir: Option<&str>) -> bool {
-    let Some(process) = process else {
-        return false;
-    };
-    RES_CERT_PACKAGES.iter().any(|package| {
-        process_in_package(process, package)
-            && match data_dir {
-                None | Some("") => true,
-                Some(path) => is_package_data_dir(path, package),
-            }
-    })
-}
-
-/// GMS 这类包下面还有 `com.google.android.gms.unstable` 这种点分子进程，`:` 和 `.`
-/// 开头的后缀都算同一个包。
-fn process_in_package(process: &str, package: &str) -> bool {
-    process.strip_prefix(package).is_some_and(|suffix| {
-        suffix.is_empty()
-            || (suffix.len() > 1 && (suffix.starts_with(':') || suffix.starts_with('.')))
-    })
 }
 
 fn process_name_matches(process: &str, base: &str) -> bool {
