@@ -871,6 +871,8 @@
         <div class="card" id="zygisk-card">
           <h2 data-i18n="zygisk.title"></h2>
           <div class="kv"><span data-i18n="zygisk.state"></span><span id="zygisk-state">-</span></div>
+          <div class="kv"><span data-i18n="zygisk.loader"></span><span id="zygisk-loader">-</span></div>
+          <p class="hint" data-i18n="zygisk.loader.hint"></p>
           <div class="row"><div class="name"><b id="zygisk-sync-label" data-i18n="zygisk.sync"></b><small data-i18n="zygisk.sync.hint"></small></div>
             <button type="button" class="sw" id="zygisk-sync" role="switch" aria-labelledby="zygisk-sync-label" aria-checked="true"></button></div>
           <div class="row"><div class="name"><b id="zygisk-roots-label" data-i18n="zygisk.roots"></b><small data-i18n="zygisk.roots.hint"></small></div>
@@ -1066,6 +1068,8 @@ var LANG = "zh-CN";
       "tab.pif": "Zygisk",
       "zygisk.title": "Zygisk",
       "zygisk.state": "运行状态",
+      "zygisk.loader": "加载方式",
+      "zygisk.loader.hint": "Zygisk Next 自己的链接器与内存映射设置，我们只读不改；anonymous 时模块 so 不会在进程的 maps 里露出路径",
       "zygisk.sync": "补丁动态同步",
       "zygisk.sync.hint": "app 进程起来时把 Build 里的补丁级别对齐当前系统属性。zygote 会缓存开机值，关了就会出现「证书是新值、app 还是旧值」，检测器判篡改",
       "zygisk.off": "Zygisk 未运行",
@@ -1112,6 +1116,8 @@ var LANG = "zh-CN";
       "tab.pif": "Zygisk",
       "zygisk.title": "Zygisk",
       "zygisk.state": "Status",
+      "zygisk.loader": "Loader",
+      "zygisk.loader.hint": "Zygisk Next's own linker and memory setting; we only read it. With anonymous the module .so leaves no path in a process's maps",
       "zygisk.sync": "Live patch sync",
       "zygisk.sync.hint": "Aligns the patch level inside Build with the current system property when an app process starts. Zygote caches the boot value, so turning this off makes certificates and what apps read drift apart",
       "zygisk.off": "Zygisk is not running",
@@ -3087,7 +3093,9 @@ async function refreshStatus(){
     + " echo '---'; pidof keystore2 2>/dev/null;"
     + " echo '---'; pidof adbrd 2>/dev/null;"
     + " echo '---'; pidof zn-daemon 2>/dev/null;"
-    + " echo '---'; cat " + MOD + "/zygisk.conf 2>/dev/null");
+    + " echo '---'; cat " + MOD + "/zygisk.conf 2>/dev/null;"
+    + " echo '---'; cat /data/adb/zygisksu/linker 2>/dev/null;"
+    + " echo '---'; cat /data/adb/zygisksu/memory_type 2>/dev/null");
   var p = r.stdout.split("---");
   function first(s){ s = (s || "").trim(); return s ? s.split(/\s+/)[0] : ""; }
   var kmPid = first(p[0]);
@@ -3103,6 +3111,10 @@ async function refreshStatus(){
   var conf = p[4] || "";
   zygiskSync = !/^\s*patch_sync\s*=\s*0\s*$/im.test(conf);
   zygiskRoots = !/^\s*roots_array\s*=\s*0\s*$/im.test(conf);
+  var loader = (p[5] || "").trim() === "1" ? "builtin" : "system";
+  var memory = (p[6] || "").trim() === "1" ? "anonymous" : "default";
+  var loaderText = document.getElementById("zygisk-loader");
+  if (loaderText) loaderText.textContent = "linker " + loader + " · memory " + memory;
   paintZygisk();
   paintSoter();
 }

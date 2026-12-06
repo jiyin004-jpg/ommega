@@ -57,13 +57,28 @@ fn flag_enabled(name: &str) -> bool {
     })
 }
 
+/// Zygisk Next 自己的加载配置：链接器与内存映射方式。这两项归 Zygisk 管，我们只读、
+/// 只显示，不去改它。
+fn zygisk_setting(path: &str, on: &str, off: &str) -> String {
+    match fs::read_to_string(path) {
+        Ok(text) if text.trim() == "1" => on.to_string(),
+        Ok(text) if !text.trim().is_empty() => off.to_string(),
+        _ => "default".to_string(),
+    }
+}
+
 pub fn state_json() -> Result<String> {
     let flags = FLAGS
         .iter()
         .map(|name| format!("\"{name}\":{}", flag_enabled(name)))
         .collect::<Vec<_>>()
         .join(",");
-    Ok(format!("{{\"running\":{},{flags}}}", zygisk_running()))
+    let linker = zygisk_setting("/data/adb/zygisksu/linker", "builtin", "system");
+    let memory = zygisk_setting("/data/adb/zygisksu/memory_type", "anonymous", "default");
+    Ok(format!(
+        "{{\"running\":{},\"linker\":\"{linker}\",\"memory\":\"{memory}\",{flags}}}",
+        zygisk_running()
+    ))
 }
 
 /// 改一个开关，整份文件按 `FLAGS` 顺序重写（原子替换，权限 0644）。

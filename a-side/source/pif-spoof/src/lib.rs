@@ -2130,24 +2130,9 @@ fn live_property(name: &CStr) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn log_android(message: &str) {
-    let tag = c"Ommega-PIF";
-    let Ok(message) = std::ffi::CString::new(message) else {
-        return;
-    };
-    unsafe {
-        __android_log_write(4, tag.as_ptr(), message.as_ptr());
-    }
-}
-
-#[link(name = "log")]
-unsafe extern "C" {
-    fn __android_log_write(
-        priority: i32,
-        tag: *const libc::c_char,
-        text: *const libc::c_char,
-    ) -> i32;
-}
+/// 载荷在 app 进程里不留任何日志：logcat 是能被别人读到的地方，写一行就等于
+/// 交代我们注进来了。排查靠 daemon 自己的日志文件和面板状态。
+fn log_android(_message: &str) {}
 
 zygisk_api::register_module!(PifSpoofModule);
 zygisk_api::register_companion!(companion);
