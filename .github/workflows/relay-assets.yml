@@ -34,7 +34,7 @@ jobs:
   fetch:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 抓官方吊销名单
         run: |
