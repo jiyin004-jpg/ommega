@@ -379,6 +379,9 @@
   .rkp-item .acts .danger{color:var(--bad)}
   .tool-status{color:var(--dim);font-size:13px}
   .pif-device-actions{display:flex;justify-content:flex-end;margin:0 0 8px}
+  /* Zygisk 未运行时：这一页其余设置模糊且点不动（开关状态仍按真实配置显示） */
+  #settings-pif.zygisk-off > .card:not(#zygisk-card){filter:blur(3px);pointer-events:none;user-select:none}
+  #settings-pif.zygisk-off #zygisk-hint{display:block}
   .kv{display:flex;gap:10px;font-size:13px;padding:6px 0;border-top:1px solid var(--line)}
   .kv:first-of-type{border-top:0}
   .kv span:first-child{color:var(--dim);flex:0 0 104px}
@@ -684,6 +687,7 @@
         <div class="runtime-card"><b>keystore2</b><div class="runtime-state"><i class="dot" id="dot-keystore"></i><span id="st-keystore" data-i18n="status.unknown"></span></div></div>
         <div class="runtime-card"><b>adbr</b><div class="runtime-state"><i class="dot" id="dot-adbr"></i><span id="st-adbr" data-i18n="status.unknown"></span></div></div>
         <div class="runtime-card"><b>SOTER</b><div class="runtime-state"><i class="dot" id="dot-soter"></i><span id="st-soter" data-i18n="status.unknown"></span></div></div>
+        <div class="runtime-card"><b>Zygisk</b><div class="runtime-state"><i class="dot" id="dot-zygisk"></i><span id="st-zygisk" data-i18n="status.unknown"></span></div></div>
       </div>
     </div>
   </section>
@@ -864,6 +868,15 @@
       </div>
 
       <div id="settings-pif" data-settings-pane hidden>
+        <div class="card" id="zygisk-card">
+          <h2 data-i18n="zygisk.title"></h2>
+          <div class="kv"><span data-i18n="zygisk.state"></span><span id="zygisk-state">-</span></div>
+          <div class="row"><div class="name"><b id="zygisk-sync-label" data-i18n="zygisk.sync"></b><small data-i18n="zygisk.sync.hint"></small></div>
+            <button type="button" class="sw" id="zygisk-sync" role="switch" aria-labelledby="zygisk-sync-label" aria-checked="true"></button></div>
+          <div class="row"><div class="name"><b id="zygisk-roots-label" data-i18n="zygisk.roots"></b><small data-i18n="zygisk.roots.hint"></small></div>
+            <button type="button" class="sw" id="zygisk-roots" role="switch" aria-labelledby="zygisk-roots-label" aria-checked="true"></button></div>
+          <p class="hint" id="zygisk-hint" data-i18n="zygisk.off.hint" hidden></p>
+        </div>
         <div class="card">
           <h2 data-i18n="pif.title"></h2>
           <div class="row"><div class="name"><b id="pif-enable-label" data-i18n="pif.enable"></b><small data-i18n="pif.zygisk"></small></div>
@@ -1050,7 +1063,19 @@ var LANG = "zh-CN";
 (function(){
   var extra = {
     "zh-CN": {
-      "tab.pif": "PIF",
+      "tab.pif": "Zygisk",
+      "zygisk.title": "Zygisk",
+      "zygisk.state": "运行状态",
+      "zygisk.sync": "补丁动态同步",
+      "zygisk.sync.hint": "app 进程起来时把 Build 里的补丁级别对齐当前系统属性。zygote 会缓存开机值，关了就会出现「证书是新值、app 还是旧值」，检测器判篡改",
+      "zygisk.off": "Zygisk 未运行",
+      "zygisk.off.hint": "这一页要 Zygisk Next 在运行才生效；未运行时下面的 PIF 设置不可用，也不会往任何进程里注入",
+      "zygisk.roots": "受信根证书数组",
+      "zygisk.roots.hint": "GMS、Play 商店和测试包读 vendor_required_attestation_certificates 时，把我们当前发出的证书链接上去",
+      "zygisk.rootsOn": "受信根证书数组已开启",
+      "zygisk.rootsOff": "受信根证书数组已关闭",
+      "zygisk.syncOn": "补丁动态同步已开启",
+      "zygisk.syncOff": "补丁动态同步已关闭",
       "pif.title": "内置 PIF（Play Integrity Fix）",
       "pif.enable": "启用 PIF", "pif.current": "当前配置",
       "pif.state": "当前状态", "pif.model": "机型", "pif.fingerprint": "指纹",
@@ -1084,7 +1109,19 @@ var LANG = "zh-CN";
       "rkp.busy": "正在签发…", "rkp.fail": "RKP 操作失败：{msg}"
     },
     "en": {
-      "tab.pif": "PIF",
+      "tab.pif": "Zygisk",
+      "zygisk.title": "Zygisk",
+      "zygisk.state": "Status",
+      "zygisk.sync": "Live patch sync",
+      "zygisk.sync.hint": "Aligns the patch level inside Build with the current system property when an app process starts. Zygote caches the boot value, so turning this off makes certificates and what apps read drift apart",
+      "zygisk.off": "Zygisk is not running",
+      "zygisk.off.hint": "This page needs Zygisk Next running; until then the PIF settings below stay disabled and nothing is injected",
+      "zygisk.roots": "Trusted root array",
+      "zygisk.roots.hint": "Appends the certificate chain we currently issue when GMS, the Play Store or the test app reads vendor_required_attestation_certificates",
+      "zygisk.rootsOn": "Trusted root array enabled",
+      "zygisk.rootsOff": "Trusted root array disabled",
+      "zygisk.syncOn": "Live patch sync enabled",
+      "zygisk.syncOff": "Live patch sync disabled",
       "pif.title": "Built-in PIF (Play Integrity Fix)",
       "pif.enable": "Enable PIF", "pif.current": "Current configuration",
       "pif.state": "State", "pif.model": "Model", "pif.fingerprint": "Fingerprint",
@@ -3046,7 +3083,11 @@ async function refreshStatus(){
   /* keymint 现在跑在 memfd 里、进程名换成了系统 HAL 的名字，`pidof keymint`
      再也找不到了。改读守护自己写的 pidfile（内容是 `pid starttime`），
      活着就算运行中 —— 这也是模块内部判断死活的口径。 */
-  var r = await exec("awk 'NR==1{print $1}' /data/adb/ommega/run/keymint-daemon.pid 2>/dev/null; echo '---'; pidof keystore2 2>/dev/null; echo '---'; pidof adbrd 2>/dev/null");
+  var r = await exec("awk 'NR==1{print $1}' /data/adb/ommega/run/keymint-daemon.pid 2>/dev/null;"
+    + " echo '---'; pidof keystore2 2>/dev/null;"
+    + " echo '---'; pidof adbrd 2>/dev/null;"
+    + " echo '---'; pidof zn-daemon 2>/dev/null;"
+    + " echo '---'; cat " + MOD + "/zygisk.conf 2>/dev/null");
   var p = r.stdout.split("---");
   function first(s){ s = (s || "").trim(); return s ? s.split(/\s+/)[0] : ""; }
   var kmPid = first(p[0]);
@@ -3058,7 +3099,59 @@ async function refreshStatus(){
     document.getElementById("dot-" + pair[0]).className = "dot " + (on ? "on" : "off");
     setT(document.getElementById("st-" + pair[0]), on ? "status.running" : "status.stopped");
   });
+  zygiskRunning = !!first(p[3]);
+  var conf = p[4] || "";
+  zygiskSync = !/^\s*patch_sync\s*=\s*0\s*$/im.test(conf);
+  zygiskRoots = !/^\s*roots_array\s*=\s*0\s*$/im.test(conf);
+  paintZygisk();
   paintSoter();
+}
+
+/* ---------------- Zygisk：运行状态 + 补丁动态同步 ----------------
+   zygisk 没在跑时，这一页的 PIF 设置一律不可用（CSU 里加 .zygisk-off 让它们模糊），
+   免得用户在一套不会生效的开关上折腾。同步开关默认开，只有 zygisk 在跑时才可改。 */
+var zygiskRunning = false;
+var zygiskSync = true;
+var zygiskRoots = true;
+var zygiskBusy = false;
+function paintZygisk(){
+  var dot = document.getElementById("dot-zygisk");
+  if (dot) dot.className = "dot " + (zygiskRunning ? "on" : "off");
+  var overview = document.getElementById("st-zygisk");
+  if (overview) setT(overview, zygiskRunning ? "status.running" : "status.stopped");
+  var state = document.getElementById("zygisk-state");
+  if (state) setT(state, zygiskRunning ? "status.running" : "zygisk.off");
+  var pane = document.getElementById("settings-pif");
+  if (pane) pane.classList.toggle("zygisk-off", !zygiskRunning);
+  paintZygiskSwitch("zygisk-sync", zygiskSync);
+  paintZygiskSwitch("zygisk-roots", zygiskRoots);
+}
+function paintZygiskSwitch(id, on){
+  var sw = document.getElementById(id);
+  if (!sw) return;
+  sw.setAttribute("aria-checked", String(on));
+  sw.disabled = !zygiskRunning || zygiskBusy;
+}
+/* 两个开关共用一套点击逻辑：只有 zygisk 在跑时才可改，改完回读一遍真实值。 */
+function bindZygiskFlag(id, name, get, set, toastOn, toastOff){
+  var sw = document.getElementById(id);
+  if (!sw) return;
+  sw.onclick = function(){
+    if (!zygiskRunning || zygiskBusy) return;
+    var next = !get();
+    zygiskBusy = true;
+    paintZygisk();
+    runCli(["--webui-set-zygisk-flag", name, next ? "1" : "0"]).then(function(r){
+      var st = cliValue(r) || {};
+      set(st[name] !== false);
+      toast(t(get() ? toastOn : toastOff));
+    }).catch(function(e){
+      toast(t("toast.saveFail", {msg: e.message}), true);
+    }).then(function(){
+      zygiskBusy = false;
+      paintZygisk();
+    });
+  };
 }
 function paintSoter(){
   var cls, key;
@@ -3375,7 +3468,8 @@ function restorePifDraft(){
     sel.selectedIndex = sel.options.length ? 0 : -1;
   }
   Object.keys(PIF_FIELDS).forEach(function(key){
-    var enabled = on ? !!pifState[PIF_FIELDS[key]] : key !== "pif_vending";
+    /* 没启用时也把三个子开关摆成默认开：启用了就是这套默认值。day01 单独一个开关，默认关。 */
+    var enabled = on ? !!pifState[PIF_FIELDS[key]] : true;
     pifSwitch(key).setAttribute("aria-checked", String(enabled));
   });
   var day01 = document.getElementById("pif-day01");
@@ -4365,6 +4459,14 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
         this.setAttribute("aria-checked", String(!pifSwitchOn("pif_enable")));
         editPifDraft();
       };
+      bindZygiskFlag("zygisk-sync", "patch_sync",
+        function(){ return zygiskSync; },
+        function(v){ zygiskSync = v; },
+        "zygisk.syncOn", "zygisk.syncOff");
+      bindZygiskFlag("zygisk-roots", "roots_array",
+        function(){ return zygiskRoots; },
+        function(v){ zygiskRoots = v; },
+        "zygisk.rootsOn", "zygisk.rootsOff");
       document.getElementById("pif-day01").onclick = function(){
         this.setAttribute("aria-checked", this.getAttribute("aria-checked") === "true" ? "false" : "true");
         editPifDraft();

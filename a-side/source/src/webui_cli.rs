@@ -7,7 +7,7 @@
 
 use anyhow::{bail, Result};
 
-use crate::{local_rkp, local_rkp_artifacts, pif_spoof};
+use crate::{local_rkp, local_rkp_artifacts, pif_spoof, zygisk};
 
 pub fn try_run() -> Option<i32> {
     let mut args = std::env::args().skip(1);
@@ -26,6 +26,8 @@ pub fn try_run() -> Option<i32> {
         "--webui-disable-pif-fingerprint" => {
             no_args(&mut args).and_then(|()| pif_spoof::disable_fingerprint())
         }
+        "--webui-zygisk-state" => no_args(&mut args).and_then(|()| zygisk::state_json()),
+        "--webui-set-zygisk-flag" => set_zygisk_flag(&mut args),
         "--webui-rkp-status" => no_args(&mut args).and_then(|()| local_rkp::status()),
         "--webui-rkp-issue" => issue_rkp(&mut args),
         "--webui-rkp-list" => no_args(&mut args).and_then(|()| local_rkp_artifacts::list_json()),
@@ -61,6 +63,23 @@ fn no_args(args: &mut impl Iterator<Item = String>) -> Result<()> {
         bail!("this command does not accept arguments");
     }
     Ok(())
+}
+
+fn set_zygisk_flag(args: &mut impl Iterator<Item = String>) -> Result<String> {
+    require_root()?;
+    let name = args
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("usage: --webui-set-zygisk-flag <name> <0|1>"))?;
+    let value = args
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("usage: --webui-set-zygisk-flag <name> <0|1>"))?;
+    if !is_bool_flag(&value) {
+        bail!("zygisk flag value must be 0 or 1");
+    }
+    if args.next().is_some() {
+        bail!("--webui-set-zygisk-flag takes exactly two arguments");
+    }
+    zygisk::set_flag(&name, value == "1")
 }
 
 fn apply_pif(args: &mut impl Iterator<Item = String>) -> Result<String> {

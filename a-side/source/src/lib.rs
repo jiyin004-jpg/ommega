@@ -57,6 +57,7 @@ pub mod stealth;
 pub mod utils;
 pub mod watchdog;
 pub mod webui_cli;
+pub mod zygisk;
 
 include!(concat!(env!("OUT_DIR"), "/aidl.rs"));
 // include!( "./aidl.rs"); // for development only

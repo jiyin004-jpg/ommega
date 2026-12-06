@@ -158,7 +158,8 @@ impl ZygiskModule for PifSpoofModule {
         // app 进程的 `Build.VERSION.SECURITY_PATCH` 是 zygote 开机时固化的，运行时
         // 改 ro 属性它不会跟着变。每个 app 进程都按当前属性改一次堆，这样面板切
         // PIF 之后新起的进程立刻读得到新值（GMS 那种目标进程随后还会按 profile 覆盖）。
-        if is_app_uid(*args.uid) {
+        let flags = zygisk_flags(&api);
+        if is_app_uid(*args.uid) && flags.patch_sync {
             match sync_security_patch(&mut env) {
                 Ok(true) => log_android("security patch synced to the live property"),
                 Ok(false) => {}
@@ -176,7 +177,17 @@ impl ZygiskModule for PifSpoofModule {
             data_dir.as_deref().unwrap_or("<unknown>")
         ));
 
-        // 资源数组的注入跟内置 PIF 开不开走同一个开关：profile 没有就是面板上关着。
+        // 资源数组的注入跟 PIF 分开：面板上默认开，跟 zygisk 在不在跑走同一个门。
+        if cert_target.is_some() && flags.roots_array {
+            install_attestation_roots(&mut api, &mut env);
+        }
+
+        let Some(target) = pif_target else {
+            // 只要资源数组的进程，走到这里就够了。
+            api.set_option(ZygiskOption::ForceDenylistUnmount);
+            return;
+        };
+
         let loaded = match api.with_companion(read_profile_from_companion) {
             Ok(Ok(profile)) => profile,
             Ok(Err(error)) => {
@@ -193,16 +204,6 @@ impl ZygiskModule for PifSpoofModule {
         let Some(profile) = loaded else {
             log_android("PIF profile is disabled or unavailable");
             api.set_option(ZygiskOption::DlCloseModuleLibrary);
-            return;
-        };
-
-        if cert_target.is_some() {
-            install_attestation_roots(&mut api, &mut env);
-        }
-
-        let Some(target) = pif_target else {
-            // 只要资源数组的进程，走到这里就够了。
-            api.set_option(ZygiskOption::ForceDenylistUnmount);
             return;
         };
 
@@ -1957,6 +1958,56 @@ fn apply_build_fields(
         };
     }
     Ok(())
+}
+
+/// 面板上的两个 zygisk 开关（模块目录里的 zygisk.conf，0644，app 进程读得到）。
+/// 文件不存在、键没写都按开处理。
+#[derive(Clone, Copy)]
+struct ZygiskFlags {
+    /// app 进程里把 Build.VERSION.SECURITY_PATCH 对齐当前属性。
+    patch_sync: bool,
+    /// 给 GMS / Play 商店 / 测试包接上我们当前发出的证书链。
+    roots_array: bool,
+}
+
+fn zygisk_flags(api: &ZygiskApi<'_, V4>) -> ZygiskFlags {
+    let mut flags = ZygiskFlags {
+        patch_sync: true,
+        roots_array: true,
+    };
+    let text = read_module_conf(api, c"zygisk.conf");
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let enabled = value.trim() != "0";
+        match key.trim() {
+            "patch_sync" => flags.patch_sync = enabled,
+            "roots_array" => flags.roots_array = enabled,
+            _ => {}
+        }
+    }
+    flags
+}
+
+/// 用 zygisk 给的模块目录 fd 读一个文件（app 进程自己没权限遍历 /data/adb）。
+fn read_module_conf(api: &ZygiskApi<'_, V4>, name: &CStr) -> String {
+    let dir = api.get_module_dir();
+    if dir < 0 {
+        return String::new();
+    }
+    let file = unsafe { libc::openat(dir, name.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if file < 0 {
+        return String::new();
+    }
+    let mut buffer = [0u8; 256];
+    let length = unsafe { libc::read(file, buffer.as_mut_ptr() as *mut c_void, buffer.len()) };
+    unsafe { libc::close(file) };
+    if length <= 0 {
+        return String::new();
+    }
+    let bytes = &buffer[..length as usize];
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// 是不是普通 app 进程（uid >= 10000）；system/zygote 那类不碰。
