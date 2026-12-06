@@ -468,9 +468,11 @@
   .sheet{background:var(--sheet-bg,var(--card));border-radius:var(--radius-card);width:100%;max-width:520px;max-height:84vh;
       display:flex;flex-direction:column;border:1px solid var(--line);box-shadow:var(--panel-shadow)}
   @supports ((backdrop-filter:blur(20px)) or (-webkit-backdrop-filter:blur(20px))){
-    .settings-tabs,.apick-menu,.sheet{
+    /* 设置页顶部这条是 sticky 的：带 backdrop-filter 的 sticky 元素在内容切换时
+       Chromium 会留着上一帧的模糊结果，看起来就是“拖影”。它不用模糊，给不透明底。 */
+    .apick-menu,.sheet{
       -webkit-backdrop-filter:blur(12px) saturate(135%);backdrop-filter:blur(12px) saturate(135%)}
-    .settings-tabs{background:var(--toolbar-glass)}
+    .settings-tabs{background:var(--surface)}
     .apick-menu,.sheet{background:var(--panel-glass)}
   }
   .sheet-head{display:flex;align-items:center;gap:8px;padding:14px 16px;border-bottom:1px solid var(--line)}
