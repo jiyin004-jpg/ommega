@@ -2010,8 +2010,9 @@ fn live_property(name: &CStr) -> Option<String> {
     if length <= 0 {
         return None;
     }
-    let bytes: Vec<u8> = buffer[..length as usize].iter().map(|c| *c as u8).collect();
-    String::from_utf8(bytes)
+    let bytes =
+        unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), length as usize) };
+    String::from_utf8(bytes.to_vec())
         .ok()
         .filter(|value| !value.is_empty())
 }
