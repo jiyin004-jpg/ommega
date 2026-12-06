@@ -662,7 +662,7 @@ impl crate::KeyMintTa {
             let Some(remote) = self.dev.remote.as_deref() else {
                 return Ok(None);
             };
-            match remote.attest(&challenge, &app_id, &alias, None, &request) {
+            match remote.attest(challenge, app_id, &alias, None, &request) {
                 Ok(v) => v,
                 Err(e) => {
                     // 远端明确拒绝不是错误：本地就是合法落点，别把建钥打死。
