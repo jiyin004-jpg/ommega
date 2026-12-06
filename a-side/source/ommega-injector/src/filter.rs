@@ -56,6 +56,7 @@ pub const DEFAULT_ALWAYS: &[&str] = &[
     "com.miui.mishare.connectivity",
     "com.xiaomi.mirror",
     "com.xiaomi.continuity.sdkapp",
+    "com.xiaomi.trustservice",
 ];
 
 /// `always` 表命中：前缀项以 `.` 结尾，其余精确匹配。

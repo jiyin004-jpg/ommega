@@ -17,7 +17,7 @@ allow_unknown_package = false
 global_scope = true
 
 # 永远接管的组件：前缀以 `.` 结尾，其余按精确包名。空着用内置默认值
-# （GMS / 谷歌商店 / 一加工程模式 / 小米互传·镜像·互联服务）。
+# （GMS / 谷歌商店 / 一加工程模式 / 小米互传·镜像·互联服务·MiTrustService）。
 # always = []
 
 # 系统 uid 认不出调用方 pid 时的身份兜底：SELinux 域前缀 -> 包名列表。
