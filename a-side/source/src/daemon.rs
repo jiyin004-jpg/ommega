@@ -327,8 +327,9 @@ fn idle_tick(last_sync: &mut std::time::Instant) {
 fn watch_props_conf() {
     use std::sync::Mutex;
     type Stamp = Option<std::time::SystemTime>;
-    /// props.conf 的内容、它的修改时间、PIF profile 的修改时间、config.toml 的修改时间。
-    type Baseline = (Option<String>, Stamp, Stamp, Stamp);
+    /// props.conf 的内容、它的修改时间、PIF profile 的修改时间、config.toml 的修改时间、
+    /// 以及“zygisk 在不在跑”：PIF 只有 zygisk 跑起来才算一档来源，开关翻转也得重算。
+    type Baseline = (Option<String>, Stamp, Stamp, Stamp, bool);
     // `None` = 还没取过基线。
     static LAST: Mutex<Option<Baseline>> = Mutex::new(None);
 
@@ -353,6 +354,7 @@ fn watch_props_conf() {
     let config_mtime = fs::metadata(crate::consts::CONFIG_TOML)
         .and_then(|meta| meta.modified())
         .ok();
+    let zygisk_running = crate::zygisk::running();
     let mut guard = match LAST.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -360,10 +362,10 @@ fn watch_props_conf() {
     match guard.as_ref() {
         None => {
             // 基线：开机时 normalize_all() 已经按当前内容算过一次。
-            *guard = Some((current, mtime, pif_mtime, config_mtime));
+            *guard = Some((current, mtime, pif_mtime, config_mtime, zygisk_running));
             return;
         }
-        Some((previous, previous_mtime, previous_pif, previous_config)) => {
+        Some((previous, previous_mtime, previous_pif, previous_config, previous_zygisk)) => {
             let rewritten = match (mtime, previous_mtime) {
                 (Some(now), Some(before)) => now > *before,
                 _ => false,
@@ -377,12 +379,17 @@ fn watch_props_conf() {
                 (Some(now), Some(before)) => now > *before,
                 _ => false,
             };
-            if *previous == current && !rewritten && !pif_rewritten && !config_rewritten {
+            if *previous == current
+                && !rewritten
+                && !pif_rewritten
+                && !config_rewritten
+                && zygisk_running == *previous_zygisk
+            {
                 return;
             }
         }
     }
-    *guard = Some((current, mtime, pif_mtime, config_mtime));
+    *guard = Some((current, mtime, pif_mtime, config_mtime, zygisk_running));
     drop(guard);
 
     log("props.conf changed; recomputing patch values and restarting keymint");
