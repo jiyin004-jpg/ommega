@@ -247,7 +247,13 @@ pub fn collect() -> Candidates {
         })
         .or_else(vbmeta::bootimage_date_patchlevel);
     Candidates {
-        pif: pif_patchlevel(),
+        // zygisk 没跑就没有进程内注入，PIF 只是面板上一份配置，不能算补丁来源：
+        // 否则会出现「证书/属性用着 PIF 的日期，但 PIF 实际上根本没生效」。
+        pif: if crate::zygisk::running() {
+            pif_patchlevel()
+        } else {
+            None
+        },
         authored_os: flat_conf::value(&props, OS_PROP),
         authored_vendor: flat_conf::value(&props, VENDOR_PROP),
         authored_boot: BOOT_PROPS

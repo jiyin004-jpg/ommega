@@ -19,7 +19,7 @@ pub const FLAG_PATH: &str = "/data/adb/modules/ommega/zygisk.conf";
 pub const FLAGS: [&str; 2] = ["patch_sync", "roots_array"];
 
 /// zygisk 守护在不在（Zygisk Next 的守护进程是 `zn-daemon`）。
-fn zygisk_running() -> bool {
+pub fn running() -> bool {
     let Ok(entries) = fs::read_dir("/proc") else {
         return false;
     };
@@ -77,7 +77,7 @@ pub fn state_json() -> Result<String> {
     let memory = zygisk_setting("/data/adb/zygisksu/memory_type", "anonymous", "default");
     Ok(format!(
         "{{\"running\":{},\"linker\":\"{linker}\",\"memory\":\"{memory}\",{flags}}}",
-        zygisk_running()
+        running()
     ))
 }
 
