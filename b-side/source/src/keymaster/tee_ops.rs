@@ -906,6 +906,13 @@ fn build_attestation_params(
         KeyParam::KeySize(KeySizeInBits(key_size)),
         KeyParam::AttestationChallenge(challenge.to_vec()),
         KeyParam::AttestationApplicationId(app_id_der.to_vec()),
+        // CREATION_DATETIME(701)：AOSP 里由 keystore2 在建钥时补，写在叶子的
+        // softwareEnforced 一侧。这条路径绕过 keystore2 直接打 HAL，不自己补的话
+        // 叶子里就没有 701 —— 跟真机（keystore2 出的）形状不一致，检测器会当成
+        // 「授权列表缺项」。
+        KeyParam::CreationDatetime(DateTime {
+            ms_since_epoch: now_ms(),
+        }),
     ];
 
     // 用途原样下发（含 ATTEST_KEY）：独占 ATTEST_KEY 能铸，返回 purposes=[ATTEST_KEY]、
@@ -1817,6 +1824,29 @@ mod tests {
     /// 时间授权 400/401/402 必须原样下发给真 TEE：缺了它们，铸出的叶子授权列表里
     /// 就没有「密钥什么时候生效 / 过期」，检测器判「密钥生效时间授权缺失」。
     #[test]
+    #[test]
+    fn build_attestation_params_adds_creation_datetime() {
+        use crate::android::hardware::security::keymint::Tag::Tag;
+
+        let spec = KeySpec {
+            algorithm: KeyAlgorithm::EcP256,
+            ..Default::default()
+        };
+        let params = build_attestation_params(&[0x30, 0x00], b"challenge", &spec, 300).unwrap();
+        let got = params
+            .iter()
+            .find(|p| p.tag == Tag::CREATION_DATETIME)
+            .expect(
+                "CREATION_DATETIME(701) 必须下发给 TEE（AOSP 由 keystore2 补，这条路要自己补）",
+            );
+        match got.value {
+            crate::android::hardware::security::keymint::KeyParameterValue::KeyParameterValue::DateTime(ms) => {
+                assert!(ms > 1_600_000_000_000, "creation datetime 不合理: {ms}")
+            }
+            ref other => panic!("CREATION_DATETIME 的值类型不对: {other:?}"),
+        }
+    }
+
     fn build_attestation_params_forwards_time_authorization() {
         use crate::android::hardware::security::keymint::KeyParameterValue::KeyParameterValue as KmKeyParameterValue;
         use crate::android::hardware::security::keymint::Tag::Tag;
