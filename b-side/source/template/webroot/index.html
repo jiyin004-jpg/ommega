@@ -29,6 +29,9 @@
         padding:12px 14px;margin-bottom:12px}
   .card h2{margin:0 0 10px;font-size:14px;font-weight:600;color:var(--dim)}
   .row{display:flex;align-items:center;gap:10px;padding:7px 0;border-top:1px solid var(--line)}
+  /* 服务端 / 身份这几项单独一行：标题在上、输入框独占一行，和 A 端一致 */
+  .row.stacked{flex-direction:column;align-items:stretch;gap:6px}
+  .row.stacked input[type=text]{width:100%}
   .row:first-of-type{border-top:0}
   .row .name{flex:1;min-width:0}
   .row .name b{display:block;font-weight:500;font-size:14px}
@@ -420,7 +423,9 @@ function render(){
   FIELDS.forEach(function(f){
     var host = document.getElementById("grp-" + f.group);
     if (!host) return;
-    var row = el("div", "row");
+    /* 服务端 / 身份那几项（SERVER、DEVICE_ID、MACHINE_ID、TOKEN）标题在上、
+       输入框独占一行，长 URL 和 token 不会挤成一小条。 */
+    var row = el("div", f.type === "text" && f.group === "server" ? "row stacked" : "row");
     var name = el("div", "name");
     /* 标题 / 说明交给 setT：切语言时 applyI18n 直接换字，不用重建整张表单。 */
     name.appendChild(setT(el("b"), "f." + f.key));

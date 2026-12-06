@@ -37,12 +37,14 @@ const GMS_PROCESS: &str = "com.google.android.gms.unstable";
 const GMS_PACKAGE: &str = "com.google.android.gms";
 const VENDING_PROCESS: &str = "com.android.vending";
 const VENDING_PACKAGE: &str = "com.android.vending";
-/// 资源数组 hook 的作用范围：GMS 整个包、Play 商店、我们自己的测试包。
+/// 受信根证书数组的作用范围：GMS 整包、Play 商店、我们自己的测试包。
 const RES_CERT_PACKAGES: [&str; 3] = [GMS_PACKAGE, VENDING_PACKAGE, "dev.ommega.resprobe"];
 /// 设备上真正在用的 keybox（面板/服务端换过 keybox 就是这一份），companion 以
 /// root 身份读它；模块目录里那两个只是随包的模板。
 const KEYBOX_DIR: &str = "/data/misc/keystore/ommega";
 const KEYBOX_FILES: [&str; 2] = ["keybox_tee.xml", "keybox_strongbox.xml"];
+/// 面板写的开关文件（载荷通过 companion 读它）。
+const ZYGISK_CONF_PATH: &str = "/data/adb/modules/ommega/zygisk.conf";
 /// 守护进程每发一条链就会覆盖这份文件。
 const SERVED_CHAIN_PATH: &str = "/data/misc/keystore/ommega/data/served_chain.pem";
 const MAX_CERTS_BYTES: usize = 32 * 1024;
@@ -161,11 +163,11 @@ impl ZygiskModule for PifSpoofModule {
         let process = read_java_string(&mut env, args.nice_name);
         let data_dir = read_java_string(&mut env, args.app_data_dir);
         let pif_target = target_process(process.as_deref(), data_dir.as_deref());
-        let cert_target = resource_cert_target(process.as_deref(), data_dir.as_deref());
+        let cert_target = in_res_cert_packages(process.as_deref(), data_dir.as_deref());
         // app 进程的 `Build.VERSION.SECURITY_PATCH` 是 zygote 开机时固化的，运行时
         // 改 ro 属性它不会跟着变。每个 app 进程都按当前属性改一次堆，这样面板切
         // PIF 之后新起的进程立刻读得到新值（GMS 那种目标进程随后还会按 profile 覆盖）。
-        let flags = zygisk_flags(&api);
+        let flags = read_flags(&mut api);
         if flags.patch_sync {
             match sync_security_patch(&mut env) {
                 Ok(true) => log_android("security patch synced to the live property"),
@@ -173,8 +175,18 @@ impl ZygiskModule for PifSpoofModule {
                 Err(error) => log_android(&format!("security patch sync skipped: {error}")),
             }
         }
-        if pif_target.is_none() && cert_target.is_none() {
-            api.set_option(ZygiskOption::DlCloseModuleLibrary);
+        // 受信根证书数组：只给 GMS 整包 / Play 商店 / 测试包，普通 app 不加载我们的
+        // 载荷（maps 里能看到 .so 路径，范围越大越容易暴露）。
+        // 装过 hook 的进程不能卸载荷，否则 ArtMethod 里的 data_ 会指向野地址。
+        let mut hook_installed = false;
+        if cert_target && flags.roots_array {
+            hook_installed = install_attestation_roots(&mut api, &mut env);
+        }
+
+        if pif_target.is_none() {
+            if !hook_installed {
+                api.set_option(ZygiskOption::DlCloseModuleLibrary);
+            }
             return;
         }
 
@@ -183,12 +195,6 @@ impl ZygiskModule for PifSpoofModule {
             process.as_deref().unwrap_or("<unknown>"),
             data_dir.as_deref().unwrap_or("<unknown>")
         ));
-
-        // 资源数组的注入跟 PIF 分开：面板上默认开，跟 zygisk 在不在跑走同一个门。
-        let mut hook_installed = false;
-        if cert_target.is_some() && flags.roots_array {
-            hook_installed = install_attestation_roots(&mut api, &mut env);
-        }
 
         let Some(target) = pif_target else {
             // 只要资源数组的进程，走到这里就够了。
@@ -1633,21 +1639,22 @@ fn target_process(process: Option<&str>, data_dir: Option<&str>) -> Option<PifTa
     valid_directory.then_some(target)
 }
 
-/// 资源数组 hook 的进程范围：进程名对得上包名，数据目录也得是那个包的。
-fn resource_cert_target(process: Option<&str>, data_dir: Option<&str>) -> Option<&'static str> {
-    let process = process?;
-    let package = RES_CERT_PACKAGES
-        .into_iter()
-        .find(|package| process_in_package(process, package))?;
-    let valid_directory = match data_dir {
-        None | Some("") => true,
-        Some(path) => is_package_data_dir(path, package),
+/// 进程是否属于这三个包之一（数据目录也得对得上，别被同名进程骗）。
+fn in_res_cert_packages(process: Option<&str>, data_dir: Option<&str>) -> bool {
+    let Some(process) = process else {
+        return false;
     };
-    valid_directory.then_some(package)
+    RES_CERT_PACKAGES.iter().any(|package| {
+        process_in_package(process, package)
+            && match data_dir {
+                None | Some("") => true,
+                Some(path) => is_package_data_dir(path, package),
+            }
+    })
 }
 
-/// GMS 这类包下面还有 `com.google.android.gms.unstable` 这种点分子进程，资源数组
-/// 要盖住整包，所以 `:` 和 `.` 开头的后缀都算。
+/// GMS 这类包下面还有 `com.google.android.gms.unstable` 这种点分子进程，`:` 和 `.`
+/// 开头的后缀都算同一个包。
 fn process_in_package(process: &str, package: &str) -> bool {
     process.strip_prefix(package).is_some_and(|suffix| {
         suffix.is_empty()
@@ -1705,6 +1712,23 @@ fn read_profile_from_companion(
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
+/// op 3：取 panel 写的开关文件（zygisk.conf），原样返回。
+fn read_flags_from_companion(
+    stream: &mut std::os::unix::net::UnixStream,
+) -> std::io::Result<String> {
+    stream.write_all(&[3])?;
+    stream.set_read_timeout(Some(IPC_TIMEOUT))?;
+    let mut length = [0u8; 4];
+    stream.read_exact(&mut length)?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length == 0 || length > MAX_CERTS_BYTES {
+        return Ok(String::new());
+    }
+    let mut contents = vec![0u8; length];
+    stream.read_exact(&mut contents)?;
+    Ok(String::from_utf8_lossy(&contents).into_owned())
+}
+
 /// op 2：取要追加到 framework 资源数组里的证书，一行一份 PEM。
 fn read_certs_from_companion(
     stream: &mut std::os::unix::net::UnixStream,
@@ -1752,6 +1776,15 @@ fn companion(stream: &mut std::os::unix::net::UnixStream) {
             log_android(&format!("PIF companion rejected profile: {error}"));
             Vec::new()
         }),
+        [3] => match fs::read_to_string(ZYGISK_CONF_PATH) {
+            Ok(text) => text.into_bytes(),
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    log_android(&format!("zygisk flags read failed: {error}"));
+                }
+                Vec::new()
+            }
+        },
         [2] => load_certs_for_companion().unwrap_or_else(|error| {
             log_android(&format!(
                 "attestation companion rejected certificates: {error}"
@@ -1979,8 +2012,7 @@ fn apply_build_fields(
     Ok(())
 }
 
-/// 面板上的两个 zygisk 开关（模块目录里的 zygisk.conf，0644，app 进程读得到）。
-/// 文件不存在、键没写都按开处理。
+/// 面板上的两个 zygisk 开关。
 #[derive(Clone, Copy)]
 struct ZygiskFlags {
     /// app 进程里把 Build.VERSION.SECURITY_PATCH 对齐当前属性。
@@ -1989,12 +2021,17 @@ struct ZygiskFlags {
     roots_array: bool,
 }
 
-fn zygisk_flags(api: &ZygiskApi<'_, V4>) -> ZygiskFlags {
-    let mut flags = ZygiskFlags {
-        patch_sync: true,
-        roots_array: true,
-    };
-    let text = read_module_conf(api, c"zygisk.conf");
+impl Default for ZygiskFlags {
+    fn default() -> Self {
+        Self {
+            patch_sync: true,
+            roots_array: true,
+        }
+    }
+}
+
+fn parse_flags(text: &str) -> ZygiskFlags {
+    let mut flags = ZygiskFlags::default();
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -2009,24 +2046,13 @@ fn zygisk_flags(api: &ZygiskApi<'_, V4>) -> ZygiskFlags {
     flags
 }
 
-/// 用 zygisk 给的模块目录 fd 读一个文件（app 进程自己没权限遍历 /data/adb）。
-fn read_module_conf(api: &ZygiskApi<'_, V4>, name: &CStr) -> String {
-    let dir = api.get_module_dir();
-    if dir < 0 {
-        return String::new();
+/// 开关由 companion（root）读出来给 app 进程：app 域自己既没法遍历 /data/adb，
+/// 也不该为了读一个开关在 /proc/pid/fd 里留下指向模块目录的句柄。
+fn read_flags(api: &mut ZygiskApi<'_, V4>) -> ZygiskFlags {
+    match api.with_companion(read_flags_from_companion) {
+        Ok(Ok(text)) => parse_flags(&text),
+        _ => ZygiskFlags::default(),
     }
-    let file = unsafe { libc::openat(dir, name.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if file < 0 {
-        return String::new();
-    }
-    let mut buffer = [0u8; 256];
-    let length = unsafe { libc::read(file, buffer.as_mut_ptr() as *mut c_void, buffer.len()) };
-    unsafe { libc::close(file) };
-    if length <= 0 {
-        return String::new();
-    }
-    let bytes = &buffer[..length as usize];
-    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// 是不是普通 app 进程：appid 落在 10000..19999。isolated（90000+，WebView 渲染
@@ -2161,83 +2187,6 @@ unsafe extern "C" {
 mod tests {
     use super::*;
 
-    #[test]
-    fn extracts_one_line_certificates_from_keybox_xml() {
-        let xml = "<Certificate format=\"pem\">\n                -----BEGIN CERTIFICATE-----\n                MIIB\n                AAAA\n                -----END CERTIFICATE-----\n            </Certificate>";
-        assert_eq!(
-            extract_certificates(xml),
-            vec!["-----BEGIN CERTIFICATE----- MIIBAAAA -----END CERTIFICATE-----".to_string()]
-        );
-        assert!(extract_certificates("nothing here").is_empty());
-        assert!(extract_certificates("-----BEGIN CERTIFICATE----- MIIB").is_empty());
-    }
-
-    #[test]
-    fn resource_cert_target_covers_gms_store_and_probe_only() {
-        for (process, directory) in [
-            (
-                "com.google.android.gms",
-                "/data/user/0/com.google.android.gms",
-            ),
-            (
-                "com.google.android.gms.unstable",
-                "/data/user/0/com.google.android.gms",
-            ),
-            (
-                "com.google.android.gms.persistent",
-                "/data/user/0/com.google.android.gms",
-            ),
-            ("com.android.vending", "/data/user/0/com.android.vending"),
-            (
-                "com.android.vending:instant",
-                "/data/user/0/com.android.vending",
-            ),
-            ("dev.ommega.resprobe", "/data/user/0/dev.ommega.resprobe"),
-        ] {
-            assert_eq!(
-                resource_cert_target(Some(process), Some(directory)),
-                Some(directory.rsplit('/').next().unwrap()),
-                "{process}"
-            );
-        }
-        for (process, directory) in [
-            (
-                "com.google.android.gms.evil",
-                "/data/user/0/com.google.android.gms.evil",
-            ),
-            (
-                "com.android.vending.evil",
-                "/data/user/0/com.android.vending.evil",
-            ),
-            ("com.example.app", "/data/user/0/com.example.app"),
-            (
-                "dev.ommega.resprobe.evil",
-                "/data/user/0/dev.ommega.resprobe.evil",
-            ),
-            ("dev.ommega.resprobe", "/data/user/0/com.android.vending"),
-        ] {
-            assert!(
-                resource_cert_target(Some(process), Some(directory)).is_none(),
-                "{process}"
-            );
-        }
-        assert_eq!(
-            resource_cert_target(
-                Some("dev.ommega.resprobe"),
-                Some("/data/user/0/com.android.vending")
-            ),
-            None
-        );
-        assert_eq!(
-            resource_cert_target(
-                Some("dev.ommega.resprobe"),
-                Some("/data/user/0/dev.ommega.resprobe")
-            ),
-            Some("dev.ommega.resprobe")
-        );
-        assert_eq!(resource_cert_target(None, None), None);
-    }
-
     fn test_profile() -> PifProfile {
         PifProfile {
             version: 1,
@@ -2260,6 +2209,17 @@ mod tests {
             spoof_vending_build: false,
             patch_day01: false,
         }
+    }
+
+    #[test]
+    fn extracts_one_line_certificates_from_keybox_xml() {
+        let xml = "<Certificate format=\"pem\">\n                -----BEGIN CERTIFICATE-----\n                MIIB\n                AAAA\n                -----END CERTIFICATE-----\n            </Certificate>";
+        assert_eq!(
+            extract_certificates(xml),
+            vec!["-----BEGIN CERTIFICATE----- MIIBAAAA -----END CERTIFICATE-----".to_string()]
+        );
+        assert!(extract_certificates("nothing here").is_empty());
+        assert!(extract_certificates("-----BEGIN CERTIFICATE----- MIIB").is_empty());
     }
 
     #[test]
