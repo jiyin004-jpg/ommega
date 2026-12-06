@@ -232,6 +232,16 @@ fn key_description_der(p: &AttestationParams) -> Vec<u8> {
                 if matches!(p.module_hash.as_deref(), Some(hash) if !hash.is_empty()) {
                     sw_tags.push(724);
                 }
+                // ALLOW_WHILE_ON_BODY (506) 与 UNLOCKED_DEVICE_REQUIRED (509) 在 AOSP
+                // 的 tag 表里是 KeystoreEnforced：真机把它们写在 softwareEnforced，
+                // KeyInfo（来自 keyblob 的 KeyMint 级特征）里没有它们。写进
+                // teeEnforced 就成了「证书说硬件在执行 506、KeyInfo 说没开」——
+                // OhMyProbe 的 KEY10 就判这条。
+                for tag in keystore_enforced_user_auth(p) {
+                    if !sw_tags.contains(&tag) {
+                        sw_tags.push(tag);
+                    }
+                }
                 sw_tags.sort();
                 for &tag in &sw_tags {
                     match tag {
@@ -265,6 +275,12 @@ fn key_description_der(p: &AttestationParams) -> Vec<u8> {
                                 });
                             }
                         }
+                        506 | 509 => {
+                            // NULL 占位（值与 hw 侧同形）。
+                            w.next().write_tagged(yasna::Tag::context(tag), |w| {
+                                w.write_null();
+                            });
+                        }
                         724 => {
                             // [724] EXPLICIT OCTET STRING, matching AOSP KeyMint's
                             // `KM_TAG_MODULE_HASH` encoding.
@@ -281,6 +297,21 @@ fn key_description_der(p: &AttestationParams) -> Vec<u8> {
             write_auth_list(w.next(), p); // teeEnforced
         })
     })
+}
+
+/// AOSP tag 表里属于 KeystoreEnforced 的那两条用户认证标签：
+/// `ALLOW_WHILE_ON_BODY`(506)、`UNLOCKED_DEVICE_REQUIRED`(509)。
+/// 它们只该出现在证书的 softwareEnforced 一侧。
+fn keystore_enforced_user_auth(p: &AttestationParams) -> Vec<u64> {
+    let mut out: Vec<u64> = p
+        .user_auth
+        .iter()
+        .map(|(tag, _)| *tag)
+        .filter(|tag| matches!(tag, 506 | 509))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 fn write_auth_list(w: yasna::DERWriter<'_>, p: &AttestationParams) {
@@ -335,6 +366,10 @@ fn write_auth_list(w: yasna::DERWriter<'_>, p: &AttestationParams) {
         user_auth.push(503);
     }
     for tag in user_auth {
+        // 506/509 归 softwareEnforced（KeystoreEnforced），别在 teeEnforced 里也出现。
+        if matches!(tag, 506 | 509) {
+            continue;
+        }
         if !tags.contains(&tag) {
             tags.push(tag);
         }
@@ -3694,6 +3729,34 @@ Xt/5rgIhAKcd9MUqGQDOEBWOSMJT91iefsC+ku4SOVF9MDlUHn32
             !has_context_tag(&der, 502),
             "USER_SECURE_ID (502) must not be attested"
         );
+        // ALLOW_WHILE_ON_BODY(506) / UNLOCKED_DEVICE_REQUIRED(509) 是 KeystoreEnforced：
+        // 真机写在 softwareEnforced，teeEnforced 里没有；而 KeyInfo 也从来看不到它们。
+        // 落在 teeEnforced 会变成「证书说硬件执行 506、KeyInfo 说没开」的自相矛盾
+        // （OhMyProbe KEY10）。
+        let with_on_body = AttestationParams {
+            user_auth: vec![(504, 2), (505, 0), (506, 1), (509, 1)],
+            ..Default::default()
+        };
+        let der = build_attestation_extension_der(&with_on_body);
+        let mut pos = 0;
+        let outer = take_tlv(&der, &mut pos).expect("KeyDescription SEQUENCE");
+        let mut p = 0;
+        let mut fields = Vec::new();
+        while let Some(tlv) = take_tlv(outer.value, &mut p) {
+            fields.push(tlv);
+        }
+        assert_eq!(fields.len(), 8);
+        let (software, tee) = (fields[6].value, fields[7].value);
+        for tag in [506u64, 509] {
+            assert!(
+                has_context_tag(software, tag),
+                "{tag} 属于 KeystoreEnforced，应出现在 softwareEnforced"
+            );
+            assert!(
+                !has_context_tag(tee, tag),
+                "{tag} 不该出现在 teeEnforced（KeyInfo 看不到它）"
+            );
+        }
 
         // No auth tags in the request: NO_AUTH_REQUIRED only, no spurious auth
         // tags.
