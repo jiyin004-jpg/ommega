@@ -116,6 +116,64 @@ object KeystoreHelper {
      * carries no purpose list. `signingAttestKeyAlias` (Android 12+) makes the
      * generated key's leaf signed by the given attest key (A-side TBS flow).
      */
+    /**
+     * 把 A 端转过来的认证标签映射到 KeyGenParameterSpec。
+     *
+     *  503 NO_AUTH_REQUIRED        → 不设置（默认就是不需要认证）
+     *  504 USER_AUTH_TYPE + 505 AUTH_TIMEOUT → setUserAuthenticationParameters
+     *  506 ALLOW_WHILE_ON_BODY      → setUserAuthenticationValidWhileOnBody（要 timeout>0）
+     *  509 UNLOCKED_DEVICE_REQUIRED → setUnlockedDeviceRequired
+     *  502 USER_SECURE_ID          → Android Keystore API 不暴露 SID，忽略（与 AOSP 一致：
+     *                                KeyMint 只对 importWrappedKey 写 SID）
+     *  507 / 508                   → 没有公开 API，记日志
+     */
+    private fun applyUserAuth(builder: KeyGenParameterSpec.Builder, spec: TaskKeySpec) {
+        if (spec.userAuth.isEmpty()) return
+        val tags = spec.userAuth.map { it.first }.toSet()
+        if (503L in tags) {
+            // 明确说不需要认证：别去设任何 auth 参数。
+            return
+        }
+        val authBits = spec.userAuth.firstOrNull { it.first == 504L }?.second?.toInt()
+        val timeout = spec.userAuth.firstOrNull { it.first == 505L }?.second?.toInt()
+        if (authBits == null && timeout == null) return
+
+        // KeyMint HardwareAuthenticatorType → KeyProperties.AUTH_* 位。
+        val bits = authBits ?: 2
+        var authType = 0
+        if (bits and 0x01 != 0) authType = authType or KeyProperties.AUTH_DEVICE_CREDENTIAL
+        if (bits and 0x02 != 0) authType = authType or KeyProperties.AUTH_BIOMETRIC_STRONG
+        // KeyMint 的 BIOMETRIC(0x04) 在 Java API 里没有对应位（AUTH_BIOMETRIC_WEAK
+        // 已被移除），按「任意强生物识别」处理；指纹位 0x02 才是常见的那个。
+        if (bits and 0x04 != 0) authType = authType or KeyProperties.AUTH_BIOMETRIC_STRONG
+        if (bits and 0x08 != 0) authType = authType or KeyProperties.AUTH_DEVICE_CREDENTIAL
+        if (authType == 0) authType = KeyProperties.AUTH_BIOMETRIC_STRONG
+
+        // 505 = 0 表示「每次使用都要认证」，正好对上 setUserAuthenticationParameters(0, ...)。
+        builder.setUserAuthenticationRequired(true)
+        builder.setUserAuthenticationParameters(timeout ?: 0, authType)
+
+        if (506L in tags) {
+            if ((timeout ?: 0) <= 0) {
+                // 框架规则：按次认证的 key 不能声明 on-body。
+                Log.w(TAG, "allow_while_on_body 只对按时间认证的 key 有效，忽略（timeout=0）")
+            } else {
+                runCatching { builder.setUserAuthenticationValidWhileOnBody(true) }
+                    .onFailure { Log.w(TAG, "setUserAuthenticationValidWhileOnBody 失败: ${it.message}") }
+            }
+        }
+        if (509L in tags) {
+            runCatching { builder.setUnlockedDeviceRequired(true) }
+                .onFailure { Log.w(TAG, "setUnlockedDeviceRequired 失败: ${it.message}") }
+        }
+        for (t in listOf(507L, 508L)) {
+            if (t in tags) Log.w(TAG, "tag $t 没有对应的 Android Keystore API，已忽略")
+        }
+        if (502L in tags) {
+            Log.w(TAG, "USER_SECURE_ID(502) 不经 Android Keystore API 传，已忽略")
+        }
+    }
+
     private fun buildKeyGenSpec(
         alias: String,
         challenge: ByteArray?,
@@ -191,6 +249,8 @@ object KeystoreHelper {
                 builder.setKeyValidityForConsumptionEnd(Date(ms))
             }
         }
+
+        applyUserAuth(builder, spec)
 
         if (spec.mgfDigest != null) {
             Log.w(TAG, "mgf_digest=${spec.mgfDigest} requested but the Android Keystore API cannot set an MGF1 digest; using the system default")

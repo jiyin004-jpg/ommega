@@ -32,6 +32,17 @@ data class TaskKeySpec(
     val certificateNotBeforeMs: Long? = null,
     val certificateNotAfterMs: Long? = null,
     val certificateSerial: ByteArray? = null,
+    /**
+     * 认证 / 授权列表标签 `(tag, value)`，来自 A 端 `device_attest_context.user_auth`：
+     * 502 USER_SECURE_ID、503 NO_AUTH_REQUIRED、504 USER_AUTH_TYPE、505 AUTH_TIMEOUT、
+     * 506 ALLOW_WHILE_ON_BODY、507 TRUSTED_USER_PRESENCE、508 TRUSTED_CONFIRMATION、
+     * 509 UNLOCKED_DEVICE_REQUIRED。
+     *
+     * 不解析它们的话，认证绑定的 key 会在 B 上被铸成「不需要认证」，叶子里写
+     * 503 NO_AUTH_REQUIRED —— 与调用方的 setUserAuthenticationRequired(true) 正好相反，
+     * 检测器一眼就能判出来（OhMyProbe KEY10 那类）。
+     */
+    val userAuth: List<Pair<Long, Long>> = emptyList(),
     /** KeyMint time authorization (tags 400/401/402), ms since epoch. */
     val activeDatetimeMs: Long? = null,
     val originationExpireMs: Long? = null,
@@ -113,6 +124,17 @@ data class TaskKeySpec(
                 if (s.contains("RSA")) algorithm = ALGORITHM_RSA
             }
 
+            fun optPairs(k: String): List<Pair<Long, Long>> {
+                val arr = if (payload.has(k)) payload.optJSONArray(k)
+                else nested?.optJSONArray(k) ?: return emptyList()
+                return (0 until arr.length()).mapNotNull { i ->
+                    val pair = arr.optJSONArray(i) ?: return@mapNotNull null
+                    val tag = (pair.opt(0) as? Number)?.toLong() ?: return@mapNotNull null
+                    val value = (pair.opt(1) as? Number)?.toLong() ?: 1L
+                    tag to value
+                }
+            }
+
             return TaskKeySpec(
                 algorithm = algorithm,
                 securityLevel = optLong("attestation_security_level")?.toInt()
@@ -131,6 +153,7 @@ data class TaskKeySpec(
                 activeDatetimeMs = optLong("active_datetime_ms"),
                 originationExpireMs = optLong("origination_expire_ms"),
                 usageExpireMs = optLong("usage_expire_ms"),
+                userAuth = optPairs("user_auth"),
             )
         }
     }
