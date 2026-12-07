@@ -125,6 +125,15 @@ pub fn rkp_key_blob(irpc: &str, key_id: i32) -> Result<Vec<u8>> {
         .map_err(|e| anyhow!("建 tokio runtime 失败: {e}"))?;
     let handler1 = rsbinder::TokioRuntime(rt.handle().clone());
 
+    // rkpd 只认 keystore2 这个调用方（它平时由 system_server 代理，接口里的
+    // callerUid 参数就是为此）。我们是 root，可以用 seteuid/setfsuid 把这一线程
+    // 的凭据切成 keystore 的 uid（1017）再发 binder 调用 —— binder 驱动取的是
+    // 发起线程的 fsuid。切完立刻还原。
+    const KEYSTORE_UID: u32 = 1017;
+    let saved_euid = unsafe { libc::geteuid() };
+    let saved_fsuid = unsafe { libc::setfsuid(KEYSTORE_UID) };
+    unsafe { libc::seteuid(KEYSTORE_UID) };
+
     let (reg_tx, reg_rx) = channel();
     let reg_cb: Strong<dyn IGetRegistrationCallback> = BnGetRegistrationCallback::new_async_binder(
         RegistrationCallback {
@@ -148,6 +157,10 @@ pub fn rkp_key_blob(irpc: &str, key_id: i32) -> Result<Vec<u8>> {
         .r#getKey(key_id, &key_cb)
         .map_err(|e| anyhow!("rkpd getKey 调用失败: {e}"))?;
     let key = recv(key_rx, "getKey")?;
+    unsafe {
+        libc::seteuid(saved_euid);
+        libc::setfsuid(saved_fsuid as u32);
+    }
     if key.r#keyBlob.is_empty() {
         return Err(anyhow!("rkpd 返回了空 keyBlob"));
     }
