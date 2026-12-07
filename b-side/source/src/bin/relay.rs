@@ -1101,6 +1101,36 @@ fn handle_generate_attest(cfg: &RelayConfig, _task_type: &str, payload: &Value) 
     // 请求的用途（含 ATTEST_KEY）原样下发给真 TEE：换成 SIGN 就等于把「证明密钥」换成
     // 普通签名密钥，链上看不到硬件授权。带 `spec.attestation_key` 时本端走原生委派。
 
+    // StrongBox：RKP-only 的机型 SE 里没有 batch 证明密钥，直连 HAL 恒 -74。
+    // 系统自己的 SB 链是 keystore2 走 RKP 拿到的，所以这里以 keystore2 为准，
+    // 直连 HAL 只作兜底（老机型有 batch key 时那条路更直接）。
+    if security_level == 2 {
+        match ommegaclient_b::keymaster::keystore2_client::mint_strongbox(
+            &alias,
+            &challenge,
+            &app_id_der,
+            &spec,
+        ) {
+            Ok(chain) if !chain.is_empty() => {
+                log::info!(
+                    "attest: StrongBox 由 keystore2 铸证（RKP），{} 张链",
+                    chain.len()
+                );
+                return Ok(json!({
+                    "cert_chain": chain
+                        .iter()
+                        .map(|der| base64::engine::general_purpose::STANDARD.encode(der))
+                        .collect::<Vec<_>>(),
+                    "leaf_certificate": base64::engine::general_purpose::STANDARD
+                        .encode(chain.first().cloned().unwrap_or_default()),
+                    "source": "keystore2",
+                }));
+            }
+            Ok(_) => log::warn!("attest: keystore2 返回空链，退回直连 StrongBox HAL"),
+            Err(e) => log::warn!("attest: keystore2 铸 StrongBox 失败（{e:#}），退回直连 HAL"),
+        }
+    }
+
     let session = if security_level == 2 {
         match tee_ops::generate_attest_key_on(
             SYSTEM_KEYMINT_STRONGBOX,

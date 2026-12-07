@@ -13,54 +13,30 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+///////////////////////////////////////////////////////////////////////////////
+// THIS FILE IS IMMUTABLE. DO NOT EDIT IN ANY CASE.                          //
+///////////////////////////////////////////////////////////////////////////////
+
+// This file is a snapshot of an AIDL file. Do not edit it manually. There are
+// two cases:
+// 1). this is a frozen version file - do not edit this in any case.
+// 2). this is a 'current' file. If you make a backwards compatible change to
+//     the interface (from the latest frozen version), the build system will
+//     prompt you to update this file with `m <name>-update-api`.
+//
+// You must not make a backward incompatible change to any AIDL file built
+// with the aidl_interface module type with versions property set. The module
+// type is used to build AIDL files in a way that they can be used across
+// independently updatable components of the system. If a device is shipped
+// with such a backward incompatible change, it has a high risk of breaking
+// later when a module using the interface is updated, e.g., Mainline modules.
 
 package android.system.keystore2;
-
-import android.system.keystore2.Domain;
-
-/**
- * The key descriptor designates a key stored in keystore in different ways.
- * based on the given domain specifier.
- *
- * Domain::APP: The `nspace` field is ignored, and the caller's uid is used instead.
- *              The access tuple is `(App, caller_uid, alias)`.
- * Domain::SELINUX: The `nspace` field is used.
- *              The access tuple is `(SELinux, nspace, alias)`.
- * Domain::GRANT: The `nspace` field holds a grant id. The key_id is looked up
- *              in the grant database and the key is accessed by the key_id.
- * Domain::KEY_ID: The `nspace` field holds the `key_id` which can be used
- *              to access the key directly.
- *              While alias based key descriptors can yield different keys every time they are
- *              used because aliases can be rebound to newly generated or imported keys, the key
- *              id is unique for a given key. Using a key by its key id in subsequent Keystore
- *              calls guarantees that the private/secret key material used corresponds to the
- *              metadata previously loaded using `loadKeyEntry`. The key id does not protect
- *              against rebinding, but if the corresponding alias was rebound the key id ceases
- *              to be valid, thereby, indicating to the caller that the previously loaded
- *              metadata and public key material no longer corresponds to the key entry.
- *
- *              Note: Implementations must choose the key id as 64bit random number. So there is
- *              a minimal non-zero change of a collision with a previously existing key id.
- * Domain::BLOB: The `blob` field holds the key blob. It is not in the database.
- *
- * The key descriptor is used by various API calls. In any case, the implementation
- * must perform appropriate access control to assure that the caller has access
- * to the given key for the given request. In case of `Domain::BLOB` the implementation
- * must additionally check if the caller has `ManageBlob` permission. See KeyPermission.aidl.
- * @hide
- */
-@VintfStability
-@RustDerive(Clone=true, Eq=true, PartialEq=true, Ord=true, PartialOrd=true)
+/* @hide */
+@RustDerive(Clone=true, Eq=true, Ord=true, PartialEq=true, PartialOrd=true) @VintfStability
 parcelable KeyDescriptor {
-    Domain domain = Domain.APP;
-    long nspace; /* namespace is a keyword in C++, so we had a to pick a different field name. */
-    /**
-     * A free form string denoting the key, chosen by the client.
-     */
-    @nullable String alias;
-    /**
-     * An opaque blob. This blob is represents a KeyMint key. It is encrypted
-     * and cannot be interpreted by the client.
-     */
-    @nullable byte[] blob;
+  android.system.keystore2.Domain domain = android.system.keystore2.Domain.APP;
+  long nspace;
+  @nullable String alias;
+  @nullable byte[] blob;
 }

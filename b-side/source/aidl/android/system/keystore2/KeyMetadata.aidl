@@ -13,51 +13,32 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+///////////////////////////////////////////////////////////////////////////////
+// THIS FILE IS IMMUTABLE. DO NOT EDIT IN ANY CASE.                          //
+///////////////////////////////////////////////////////////////////////////////
+
+// This file is a snapshot of an AIDL file. Do not edit it manually. There are
+// two cases:
+// 1). this is a frozen version file - do not edit this in any case.
+// 2). this is a 'current' file. If you make a backwards compatible change to
+//     the interface (from the latest frozen version), the build system will
+//     prompt you to update this file with `m <name>-update-api`.
+//
+// You must not make a backward incompatible change to any AIDL file built
+// with the aidl_interface module type with versions property set. The module
+// type is used to build AIDL files in a way that they can be used across
+// independently updatable components of the system. If a device is shipped
+// with such a backward incompatible change, it has a high risk of breaking
+// later when a module using the interface is updated, e.g., Mainline modules.
 
 package android.system.keystore2;
-
-import android.hardware.security.keymint.SecurityLevel;
-import android.system.keystore2.Authorization;
-import android.system.keystore2.IKeystoreSecurityLevel;
-import android.system.keystore2.KeyDescriptor;
-
-/**
- * Metadata of a key entry including the key characteristics `authorizations`
- * security level `securityLevel` and a key id based key descriptor.
- * See KeyDescriptor.aidl for the benefits of key id based key descriptor usage.
- * @hide
- */
+/* @hide */
 @VintfStability
 parcelable KeyMetadata {
-    /**
-     * The KeyId based key descriptor. Using this key descriptor for subsequent
-     * operations ensures that the private key material used in those operations
-     * corresponds to the meta data in this structure. Alias based key descriptors
-     * may point to a different key if the alias was rebound in the meantime.
-     */
-    KeyDescriptor key;
-    /**
-     * The security level that the key resides in.
-     * TODO, we could also take this from the origin tag in authorizations.
-     */
-    SecurityLevel keySecurityLevel = SecurityLevel.SOFTWARE;
-    /**
-     * The authorizations describing the key, e.g., the algorithm, key size,
-     * permissible purposes, digests and paddings, as well as usage restrictions,
-     * e.g., whether or not user authorization is required.
-     */
-    Authorization[] authorizations;
-    /**
-     * The public certificate if the requested key is an asymmetric key.
-     */
-    @nullable byte[] certificate;
-    /**
-     * The certificate chain if the key has one, e.g., if the key was generated with
-     * attestation or if the client installed one using `updateSubcomponent`.
-     */
-    @nullable byte[] certificateChain;
-    /**
-     * The time of the last modification in milliseconds since January 1st 1970.
-     */
-    long modificationTimeMs;
+  android.system.keystore2.KeyDescriptor key;
+  android.hardware.security.keymint.SecurityLevel keySecurityLevel = android.hardware.security.keymint.SecurityLevel.SOFTWARE;
+  android.system.keystore2.Authorization[] authorizations;
+  @nullable byte[] certificate;
+  @nullable byte[] certificateChain;
+  long modificationTimeMs;
 }

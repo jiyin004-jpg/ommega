@@ -2,6 +2,7 @@ use std::{fs, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=aidl");
+    println!("cargo:rerun-if-changed=aidl/android/system/keystore2");
     println!("cargo:rerun-if-changed=aidl/vendor/trustonic/hardware/soter");
     println!("cargo:rerun-if-changed=aidl/vendor/qti/hardware/soter");
     println!("cargo:rerun-if-changed=build.rs");
@@ -19,6 +20,8 @@ fn main() {
         // marshalled by hand in `src/soter/`.
         .include_dir(PathBuf::from("aidl/vendor/trustonic/hardware/soter"))
         .include_dir(PathBuf::from("aidl/vendor/qti/hardware/soter"))
+        // keystore2 的 AIDL：StrongBox 出证要经它（RKP-only 机型只有 keystore2 能出真 SE 链）
+        .include_dir(PathBuf::from("aidl/android/system/keystore2"))
         .output(PathBuf::from("aidl.rs"));
 
     let keymint_dir = "aidl/android/hardware/security/keymint";
@@ -33,6 +36,13 @@ fn main() {
     for name in ["Timestamp.aidl", "TimeStampToken.aidl"] {
         let path = PathBuf::from("aidl/android/hardware/security/secureclock").join(name);
         aidl = aidl.source(path);
+    }
+
+    for entry in fs::read_dir("aidl/android/system/keystore2").unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) == Some("aidl") {
+            aidl = aidl.source(path);
+        }
     }
 
     for soter_dir in [

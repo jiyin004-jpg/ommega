@@ -890,7 +890,7 @@ fn append_issuer_chain(chain: &mut Vec<Vec<u8>>, parent: &[Vec<u8>]) -> Result<(
     Ok(())
 }
 
-fn build_attestation_params(
+pub(crate) fn build_attestation_params(
     app_id_der: &[u8],
     challenge: &[u8],
     spec: &KeySpec,
