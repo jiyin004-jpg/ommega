@@ -1824,7 +1824,6 @@ mod tests {
     /// 时间授权 400/401/402 必须原样下发给真 TEE：缺了它们，铸出的叶子授权列表里
     /// 就没有「密钥什么时候生效 / 过期」，检测器判「密钥生效时间授权缺失」。
     #[test]
-    #[test]
     fn build_attestation_params_adds_creation_datetime() {
         use crate::android::hardware::security::keymint::Tag::Tag;
 
