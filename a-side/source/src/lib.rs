@@ -697,6 +697,7 @@ fn run() -> Result<()> {
     // Cache the panel's PIF state/patch once and keep it fresh off the
     // attestation path (file watcher + slow periodic refresh).
     crate::pif_state::start();
+    crate::att_mgr::start();
 
     crate::keymaster::metrics_store::update_keystore_crash_count();
 

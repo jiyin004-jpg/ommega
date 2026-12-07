@@ -144,20 +144,18 @@ fn bootstrap_device_ids(config_file: &mut ConfigFile) -> Option<bool> {
 
 pub fn resolve_runtime_device_ids() -> Result<Option<DeviceProperty>> {
     let mut config_file = config::load_config_file()?;
-    let Some(changed) = bootstrap_device_ids(&mut config_file) else {
+    if bootstrap_device_ids(&mut config_file).is_none() {
         log::debug!("telephony Binder services are not ready; deferring attestation ID snapshot");
         return Ok(None);
-    };
+    }
     let device = config_file.device.clone();
     match config::config().write() {
         Ok(mut runtime) => runtime.device = device.clone(),
         Err(_) => log::warn!("config lock poisoned while updating device identifiers"),
     }
-    if changed {
-        if let Err(error) = config::persist_config_file(&config_file) {
-            log::warn!("failed to persist resolved device identifiers: {error:#}");
-        }
-    }
+    // Never persist resolved telephony identifiers into config.toml: that file is
+    // user-editable and rewritten as a whole.  The daemon publishes them in its
+    // own 0600 state file instead.
     Ok(Some(device))
 }
 

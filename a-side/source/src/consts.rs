@@ -53,6 +53,12 @@ pub const PATCH_STATE: &str = "/data/misc/keystore/ommega/patch.state";
 pub const PROPS_CONF: &str = "/data/adb/ommega/conf/props.conf";
 /// 内置 PIF 的 profile（面板写、app 与 TA 读）。
 pub const PIF_PROFILE: &str = "/data/misc/keystore/ommega/data/pif_fingerprint.json";
+/// daemon 用 system 子进程解析出的 IMEI/IMEI2/MEID。
+///
+/// 单独落在 `data/`（0600 keystore）而不是 `config.toml`：这是设备标识，
+/// 不能跟面板可编辑、会被整体回写的配置混在一起。文件带 `boot_id`，
+/// TA 只接受本机本次开机写的那份。
+pub const TELEPHONY_IDS: &str = "/data/misc/keystore/ommega/data/telephony_ids";
 /// PIF 设备表缓存（面板打开时先读它，避免等 GitHub）。
 pub const PIF_CATALOG_CACHE: &str = "/data/misc/keystore/ommega/data/pif_catalog_cache.json";
 
