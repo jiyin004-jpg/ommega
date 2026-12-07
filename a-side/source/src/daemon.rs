@@ -89,6 +89,315 @@ fn module_info_sync_loop() {
     }
 }
 
+/// How long the system-uid reader keeps waiting for telephony to come up.
+///
+/// The daemon starts in post-fs-data, before system_server registers the
+/// `phone`/`iphonesubinfo` Binder services.  A one-shot attempt at startup
+/// therefore always reports every service as unavailable.
+const TELEPHONY_SEED_WAIT: Duration = Duration::from_secs(120);
+/// Interval between telephony read attempts inside that window.
+const TELEPHONY_SEED_INTERVAL: Duration = Duration::from_secs(2);
+/// With the Binder services registered, give up after this many consecutive
+/// rounds without a new identifier (device without telephony, or absent slot).
+const TELEPHONY_SEED_QUIET_ROUNDS: u8 = 15;
+
+/// Fork the system-uid reader while the daemon is still single-threaded.
+///
+/// Returns `(pid, read_fd)` for [`finish_telephony_seed`], or `None` when an
+/// existing sidecar is reused or the config disables auto-fill.  The child
+/// waits for telephony by itself, so daemon startup is not delayed.
+fn start_telephony_seed() -> Option<(libc::pid_t, libc::c_int)> {
+    let Ok(config_file) = crate::config::load_config_file() else {
+        log("telephony ID seed: cannot read config.toml");
+        return None;
+    };
+    if config_file.device.override_telephony_properties {
+        return None;
+    }
+
+    // IMEIs are stable for the life of the device, so a previously persisted
+    // sidecar is authoritative across reboots: reuse it and skip the system-uid
+    // telephony probe entirely (no startup wait).  Delete the file to force a
+    // fresh read.
+    if crate::att_mgr::load_telephony_ids().is_some() {
+        log("telephony ID seed: reusing persisted telephony_ids");
+        return None;
+    }
+
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        log("telephony ID seed: pipe failed");
+        return None;
+    }
+    let (read_fd, write_fd) = (fds[0], fds[1]);
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        log("telephony ID seed: fork failed");
+        return None;
+    }
+    if pid == 0 {
+        // Child: no logging and no daemon locks — only the direct Binder calls.
+        unsafe { libc::close(read_fd) };
+        read_telephony_ids_as_system(write_fd);
+        unsafe { libc::_exit(0) };
+    }
+
+    unsafe { libc::close(write_fd) };
+    Some((pid, read_fd))
+}
+
+/// Child half of the seed: drop to system (uid 1000), where telephony accepts
+/// the `android` package, then wait for the Binder services and read the IDs.
+fn read_telephony_ids_as_system(write_fd: libc::c_int) {
+    let system = kmr_common::consts::AID_SYSTEM;
+    let dropped = unsafe {
+        libc::setgroups(0, std::ptr::null()) == 0
+            && libc::setgid(system as libc::gid_t) == 0
+            && libc::setuid(system as libc::uid_t) == 0
+    };
+    if !dropped {
+        write_all(write_fd, b"drop_err\tfailed to drop to system uid\n");
+        return;
+    }
+
+    let deadline = std::time::Instant::now() + TELEPHONY_SEED_WAIT;
+    let mut ids: [Option<String>; 3] = [None, None, None];
+    let mut errors: [Option<String>; 3] = [None, None, None];
+    let mut quiet_rounds: u8 = 0;
+    let mut empty_rounds: u8 = 0;
+    loop {
+        let mut new_value = false;
+        let mut services_unavailable = false;
+        for (index, read) in [
+            (0usize, crate::plat::resetprop::read_imei_direct(0)),
+            (1, crate::plat::resetprop::read_imei_direct(1)),
+            (2, crate::plat::resetprop::read_meid_direct(0)),
+        ] {
+            match read {
+                Ok(Some(value)) => {
+                    if ids[index].as_deref() != Some(value.as_str()) {
+                        ids[index] = Some(value);
+                        new_value = true;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if crate::plat::resetprop::is_binder_service_unavailable(&error) {
+                        services_unavailable = true;
+                    }
+                    let message = format!("{error:#}").replace(['\n', '\r', '\t'], " ");
+                    errors[index] = Some(message);
+                }
+            }
+        }
+
+        let have_value = ids.iter().any(Option::is_some);
+        if services_unavailable {
+            quiet_rounds = 0;
+            empty_rounds = 0;
+        } else if have_value {
+            empty_rounds = 0;
+            quiet_rounds = if new_value { 0 } else { quiet_rounds + 1 };
+        } else {
+            quiet_rounds = 0;
+            empty_rounds += 1;
+        }
+
+        // Two unchanged rounds after the first hit: slot 1/MEID had time to
+        // report as well.  Without any hit, stop once the services have been
+        // up for a while (a device with no usable telephony identifiers).
+        if have_value && quiet_rounds >= 2 {
+            break;
+        }
+        if empty_rounds >= TELEPHONY_SEED_QUIET_ROUNDS {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(TELEPHONY_SEED_INTERVAL);
+    }
+
+    let mut out = String::new();
+    for (index, key) in ["imei", "imei2", "meid"].iter().enumerate() {
+        if let Some(value) = &ids[index] {
+            out.push_str(&format!("{key}\t{value}\n"));
+        } else if let Some(error) = &errors[index] {
+            out.push_str(&format!("{key}_err\t{error}\n"));
+        }
+    }
+    write_all(write_fd, out.as_bytes());
+}
+
+/// Parent half of the seed, run in a background thread: collect the child's
+/// result, persist it atomically, and log probe failures.
+fn finish_telephony_seed(pid: libc::pid_t, read_fd: libc::c_int) {
+    let output = read_child_output(read_fd, TELEPHONY_SEED_WAIT + Duration::from_secs(30));
+    unsafe { libc::close(read_fd) };
+    let mut status = 0;
+    if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == 0 {
+        // The child is still alive after the read timeout; do not leave it behind.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, &mut status, 0);
+        }
+        log("telephony ID seed: helper timed out");
+        return;
+    }
+
+    let Some(output) = output else {
+        log("telephony ID seed: no output from helper");
+        return;
+    };
+    let mut imei = None;
+    let mut imei2 = None;
+    let mut meid = None;
+    let mut failures = Vec::new();
+    for line in output.lines() {
+        let Some((key, value)) = line.split_once('\t') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key {
+            "imei" => imei = Some(value.to_string()),
+            "imei2" => imei2 = Some(value.to_string()),
+            "meid" => meid = Some(value.to_string()),
+            "drop_err" | "imei_err" | "imei2_err" | "meid_err" => {
+                failures.push(format!("{key}: {value}"));
+            }
+            _ => {}
+        }
+    }
+    for failure in &failures {
+        log(&format!("telephony ID seed: {failure}"));
+    }
+
+    if imei.is_some() || imei2.is_some() || meid.is_some() {
+        match write_telephony_ids(imei.as_deref(), imei2.as_deref(), meid.as_deref()) {
+            Ok(()) => log("telephony ID seed: telephony_ids persisted"),
+            Err(error) => log(&format!("telephony ID seed: persist failed: {error:#}")),
+        }
+    } else {
+        log("telephony ID seed: no usable identifiers");
+    }
+}
+
+/// Write the daemon-owned identity file.  It is deliberately **not** config.toml:
+/// the values are device identifiers, and config.toml is user-editable and gets
+/// rewritten as a whole by other processes.
+fn write_telephony_ids(
+    imei: Option<&str>,
+    imei2: Option<&str>,
+    meid: Option<&str>,
+) -> std::io::Result<()> {
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+    let mut body = format!("boot_id={}\n", boot_id.trim());
+    body.push_str("source=telephony\n");
+    for (key, value) in [("imei", imei), ("imei2", imei2), ("meid", meid)] {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            body.push_str(&format!("{key}={value}\n"));
+        }
+    }
+
+    write_telephony_ids_file(body.as_bytes())
+}
+
+fn write_telephony_ids_file(body: &[u8]) -> std::io::Result<()> {
+    use nix::fcntl::{open, openat, renameat, OFlag};
+    use nix::sys::stat::Mode;
+    use nix::unistd::{unlinkat, UnlinkatFlags};
+    use std::{io::Write, os::fd::AsRawFd};
+
+    // The module layout creates these directories before the daemon starts.
+    // Open each one without following links and keep subsequent writes relative
+    // to the opened directory, even if its pathname changes.
+    let dir_flags = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let keystore = open("/data/misc/keystore", dir_flags, Mode::empty())?;
+    let ommega = openat(&keystore, "ommega", dir_flags, Mode::empty())?;
+    let data = openat(&ommega, "data", dir_flags, Mode::empty())?;
+    let destination = Path::new(crate::consts::TELEPHONY_IDS)
+        .file_name()
+        .expect("telephony state path has a filename");
+    let tmp = format!(".telephony_ids.tmp.{}", std::process::id());
+    let temp_flags =
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut file = fs::File::from(openat(
+        &data,
+        tmp.as_str(),
+        temp_flags,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )?);
+
+    let result = (|| {
+        file.write_all(body)?;
+        if unsafe {
+            libc::fchown(
+                file.as_raw_fd(),
+                kmr_common::consts::KEYSTORE_UID,
+                kmr_common::consts::KEYSTORE_GID,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.sync_all()?;
+        renameat(&data, tmp.as_str(), &data, destination)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unlinkat(&data, tmp.as_str(), UnlinkatFlags::NoRemoveDir);
+    }
+    result
+}
+
+fn write_all(fd: libc::c_int, mut data: &[u8]) {
+    while !data.is_empty() {
+        let written = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+        if written <= 0 {
+            return;
+        }
+        data = &data[written as usize..];
+    }
+}
+
+fn read_child_output(fd: libc::c_int, timeout: Duration) -> Option<String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pollfd, 1, remaining.as_millis() as i32) };
+        if ready <= 0 {
+            return None;
+        }
+        let read = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if read <= 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..read as usize]);
+        if out.len() >= 4096 {
+            break;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// 守护进程入口。`extra` 是原始参数里除 `--daemon` 以外的部分，原样交给 keymint。
 pub fn run(extra: Vec<String>) -> ! {
     // cwd 不能留在模块目录：`/proc/<pid>/cwd` 一读就露出模块文件。
@@ -114,13 +423,22 @@ pub fn run(extra: Vec<String>) -> ! {
     // 不会即时改运行时；这样属性和证书永远是同一份，不会一边新一边旧。
     normalize_all();
     // 先把 props.conf 的基线取下来，别把开机后头几秒内的保存当成“首轮基线”吞掉。
+    // 必须排在身份采集之前：子进程可能还在等 telephony 起来，期间的面板保存要能在
+    // 下一拍被比对出来，而不是被当成初始基线。
     watch_props_conf();
+    // In-process KeyMint 读不到 IMEI。fork 必须在起线程之前做；daemon 在
+    // post-fs-data 就起来了，那时 telephony 服务还没注册，所以子进程自己等，
+    // 结果由后台线程落盘，不拖慢 keymint 启动。
+    let telephony_seed = start_telephony_seed();
     // AAID 兜底表跑在单独线程里：里面要 fork 一次 `pm`，不能拖住主循环。
     std::thread::spawn(aaid_sync_loop);
     // 看护线程：每 5 秒确认注入器与 adbr 在位，不在就重拉。
     std::thread::spawn(supervisor_loop);
     // 把 init 命名空间的最终 APEX 列表同步给 inproc（keystore2 看到的是早期副本）。
     std::thread::spawn(module_info_sync_loop);
+    if let Some((pid, read_fd)) = telephony_seed {
+        std::thread::spawn(move || finish_telephony_seed(pid, read_fd));
+    }
 
     let mut last_sync = std::time::Instant::now();
     let started = std::time::Instant::now();

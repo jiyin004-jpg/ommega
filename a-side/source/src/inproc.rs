@@ -200,6 +200,7 @@ fn start() -> Result<HashMap<&'static str, SIBinder>> {
     // Same low-frequency PIF cache as the standalone HAL path.  `start()` is
     // idempotent, so both service layouts can call it.
     crate::pif_state::start();
+    crate::att_mgr::start();
     crate::repair_ommega_data_files();
     crate::keymaster::metrics_store::update_keystore_crash_count();
 

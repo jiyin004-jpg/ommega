@@ -792,18 +792,26 @@ impl KeyMintTa {
 
     /// Retrieve the attestation ID information for the device, if available.
     fn get_attestation_ids(&self) -> Option<Arc<AttestationIdInfo>> {
-        if self.attestation_id_info.borrow().is_none() {
-            if let Some(get_ids_impl) = self.dev.attest_ids.as_ref() {
-                // Attestation IDs are not populated, but we have a trait implementation that
-                // may provide them.
-                match get_ids_impl.get_ids() {
-                    Ok(Some(ids)) => *self.attestation_id_info.borrow_mut() = Some(Arc::new(ids)),
-                    Ok(None) => warn!("Attestation IDs not yet available"),
-                    Err(e) => error!("Failed to retrieve attestation IDs: {e:?}"),
-                }
+        // IDs provisioned externally (only possible when there is no device-side
+        // provider) are authoritative and stay cached.
+        if let Some(ids) = self.attestation_id_info.borrow().as_ref() {
+            return Some(Arc::clone(ids));
+        }
+        // Otherwise ask the device every time: its implementation owns the cache
+        // and can refresh after the daemon seeds new telephony identifiers.  A
+        // TA-level copy would keep a stale snapshot for the life of the process.
+        let get_ids_impl = self.dev.attest_ids.as_ref()?;
+        match get_ids_impl.get_ids() {
+            Ok(Some(ids)) => Some(Arc::new(ids)),
+            Ok(None) => {
+                warn!("Attestation IDs not yet available");
+                None
+            }
+            Err(e) => {
+                error!("Failed to retrieve attestation IDs: {e:?}");
+                None
             }
         }
-        self.attestation_id_info.borrow().as_ref().cloned()
     }
 
     /// Retrieve the DICE info for the device, if available.

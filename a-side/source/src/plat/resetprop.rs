@@ -170,6 +170,20 @@ pub fn runtime_get_meid_for_slot(slot: i32) -> Result<Option<String>> {
     runtime_get_phone_identifier(PhoneIdentifierKind::Meid, slot)
 }
 
+/// Read one telephony identifier *without* the forked helper.
+///
+/// Only call this from a process whose uid owns the `android` package (the
+/// system uid, 1000).  The daemon uses it in a one-shot child that drops to
+/// system before touching Binder; the in-process KeyMint payload (keystore
+/// uid 1017) cannot use this path.
+pub(crate) fn read_imei_direct(slot: i32) -> Result<Option<String>> {
+    execute_phone_identifier(PhoneIdentifierKind::Imei, slot)
+}
+
+pub(crate) fn read_meid_direct(slot: i32) -> Result<Option<String>> {
+    execute_phone_identifier(PhoneIdentifierKind::Meid, slot)
+}
+
 fn runtime_get_phone_identifier(kind: PhoneIdentifierKind, slot: i32) -> Result<Option<String>> {
     if !matches!(slot, 0 | 1) {
         bail!("unsupported phone slot {slot}");
