@@ -13,28 +13,31 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-///////////////////////////////////////////////////////////////////////////////
-// THIS FILE IS IMMUTABLE. DO NOT EDIT IN ANY CASE.                          //
-///////////////////////////////////////////////////////////////////////////////
-
-// This file is a snapshot of an AIDL file. Do not edit it manually. There are
-// two cases:
-// 1). this is a frozen version file - do not edit this in any case.
-// 2). this is a 'current' file. If you make a backwards compatible change to
-//     the interface (from the latest frozen version), the build system will
-//     prompt you to update this file with `m <name>-update-api`.
-//
-// You must not make a backward incompatible change to any AIDL file built
-// with the aidl_interface module type with versions property set. The module
-// type is used to build AIDL files in a way that they can be used across
-// independently updatable components of the system. If a device is shipped
-// with such a backward incompatible change, it has a high risk of breaking
-// later when a module using the interface is updated, e.g., Mainline modules.
 
 package android.system.keystore2;
-/* @hide */
+
+import android.system.keystore2.IKeystoreSecurityLevel;
+import android.system.keystore2.KeyMetadata;
+
+/**
+ * This includes the metadata of the requested key and the security level interface
+ * corresponding to the key's security level.
+ * @hide
+ */
 @VintfStability
 parcelable KeyEntryResponse {
-  @nullable android.system.keystore2.IKeystoreSecurityLevel iSecurityLevel;
-  android.system.keystore2.KeyMetadata metadata;
+    /**
+     * The security level interface is served by the Keystore instance
+     * that corresponds to the key's security level. It can be used to start
+     * operations, generate, and import keys. This field is optional,
+     * it is only populated by `IKeystoreService::getKeyEntry`.
+     */
+    @nullable IKeystoreSecurityLevel iSecurityLevel;
+    /**
+     * The KeyId based key descriptor. Using this key descriptor for subsequent
+     * operations ensures that the private key material used in those operations
+     * corresponds to the meta data in this structure. Alias based key descriptors
+     * may point to a different key if the alias was rebound in the meantime.
+     */
+    KeyMetadata metadata;
 }

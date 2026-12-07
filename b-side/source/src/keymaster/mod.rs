@@ -3,7 +3,6 @@ pub mod attest_proxy;
 // 等编码/回包两面的单测把形状钉死之后，再由 `relay_tee::get_real_keymint` 接进来。
 #[allow(dead_code)]
 pub mod hidl_km;
-pub mod keystore2_client;
 pub mod relay_tee;
 pub mod session_db;
 pub mod tee_ops;
