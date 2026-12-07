@@ -680,6 +680,7 @@ fn http_request_with(
     url: &str,
     headers: &[(String, String)],
     body: Option<&[u8]>,
+    timeout: Option<Duration>,
 ) -> Result<(u16, Vec<u8>)> {
     let method = method
         .parse::<Method>()
@@ -691,6 +692,10 @@ fn http_request_with(
     }
     if let Some(b) = body {
         req = req.body(b.to_vec());
+    }
+    // 走建钥/签名这条路的小请求可以自己压一个更短的超时；大请求按客户端的默认来。
+    if let Some(timeout) = timeout {
+        req = req.timeout(timeout);
     }
 
     let resp = req
@@ -805,6 +810,7 @@ impl RemoteRelay {
             &url,
             &headers,
             Some(body_str.as_bytes()),
+            None,
         ) {
             Ok(v) => v,
             Err(first) => {
@@ -819,6 +825,7 @@ impl RemoteRelay {
                     &url,
                     &headers,
                     Some(body_str.as_bytes()),
+                    None,
                 )
                 .map_err(|second| anyhow!("{first:#}; retry also failed: {second:#}"))?
             }
@@ -1402,6 +1409,9 @@ const AUTH_BOUND_TTL: Duration = Duration::from_secs(60);
 /// 拿不到策略（旧中继没这个字段 / 网络不通）时的退避：这段时间一律按本地走，
 /// 也就是改这一版之前的行为，不会因为问不到就把认证绑定的钥匙送去远程。
 const AUTH_BOUND_FAIL_TTL: Duration = Duration::from_secs(30);
+/// 问 `auth_bound` 那笔 `/api/health/` 的上限。它跑在 TA 的建钥路径上，中继卡住时
+/// 最多等这么久就按「取不到」处理，别把一次 generateKey 拖成客户端读超时。
+const AUTH_BOUND_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy)]
 struct AuthBoundCache {
@@ -1445,7 +1455,17 @@ fn fetch_auth_bound() -> Option<kmr_ta::device::AuthBoundRoute> {
     let url = format!("{}/api/health/", RemoteRelay::base_url().ok()?);
     let client = get_client().ok()?;
     let headers = vec![("X-Relay-Token".to_string(), RemoteRelay::token().ok()?)];
-    let (status, body) = http_request_with(&client, "GET", &url, &headers, None).ok()?;
+    // 这笔探针跑在建钥路径上（TA 里同步调用）：中继卡住时最多等 3 秒，拿不到就按
+    // 本地走，不能让它把一次 generateKey 拖到客户端读超时。
+    let (status, body) = http_request_with(
+        &client,
+        "GET",
+        &url,
+        &headers,
+        None,
+        Some(AUTH_BOUND_PROBE_TIMEOUT),
+    )
+    .ok()?;
     if !(200..300).contains(&status) {
         log::debug!("relay health returned HTTP {status}");
         return None;
