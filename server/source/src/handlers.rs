@@ -610,16 +610,27 @@ async fn run_smart_strongbox_attest(
                     .and_then(Value::as_str)
                     .unwrap_or("strongbox attestation refused by B device")
                     .to_string();
-                tracing::info!(
-                    "run_smart_strongbox: B StrongBox present but not usable (kind={kind}) -> surfaced to A: {msg}"
-                );
-                // HTTP 200: the A-side only inspects 2xx bodies, so the
-                // `relay_error_kind` marker must ride a success-status response.
-                return Json(json!({
-                    "error": msg,
-                    "relay_error_kind": kind,
-                }))
-                .into_response();
+                // `strongbox_unprovisioned`（-74）不是「这次不行」，而是**这台设备的
+                // SE 里没有 batch 证明密钥**：RKP-only 的机型（Android 14 之后很常见）
+                // 就是这个状态，真机自己的 keystore2 也一样不拿 HAL 的 batch 路径，
+                // 而是走 RKP。再派给它一百次也还是 -74，所以这里不再把错误甩给 A 端，
+                // 直接走下面的身份 keybox 层 —— 那才是这类机型唯一诚实的 StrongBox 来源。
+                if kind == "strongbox_unprovisioned" {
+                    tracing::info!(
+                        "run_smart_strongbox: B({device_id}) 的 StrongBox 没有 batch 证明密钥（RKP-only 机型），改由身份 keybox 铸证：{msg}"
+                    );
+                } else {
+                    tracing::info!(
+                        "run_smart_strongbox: B StrongBox present but not usable (kind={kind}) -> surfaced to A: {msg}"
+                    );
+                    // HTTP 200: the A-side only inspects 2xx bodies, so the
+                    // `relay_error_kind` marker must ride a success-status response.
+                    return Json(json!({
+                        "error": msg,
+                        "relay_error_kind": kind,
+                    }))
+                    .into_response();
+                }
             }
             // No usable StrongBox verdict (HAL absent / timeout / empty chain /
             // foreign error text): fall through to the stored keybox below.
