@@ -34,14 +34,8 @@ pub fn mint_strongbox(
 ) -> Result<Vec<Vec<u8>>> {
     let service: Strong<dyn IKeystoreService> =
         hub::check_interface(KEYSTORE2_SERVICE).context("bind keystore2")?;
-    // 调试开关：OMMEGA_KS2_LEVEL=1 时改走 TEE，用来对照「参数对不对」和「SB 缺 AK」
-    // 这两件事（TEE 有 batch key，keystore2 能直接签叶子）。
-    let want = match std::env::var("OMMEGA_KS2_LEVEL").as_deref() {
-        Ok("1") => KmSecurityLevel::TRUSTED_ENVIRONMENT,
-        _ => KmSecurityLevel::STRONGBOX,
-    };
     let level: Strong<dyn IKeystoreSecurityLevel> = service
-        .r#getSecurityLevel(want)
+        .r#getSecurityLevel(KmSecurityLevel::STRONGBOX)
         .map_err(|e| anyhow!("keystore2 getSecurityLevel(STRONGBOX) 失败: {e}"))?;
 
     // 参数用跟直连 HAL 完全相同的那一套（用途/摘要/曲线/挑战/appid/认证标签…），
@@ -62,34 +56,8 @@ pub fn mint_strongbox(
         r#blob: None,
     };
 
-    // StrongBox 的 per-key 叶子要由 SE 用 rkpd 放进去的 RKP 证明密钥签；不给 AK 时
-    // keystore2 只会把 RKP 组件证书当链返回（叶子没有 challenge/AAID）。所以先向 rkpd
-    // 要一把 AK 的 keyblob 带下去；拿不到就退回原行为。
-    let rkpc_irpc = if matches!(want, KmSecurityLevel::STRONGBOX) {
-        "android.hardware.security.keymint.IRemotelyProvisionedComponent/strongbox"
-    } else {
-        "android.hardware.security.keymint.IRemotelyProvisionedComponent/default"
-    };
-    let ak = match crate::keymaster::rkp_client::rkp_key_blob(rkpc_irpc, 0) {
-        Ok(blob) => {
-            log::info!(
-                "keystore2: 拿到 RKP 证明密钥（{}B），用它签叶子",
-                blob.len()
-            );
-            Some(KeyDescriptor {
-                r#domain: KsDomain::APP,
-                r#nspace: 0,
-                r#alias: None,
-                r#blob: Some(blob),
-            })
-        }
-        Err(e) => {
-            log::warn!("keystore2: 取 RKP 证明密钥失败（{e:#}），这一笔不带 AK");
-            None
-        }
-    };
     let metadata = level
-        .r#generateKey(&key, ak.as_ref(), &aidl_params, 0, &[])
+        .r#generateKey(&key, None, &aidl_params, 0, &[])
         .map_err(|e| anyhow!("keystore2 generateKey(STRONGBOX) 失败: {e}"))?;
 
     // 铸完立刻删：这把键只为拿链，私钥不该在 SE 里留着。

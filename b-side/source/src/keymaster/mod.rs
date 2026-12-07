@@ -5,6 +5,5 @@ pub mod attest_proxy;
 pub mod hidl_km;
 pub mod keystore2_client;
 pub mod relay_tee;
-pub mod rkp_client;
 pub mod session_db;
 pub mod tee_ops;
