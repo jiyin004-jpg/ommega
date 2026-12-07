@@ -1846,6 +1846,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn build_attestation_params_forwards_time_authorization() {
         use crate::android::hardware::security::keymint::KeyParameterValue::KeyParameterValue as KmKeyParameterValue;
         use crate::android::hardware::security::keymint::Tag::Tag;
