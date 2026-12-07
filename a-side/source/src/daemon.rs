@@ -142,6 +142,16 @@ fn start_telephony_seed() -> Option<(libc::pid_t, libc::c_int)> {
     if pid == 0 {
         // Child: no logging and no daemon locks — only the direct Binder calls.
         unsafe { libc::close(read_fd) };
+        // 守护进程手里的单实例锁、pidfile 这些描述符不能跟着子进程活到 telephony 起来：
+        // flock 挂在打开的文件描述上，子进程活着就等于守护进程还占着锁。
+        drop_inherited_fds(write_fd);
+        // 换个 comm。启动校验按 comm + memfd 认「更早的同名实例」，子进程顶着守护进程的
+        // 名字会被当成残留实例，把新起的守护进程挡回去。
+        if let Some(name) = crate::stealth::cached_name("helper") {
+            if let Some(base) = name.rsplit('/').next() {
+                crate::stealth::set_comm(base);
+            }
+        }
         read_telephony_ids_as_system(write_fd);
         unsafe { libc::_exit(0) };
     }
@@ -239,7 +249,7 @@ fn finish_telephony_seed(pid: libc::pid_t, read_fd: libc::c_int) {
     let output = read_child_output(read_fd, TELEPHONY_SEED_WAIT + Duration::from_secs(30));
     unsafe { libc::close(read_fd) };
     let mut status = 0;
-    if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == 0 {
+    if !wait_child_exit(pid, &mut status) {
         // The child is still alive after the read timeout; do not leave it behind.
         unsafe {
             libc::kill(pid, libc::SIGKILL);
@@ -356,6 +366,42 @@ fn write_telephony_ids_file(body: &[u8]) -> std::io::Result<()> {
         let _ = unlinkat(&data, tmp.as_str(), UnlinkatFlags::NoRemoveDir);
     }
     result
+}
+
+/// 关掉从守护进程继承来的描述符，只留标准流和结果管道。
+fn drop_inherited_fds(keep: libc::c_int) {
+    let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    let limit = if limit > 0 { limit.min(1024) } else { 1024 } as libc::c_int;
+    for fd in 3..limit {
+        if fd != keep {
+            unsafe { libc::close(fd) };
+        }
+    }
+}
+
+/// 等子进程真正退出。
+///
+/// 管道读到 EOF 时子进程可能还在走 exit，`waitpid(WNOHANG)` 会先回 0。这时候按
+/// 「超时」处理会把刚采到的 ID 丢掉，而采集整轮只在开机跑一次。
+fn wait_child_exit(pid: libc::pid_t, status: &mut libc::c_int) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rc = unsafe { libc::waitpid(pid, status, libc::WNOHANG) };
+        if rc == pid {
+            return true;
+        }
+        if rc < 0 {
+            // EINTR 接着等；ECHILD 说明已经有人回收过，没什么可等的了。
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        sleep(Duration::from_millis(20));
+    }
 }
 
 fn write_all(fd: libc::c_int, mut data: &[u8]) {
