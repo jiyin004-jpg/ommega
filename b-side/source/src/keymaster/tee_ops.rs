@@ -1821,8 +1821,8 @@ mod tests {
         assert!(user_auth_param(510, 1).is_err());
     }
 
-    /// 时间授权 400/401/402 必须原样下发给真 TEE：缺了它们，铸出的叶子授权列表里
-    /// 就没有「密钥什么时候生效 / 过期」，检测器判「密钥生效时间授权缺失」。
+    /// CREATION_DATETIME(701) 要自己补：AOSP 由 keystore2 在建钥时加进请求，
+    /// 这条路径绕过 keystore2 直接打 HAL，不下发叶子里就没有 701。
     #[test]
     fn build_attestation_params_adds_creation_datetime() {
         use crate::android::hardware::security::keymint::Tag::Tag;
@@ -1846,6 +1846,8 @@ mod tests {
         }
     }
 
+    /// 时间授权 400/401/402 必须原样下发给真 TEE：缺了它们，铸出的叶子授权列表里
+    /// 就没有「密钥什么时候生效 / 过期」，检测器判「密钥生效时间授权缺失」。
     #[test]
     fn build_attestation_params_forwards_time_authorization() {
         use crate::android::hardware::security::keymint::KeyParameterValue::KeyParameterValue as KmKeyParameterValue;
