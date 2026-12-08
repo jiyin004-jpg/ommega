@@ -124,21 +124,14 @@ prepare_injector() {
 
 expand_shared_restart() {
   if [ -f "$RESTART_ALL_FILE" ]; then
-    : > "$RESTART_FILE"
-    : > "$PEER_RESTART_FILE"
-    rm -f "$RESTART_ALL_FILE"
+    : > "$PEER_RESTART_FILE" && : > "$RESTART_FILE" && rm -f "$RESTART_ALL_FILE"
   fi
 }
 
 consume_restart_request() {
   expand_shared_restart
 
-  if [ -f "$RESTART_FILE" ]; then
-    rm -f "$RESTART_FILE"
-    return 0
-  fi
-
-  return 1
+  [ -f "$RESTART_FILE" ] && rm -f "$RESTART_FILE"
 }
 
 get_keystore_pid() {

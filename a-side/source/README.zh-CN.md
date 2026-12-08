@@ -103,22 +103,21 @@ WebUI 上的 **Mask SOTER** 开关（平铺配置键 `soter_hide`，默认关）
 
 ## 重启 keymint 与 injector
 
-模块带两个后台守护：一个管 `keymint`，一个管 `injector`。重启用：
+后台守护进程读取以下标记，重启对应的运行服务。
 
 ```sh
-# 只换影子 TA：keystore2 不重启
-touch /data/adb/ommega/restart.keymint
-# 只换注入载荷：keystore2 会被替换并重新注入
-touch /data/adb/ommega/restart.injector
-# 两个都换
-touch /data/adb/ommega/restart.all
+# 重启正在运行的独立 HAL
+touch /data/adb/ommega/run/restart.keymint
+# 重启 keystore2 及其中的进程内服务
+touch /data/adb/ommega/run/restart.injector
+# 请求重启两条运行路径
+touch /data/adb/ommega/run/restart.all
 ```
 
-**能用小的就别用大的。** keystore2 里那份载荷是唯一拿着框架解锁材料的地方（auth-bound
-密钥背后的 LSKF 材料），换掉 keystore2 会让之后每一次 auth-bound 密钥初始化都回
-`LOCKED`，直到用户再解锁一次设备。只换了 `keymint` 二进制的话，
-`restart.keymint` 就够，那份材料不受影响；`scripts/deploy_hot_update.py` 会按「到底哪个
-二进制变了」自动选目标（`--restart auto`，默认）。
+`scripts/deploy_hot_update.py` 在模块的 `libs/<abi>/ommega-inject` 路径校验合并二进制。
+默认的 `--restart auto` 会在二进制变更后重启运行服务。`keymint` 重启只适用于正在运行的
+独立 HAL。重启 keystore2 后，使用认证绑定密钥前可能需要再次解锁设备。
+常驻守护程序自身的改动在设备重启后加载。
 
 ## 开源许可
 
