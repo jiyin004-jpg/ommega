@@ -284,6 +284,7 @@ pub const DEFAULT_REAL_APP_PACKAGES: &str = concat!(
     // 只写主包名。`caller_pkg` 来自 packages.list / AAID，天生只是包名、不带冒号；即使哪天
     // 带了 `:tools` / `:push`，`same_app` 也会剥掉后缀再比，一个 App 一条就覆盖它所有进程。
     "com.tencent.mm,",
+    "com.tencent.mobileqq,",
     "com.eg.android.AlipayGphone,",
     // 电商 / 生活服务 / 出行：这几家的支付和实名环节都会走指纹。
     "com.jingdong.app.mall,",
@@ -755,15 +756,16 @@ mod tests {
         .is_some());
     }
 
-    /// 缺省名单里就那几类真会走腾讯 SOTER 的包（微信、支付宝、电商/出行、银行、
+    /// 缺省名单里就那几类真会走腾讯 SOTER 的包（微信、QQ、支付宝、电商/出行、银行、
     /// SOTER 检测器），漏一个就是一台真应用被内置料顶掉。名单外的（含探测/测试类）
     /// 一个都不能在里面。
     #[test]
     fn the_default_package_list_covers_the_known_real_apps() {
         let known = split_list(DEFAULT_REAL_APP_PACKAGES);
         for pkg in [
-            // 真走 SOTER 的两个
+            // 真走 SOTER 的三个
             "com.tencent.mm",
+            "com.tencent.mobileqq",
             "com.eg.android.AlipayGphone",
             // 支付/银行
             "com.unionpay",
@@ -786,8 +788,7 @@ mod tests {
         for pulled in [
             "com.ss.android.ugc.aweme",
             "com.ss.android.ugc.aweme.lite",
-            // QQ / GMS 这些不走腾讯 SOTER 的也保持在外面。
-            "com.tencent.mobileqq",
+            // GMS 这些不走腾讯 SOTER 的保持在外面。
             "com.google.android.gms",
             "com.android.vending",
         ] {
