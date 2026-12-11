@@ -36,8 +36,6 @@ const REMOTE_IDENTITY_UPDATED: &str = "/data/adb/ommega/conf/remote_identity.upd
 const PROPS_CONF: &str = crate::consts::PROPS_CONF;
 
 const RESTART_FILE: &str = "/data/adb/ommega/run/restart.keymint";
-const PEER_RESTART_FILE: &str = "/data/adb/ommega/run/restart.injector";
-const RESTART_ALL_FILE: &str = "/data/adb/ommega/run/restart.all";
 const LOCK_DIR: &str = "/data/adb/ommega/run/keymint-daemon.lock";
 
 /// 身份同步周期：同步的是「链里声明的身份」，只在远程出证时才变一次。
@@ -465,8 +463,7 @@ pub fn run(extra: Vec<String>) -> ! {
     // pid 被复用后只有启动时刻能对上。
     write_pidfile();
     log("keymint daemon started");
-    // 伪装参数只在开机（或本守护重启）时算一次：面板保存只写 props.conf，
-    // 不会即时改运行时；这样属性和证书永远是同一份，不会一边新一边旧。
+    // Establish the startup state before the first runtime configuration check.
     normalize_all();
     // 先把 props.conf 的基线取下来，别把开机后头几秒内的保存当成“首轮基线”吞掉。
     // 必须排在身份采集之前：子进程可能还在等 telephony 起来，期间的面板保存要能在
@@ -492,30 +489,40 @@ pub fn run(extra: Vec<String>) -> ! {
     let mut missing_ticks = 0u32;
     // 独立 HAL 起不来时的退避：它要是每次都在启动阶段就死，别每 100 秒重拉一次。
     let mut hal_backoff = Duration::ZERO;
+    let mut using_fallback = false;
+    let mut last_handoff = None;
+    let mut handoff_deadline = None;
     loop {
-        // props.conf 变化与 inproc 健不健康无关，每拍都看一次（内部按内容比对，很便宜）。
         watch_props_conf();
+        // With no child running, the next launch already satisfies a HAL restart.
+        take_restart_request();
         let inproc_wanted = inproc_keymint_enabled();
-        let healthy = inproc_wanted && inproc_healthy();
 
         if inproc_wanted {
-            if healthy {
+            if inproc_heartbeat().is_some_and(|heartbeat| heartbeat.serving) {
                 missing_ticks = 0;
+                using_fallback = false;
+                last_handoff = None;
+                handoff_deadline = None;
+                idle_tick(&mut last_sync);
+                continue;
+            }
+            if handoff_deadline.is_some_and(|deadline| std::time::Instant::now() < deadline) {
                 idle_tick(&mut last_sync);
                 continue;
             }
             // payload 明确报错时直接退到独立 HAL，不再等宽限期。
-            if let Ok(reason) = fs::read_to_string(INPROC_FAILED_PATH) {
+            if let Ok(reason) = fs::read_to_string(crate::inproc::FAILED_PATH) {
                 let reason = reason.trim();
                 if !reason.is_empty() {
                     log(&format!(
                         "in-process KeyMint gave up ({reason}); starting the standalone HAL"
                     ));
                 }
-                let _ = fs::remove_file(INPROC_FAILED_PATH);
+                let _ = fs::remove_file(crate::inproc::FAILED_PATH);
                 missing_ticks = 0;
                 // 落到下面：拉独立 HAL。
-            } else {
+            } else if !using_fallback {
                 let in_grace = started.elapsed() < INPROC_GRACE;
                 if !in_grace {
                     missing_ticks += 1;
@@ -529,6 +536,10 @@ pub fn run(extra: Vec<String>) -> ! {
                 // 落到下面：拉独立 HAL。
             }
         }
+        if handoff_deadline.take().is_some() && inproc_wanted {
+            log("in-process KeyMint did not take the endpoint in time; restoring standalone HAL");
+        }
+        using_fallback = true;
 
         let Some(target) = find_module_bin() else {
             log("keymint binary not found");
@@ -554,15 +565,25 @@ pub fn run(extra: Vec<String>) -> ! {
         let spawned = std::time::Instant::now();
         last_sync = std::time::Instant::now();
         loop {
-            if take_restart_request() {
-                log("restart requested");
+            let config_changed = watch_props_conf();
+            let restart_requested = take_restart_request();
+            let heartbeat = inproc_keymint_enabled().then(inproc_heartbeat).flatten();
+            if let Some(heartbeat) = heartbeat
+                .as_ref()
+                .filter(|beat| beat.serving || beat.can_take_over(last_handoff))
+            {
+                if heartbeat.serving {
+                    log("in-process KeyMint is serving; stopping the standalone HAL");
+                } else {
+                    log("in-process KeyMint is waiting for the endpoint; releasing standalone HAL");
+                    last_handoff = Some(heartbeat.owner);
+                    handoff_deadline = Some(std::time::Instant::now() + INPROC_HANDOFF_TIMEOUT);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 break;
-            }
-            // HAL 跑着的时候也盯着心跳：进程内要是起来了，就把 HAL 退掉。
-            if inproc_keymint_enabled() && inproc_healthy() {
-                log("in-process KeyMint came up; stopping the standalone HAL");
+            } else if restart_requested || config_changed {
+                log("restarting the standalone HAL");
                 let _ = child.kill();
                 let _ = child.wait();
                 break;
@@ -577,7 +598,7 @@ pub fn run(extra: Vec<String>) -> ! {
                     log(&format!("keymint exited ({status}) after {lived:?}"));
                     if status.code() == Some(crate::consts::EXIT_RENDEZVOUS_HELD) {
                         // HAL 自己说的：抽象会合点在进程内那份手上，它没抢 rpc.sock 就退了。
-                        // 这不是故障，只是心跳没跟上；隔一段时间再试就够，别当成崩溃来回拉。
+                        // 这不是故障，只是个信号不对的情况，隔一段时间再试就够。
                         hal_backoff = if hal_backoff.is_zero() {
                             RENDEZVOUS_HELD_BACKOFF
                         } else {
@@ -618,15 +639,11 @@ pub fn run(extra: Vec<String>) -> ! {
 // 日志
 // ---------------------------------------------------------------------------
 
-/// 进程内服务的「活着」凭据：payload 每 30 秒刷一次，带 pid / 时间戳 / RPC 是否已绑。
-const HEARTBEAT_PATH: &str = "/data/misc/keystore/ommega/inproc.heartbeat";
-/// payload 起服务失败时落的标记（理由写在里面）。存在即说明这台机器上进程内那条路
-/// 跑不了，不用等心跳超时，直接拉独立 HAL。
-const INPROC_FAILED_PATH: &str = "/data/misc/keystore/ommega/inproc.failed";
 /// 开机之后这么长时间内不算「没起来」——keystore2 注入 + 起服务本来就慢一点。
 const INPROC_GRACE: Duration = Duration::from_secs(90);
 /// 心跳超过这么久没刷就当作进程内已经不在了。
 const HEARTBEAT_TTL: u64 = 90;
+const INPROC_HANDOFF_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// KeyMint 主体是不是跑在 keystore2 里（`/data/misc/keystore/ommega/inproc`，默认开）。
 /// 写 `0` 就改用独立的 HAL 进程。
@@ -637,36 +654,62 @@ fn inproc_keymint_enabled() -> bool {
     }
 }
 
-/// 进程内那套还在、而且 RPC 已经挂上了吗。
-/// 看 payload 自己刷的心跳，不看 `/proc/net/unix`：独立 HAL 也在听同一个 socket 名。
-fn inproc_healthy() -> bool {
-    let Ok(text) = fs::read_to_string(HEARTBEAT_PATH) else {
-        return false;
-    };
-    let mut pid = 0u32;
-    let mut ts = 0u64;
-    let mut rpc = false;
-    for field in text.split_whitespace() {
-        if let Some(value) = field.strip_prefix("pid=") {
-            pid = value.parse().unwrap_or(0);
-        } else if let Some(value) = field.strip_prefix("ts=") {
-            ts = value.parse().unwrap_or(0);
-        } else if let Some(value) = field.strip_prefix("rpc=") {
-            rpc = value == "1";
-        }
-    }
-    if !rpc || pid == 0 || ts == 0 {
-        return false;
-    }
-    let now = unix_now();
-    if now == 0 || now.saturating_sub(ts) > HEARTBEAT_TTL {
-        return false;
-    }
-    // pid 还活着：心跳文件残留（payload 挂了但文件还在）也算不健康。
-    std::path::Path::new(&format!("/proc/{pid}")).exists()
+#[derive(Debug)]
+struct InprocHeartbeat {
+    owner: (u32, u64),
+    serving: bool,
+    waiting: bool,
 }
 
-fn unix_now() -> u64 {
+impl InprocHeartbeat {
+    fn can_take_over(&self, last_handoff: Option<(u32, u64)>) -> bool {
+        self.waiting && last_handoff != Some(self.owner)
+    }
+}
+
+fn inproc_heartbeat() -> Option<InprocHeartbeat> {
+    let text = fs::read_to_string(crate::inproc::HEARTBEAT_PATH).ok()?;
+    parse_inproc_heartbeat(&text, unix_now(), start_time)
+}
+
+fn parse_inproc_heartbeat(
+    text: &str,
+    now: u64,
+    process_start: impl FnOnce(u32) -> Option<u64>,
+) -> Option<InprocHeartbeat> {
+    let mut pid = 0u32;
+    let mut start: Option<u64> = None;
+    let mut ts = 0u64;
+    let mut serving = false;
+    let mut waiting = false;
+    for field in text.split_whitespace() {
+        if let Some(value) = field.strip_prefix("pid=") {
+            pid = value.parse().ok()?;
+        } else if let Some(value) = field.strip_prefix("start=") {
+            start = Some(value.parse().ok()?);
+        } else if let Some(value) = field.strip_prefix("ts=") {
+            ts = value.parse().ok()?;
+        } else if let Some(value) = field.strip_prefix("rpc=") {
+            serving = value == "1";
+        } else if let Some(value) = field.strip_prefix("waiting=") {
+            waiting = value == "1";
+        }
+    }
+    if pid == 0 || ts == 0 || now == 0 || now.saturating_sub(ts) > HEARTBEAT_TTL {
+        return None;
+    }
+    let live_start = process_start(pid)?;
+    if start.is_some_and(|start| start != live_start) {
+        return None;
+    }
+    Some(InprocHeartbeat {
+        owner: (pid, live_start),
+        serving,
+        waiting: waiting && start.is_some(),
+    })
+}
+
+pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -682,13 +725,8 @@ fn idle_tick(last_sync: &mut std::time::Instant) {
     sleep(TICK);
 }
 
-/// props.conf（面板「伪装参数」）变化后就重算补丁值并重启 keymint。
-///
-/// 面板保存只写 props.conf，不会即时改运行时；以前必须手动重启守护才生效。
-/// 这里按「内容 + 修改时间」轮询（1 秒一拍，一次读文件，开销可忽略）：只要文件
-/// 被重写过（mtime 变新）就重算一遇，幂等、代价很小。只看内容的话，
-/// 基线抬到的正好是用户刚保存的那份，这次保存会被吞掉。
-fn watch_props_conf() {
+/// Apply changes in either service mode. A running standalone HAL must reload its startup state.
+fn watch_props_conf() -> bool {
     use std::sync::Mutex;
     type Stamp = Option<std::time::SystemTime>;
     /// props.conf 的内容、它的修改时间、PIF profile 的修改时间、config.toml 的修改时间、
@@ -727,46 +765,29 @@ fn watch_props_conf() {
         None => {
             // 基线：开机时 normalize_all() 已经按当前内容算过一次。
             *guard = Some((current, mtime, pif_mtime, config_mtime, zygisk_running));
-            return;
+            return false;
         }
         Some((previous, previous_mtime, previous_pif, previous_config, previous_zygisk)) => {
-            let rewritten = match (mtime, previous_mtime) {
-                (Some(now), Some(before)) => now > *before,
-                _ => false,
-            };
-            let pif_rewritten = match (pif_mtime, previous_pif) {
-                (Some(now), Some(before)) => now > *before,
-                // 从无到有（刚启用 PIF）或刚删掉，都算变化。
-                (now, before) => now != *before,
-            };
-            let config_rewritten = match (config_mtime, previous_config) {
-                (Some(now), Some(before)) => now > *before,
-                _ => false,
-            };
             if *previous == current
-                && !rewritten
-                && !pif_rewritten
-                && !config_rewritten
+                && mtime == *previous_mtime
+                && pif_mtime == *previous_pif
+                && config_mtime == *previous_config
                 && zygisk_running == *previous_zygisk
             {
-                return;
+                return false;
             }
         }
     }
     *guard = Some((current, mtime, pif_mtime, config_mtime, zygisk_running));
     drop(guard);
 
-    log("props.conf changed; recomputing patch values and restarting keymint");
+    log("property configuration changed; refreshing runtime state");
     // 所有归一都重跑：面板上「清空某一项」也走这里，只重算 boot 的话其余项会
     // 一直停在开机时写的旧值上，用户以为清掉了。
     normalize_vbmeta_digest();
     normalize_identity_props();
     refresh_patch_levels();
-    // 进程内模式没有独立 HAL 要重启（TA 每笔现读 patch.state），写这个标记只会
-    // 在以后落到独立 HAL 时被误吃，变成一次没人要求的重启。
-    if !inproc_healthy() {
-        let _ = fs::write(RESTART_FILE, b"");
-    }
+    true
 }
 
 /// 独立 HAL 在启动阶段反复失败时，两次尝试中间最长停多久。
@@ -1166,7 +1187,7 @@ fn owner_stamp() -> String {
 }
 
 /// `/proc/<pid>/stat` 第 22 个字段（进程启动时刻，单位 jiffies）。
-fn start_time(pid: u32) -> Option<u64> {
+pub(crate) fn start_time(pid: u32) -> Option<u64> {
     let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // comm 里可能带空格和括号，按最后一个 ')' 切才不会错位。
     let rest = &text[text.rfind(')')? + 1..];
@@ -1574,18 +1595,9 @@ fn env_name_for(prop: &str) -> &'static str {
     }
 }
 
-/// `run/restart.all` 是「两个都重启」的快捷方式，先展开成各自的一份。
+/// The script supervisor expands restart.all into the two runtime requests.
 fn take_restart_request() -> bool {
-    if Path::new(RESTART_ALL_FILE).exists() {
-        let _ = fs::write(RESTART_FILE, b"");
-        let _ = fs::write(PEER_RESTART_FILE, b"");
-        let _ = fs::remove_file(RESTART_ALL_FILE);
-    }
-    if Path::new(RESTART_FILE).exists() {
-        let _ = fs::remove_file(RESTART_FILE);
-        return true;
-    }
-    false
+    fs::remove_file(RESTART_FILE).is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -2013,6 +2025,46 @@ fn identity_prop(key: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_waits_for_a_live_waiting_process_and_only_tries_each_generation_once() {
+        let body = "pid=42 start=8 ts=100 rpc=0 waiting=1";
+        let heartbeat = parse_inproc_heartbeat(body, 101, |pid| {
+            assert_eq!(pid, 42);
+            Some(8)
+        })
+        .unwrap();
+        assert!(!heartbeat.serving);
+        assert!(heartbeat.can_take_over(None));
+        assert!(heartbeat.can_take_over(Some((42, 7))));
+        assert!(!heartbeat.can_take_over(Some(heartbeat.owner)));
+        assert!(parse_inproc_heartbeat(body, 101, |_| Some(9)).is_none());
+        assert!(parse_inproc_heartbeat(body, 101, |_| None).is_none());
+        assert!(parse_inproc_heartbeat(body, 191, |_| Some(8)).is_none());
+    }
+
+    #[test]
+    fn legacy_serving_heartbeat_remains_healthy_without_requesting_handoff() {
+        let heartbeat = parse_inproc_heartbeat("pid=42 ts=100 rpc=1", 101, |_| Some(8)).unwrap();
+        assert!(heartbeat.serving);
+        assert!(!heartbeat.can_take_over(None));
+        let starting =
+            parse_inproc_heartbeat("pid=42 start=8 ts=100 rpc=0 waiting=0", 101, |_| Some(8))
+                .unwrap();
+        assert!(!starting.serving);
+        assert!(!starting.can_take_over(None));
+    }
+
+    #[test]
+    fn recognizes_binder_and_io_endpoint_conflicts() {
+        for errno in [libc::EADDRINUSE, -libc::EADDRINUSE] {
+            assert!(crate::is_addr_in_use(
+                &rsbinder::StatusCode::Errno(errno).into()
+            ));
+        }
+        let io = std::io::Error::from_raw_os_error(libc::EADDRINUSE);
+        assert!(crate::is_addr_in_use(&io.into()));
+    }
 
     #[test]
     fn config_value_reads_first_match() {

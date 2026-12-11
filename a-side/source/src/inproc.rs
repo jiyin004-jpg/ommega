@@ -8,7 +8,6 @@
 //! 出证从本进程发出，AAID 读 daemon 落的表。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -23,13 +22,19 @@ use crate::keymaster::metrics::Metrics;
 use crate::keymaster::service::KeystoreService;
 use crate::top::jiyin004::ommega::IKeymintService::BnKeymintService;
 
-/// 心跳文件：告诉 daemon「进程内这套还活着、RPC 也挂上了」。
-/// 判定在 daemon 侧（`src/daemon.rs:inproc_healthy`），这里只负责刷。
-const HEARTBEAT_PATH: &str = "/data/misc/keystore/ommega/inproc.heartbeat";
+/// The supervisor uses this heartbeat to coordinate the app RPC handoff.
+pub(crate) const HEARTBEAT_PATH: &str = "/data/misc/keystore/ommega/inproc.heartbeat";
 /// 起服务失败的原因。存在它就说明这条路在这台机器上跑不了，daemon 直接退到独立 HAL。
-const FAILED_PATH: &str = "/data/misc/keystore/ommega/inproc.failed";
-/// 抽象 socket 是否已经绑上（心跳里的 `rpc=` 字段）。
-static RPC_READY: AtomicBool = AtomicBool::new(false);
+pub(crate) const FAILED_PATH: &str = "/data/misc/keystore/ommega/inproc.failed";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppRpcState {
+    Starting,
+    WaitingForEndpoint,
+    Serving,
+}
+
+static APP_RPC_STATE: Mutex<AppRpcState> = Mutex::new(AppRpcState::Starting);
 
 struct State {
     /// 服务名 -> 本地对象。空表示还没起完。
@@ -67,6 +72,8 @@ pub fn request_start() {
                 match result {
                     Ok(services) => {
                         state.services = Some(services);
+                        state.failed = None;
+                        let _ = std::fs::remove_file(FAILED_PATH);
                         info!(
                             "in-process KeyMint services up ({} services)",
                             state.services.as_ref().map(|s| s.len()).unwrap_or(0)
@@ -99,14 +106,14 @@ pub fn request_start() {
                         return;
                     }
                 }
-                warn!(
-                    "in-process KeyMint did not come up within {}s; treating it as unavailable",
-                    START_TIMEOUT.as_secs()
-                );
-                let _ = std::fs::write(FAILED_PATH, "startup timed out\n");
                 if let Ok(mut state) = STATE.lock() {
                     if state.failed.is_none() && state.services.is_none() {
+                        warn!(
+                            "in-process KeyMint did not come up within {}s; treating it as unavailable",
+                            START_TIMEOUT.as_secs()
+                        );
                         state.failed = Some("startup timed out".to_string());
+                        let _ = std::fs::write(FAILED_PATH, "startup timed out\n");
                     }
                 }
                 STATE_READY.notify_all();
@@ -225,14 +232,6 @@ fn start() -> Result<HashMap<&'static str, SIBinder>> {
     ] {
         services.insert(name, binder);
     }
-    // 顺手把抽象 socket 也挂上：SOTER 宿主（uid 1000）在别的进程里，只能走这条路。
-    // 名字被独立 HAL 占着时一直重试，等它退了我们接手。
-    let for_rpc: HashMap<&'static str, SIBinder> = services.clone();
-    std::thread::Builder::new()
-        .name("inproc-rpc".to_string())
-        .spawn(move || serve_app_rpc(for_rpc))
-        .ok();
-
     // early boot 结束的重放必须在 boot level cache 和 keybox 都就绪之后：它要建
     // KeyMint wrapper（内部走 init_keymint_ta），提前做会整条启动失败。
     // 只看根侧的 boot_done 标记，不读属性（payload 静态链接，读属性会退到 exec resetprop）。
@@ -263,26 +262,41 @@ fn start() -> Result<HashMap<&'static str, SIBinder>> {
         }
     }
 
-    // 心跳：daemon 靠它判断「进程内还在不在」，不看 socket 归属（回退的 HAL 也绑同一个名字）。
+    // Publish immediately on an RPC transition and keep the current state fresh.
     std::thread::Builder::new()
         .name("inproc-beat".to_string())
         .spawn(|| loop {
-            let rpc = if RPC_READY.load(Ordering::Relaxed) {
-                1
-            } else {
-                0
-            };
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let body = format!("pid={} ts={ts} rpc={rpc}\n", std::process::id());
-            let _ = std::fs::write(HEARTBEAT_PATH, body);
+            publish_app_rpc_state(None);
             std::thread::sleep(Duration::from_secs(30));
         })
-        .ok();
+        .context("failed to start in-process heartbeat")?;
+
+    let for_rpc = services.clone();
+    std::thread::Builder::new()
+        .name("inproc-rpc".to_string())
+        .spawn(move || serve_app_rpc(for_rpc))
+        .context("failed to start in-process app RPC")?;
 
     Ok(services)
+}
+
+fn publish_app_rpc_state(next: Option<AppRpcState>) {
+    let Ok(mut state) = APP_RPC_STATE.lock() else {
+        return;
+    };
+    if let Some(next) = next {
+        if next == *state {
+            return;
+        }
+        *state = next;
+    }
+    let pid = std::process::id();
+    let start = crate::daemon::start_time(pid).unwrap_or(0);
+    let ts = crate::daemon::unix_now();
+    let rpc = u8::from(*state == AppRpcState::Serving);
+    let waiting = u8::from(*state == AppRpcState::WaitingForEndpoint);
+    let body = format!("pid={pid} start={start} ts={ts} rpc={rpc} waiting={waiting}\n");
+    let _ = std::fs::write(HEARTBEAT_PATH, body);
 }
 
 /// 把本地服务挂到抽象 socket 上，给 app 域的调用方（SOTER 宿主）。
@@ -291,6 +305,7 @@ fn serve_app_rpc(services: HashMap<&'static str, SIBinder>) {
     // 绑不上（名字被 HAL 占着）是预期情况，只在原因变化时记一笔，免得刷掉有用日志。
     let mut last_error = String::new();
     loop {
+        let mut retry_delay = Duration::from_secs(15);
         match bind_app_rpc() {
             Ok(server) => {
                 last_error.clear();
@@ -302,7 +317,7 @@ fn serve_app_rpc(services: HashMap<&'static str, SIBinder>) {
                     }
                 }
                 if ok {
-                    RPC_READY.store(true, Ordering::Relaxed);
+                    publish_app_rpc_state(Some(AppRpcState::Serving));
                     info!(
                         "in-process RPC serving {}",
                         String::from_utf8_lossy(crate::consts::RPC_ABSTRACT_NAME)
@@ -311,11 +326,17 @@ fn serve_app_rpc(services: HashMap<&'static str, SIBinder>) {
                         warn!("in-process RPC stopped: {error:#}");
                     }
                 }
-                // 没挂全或 run() 已返回：rpc 字段回 false。
-                RPC_READY.store(false, Ordering::Relaxed);
+                publish_app_rpc_state(Some(AppRpcState::Starting));
             }
             Err(error) => {
-                RPC_READY.store(false, Ordering::Relaxed);
+                let state = if crate::is_addr_in_use(&error) {
+                    // The supervisor can now release its fallback listener.
+                    retry_delay = Duration::from_secs(2);
+                    AppRpcState::WaitingForEndpoint
+                } else {
+                    AppRpcState::Starting
+                };
+                publish_app_rpc_state(Some(state));
                 let message = format!("{error:#}");
                 if message != last_error {
                     log::debug!("in-process RPC not bound yet: {message}");
@@ -323,13 +344,14 @@ fn serve_app_rpc(services: HashMap<&'static str, SIBinder>) {
                 }
             }
         }
-        std::thread::sleep(Duration::from_secs(15));
+        std::thread::sleep(retry_delay);
     }
 }
 
 fn bind_app_rpc() -> Result<Arc<rsbinder::rpc::RpcServer>> {
     match crate::create_rpc_server(crate::RpcBind::Abstract) {
         Ok(server) => Ok(server),
+        Err(error) if crate::is_addr_in_use(&error) => Err(error),
         Err(error) => {
             // keystore 域写不了 /proc/self/attr/sockcreate（那权限只给 root 起的 HAL）。
             // 不设也行：socket 继承本进程的 u:r:keystore:s0，接入判断照样按 uid 走。

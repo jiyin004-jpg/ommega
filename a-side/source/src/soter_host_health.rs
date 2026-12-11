@@ -135,9 +135,9 @@ fn state() -> &'static Mutex<State> {
 }
 
 /// 起体检线程（幂等）。
-/// 结算必须按时间自己跑，不能挂在观测上：空闲时窗口永远不关，而哑窗口等到下一笔观测
-/// （可能已是恢复后的健康流量）才结算就会漏判。`observe` 只记数，结算全在这里。
-pub fn start() {
+/// The first sample starts the worker in either service mode. It closes windows
+/// independently of later requests, including when the caller stops sending events.
+fn start() {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -161,15 +161,17 @@ pub fn start() {
     }
 }
 
-/// 记一笔观测。跑在 binder 线程上，只做整数累加，不碰文件。
+/// Record a relevant sample without performing file I/O on the Binder thread.
 pub fn observe(message: &str) {
     let Some(sample) = classify(message) else {
         return;
     };
-    let mut state = state()
+    state()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    state.window.record(sample);
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .window
+        .record(sample);
+    start();
 }
 
 /// 结算一个窗口：先把计数写进健康度文件，判出哑了再写标记。
@@ -217,7 +219,7 @@ fn write_mirror(path: &str, body: &str) -> Result<()> {
     if std::fs::read_to_string(path).ok().as_deref() == Some(body) {
         return Ok(());
     }
-    let tmp = format!("{path}.tmp");
+    let tmp = format!("{path}.{}.tmp", std::process::id());
     let mut file = std::fs::File::create(&tmp)?;
     file.write_all(body.as_bytes())?;
     file.sync_all()?;

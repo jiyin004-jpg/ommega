@@ -291,7 +291,7 @@ fn is_addr_in_use(error: &anyhow::Error) -> bool {
         if let Some(rsbinder::StatusCode::Errno(errno)) =
             cause.downcast_ref::<rsbinder::StatusCode>()
         {
-            return *errno == libc::EADDRINUSE;
+            return errno.unsigned_abs() == libc::EADDRINUSE as u32;
         }
         if cause
             .downcast_ref::<std::io::Error>()
@@ -590,8 +590,6 @@ fn run() -> Result<()> {
         .context("failed to install runtime config")?;
     // 真机 cpu_id 是 SOTER 身份的一半：后台线程，不挡启动。
     crate::soter_cpu_id::start();
-    // SOTER 宿主「哑了」的体检：后台线程，判定有自己的节拍，不挂在观测到来上。
-    crate::soter_host_health::start();
 
     crate::keymaster::entropy::register_feeder();
     // 瞬时读属性失败也会表现为 ROT 不一致；先重试几次，别拿一次抖动去判死整库。

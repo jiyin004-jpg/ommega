@@ -1482,7 +1482,7 @@ var SOTER_KEY_TEXT = {
     fromFile: "Выбрать свой PEM (PKCS#8 / PKCS#1) для soter_attk.pem в качестве локального ATTK",
     clear: "Удалить свой файл и вернуться к встроенному ATTK" }
 };
-/* 「伪装参数 → 手动编辑」里机型那几项的标签。值会写进 props.conf，开机时统一应用；
+/* 「伪装参数 → 手动编辑」里机型那几项的标签。值会写进 props.conf，由守护进程应用；
    改完重启才生效（ro.* 没法运行时热改）。 */
 var IDENT_TEXT = {
   "zh-CN": { brand: "品牌", brandh: "ro.product.brand，例如 Xiaomi / OnePlus",
@@ -4110,11 +4110,18 @@ function currentPropsKV(){
 async function writePropsKV(kv){
   var text = dropKeys(mergeKV(curPropsText, kv, PROP_KEYS, true), RETIRED_KEYS);
   if (!curPropsText.trim()){
-    text = "# 开机时统一应用的系统属性覆盖（面板「伪装参数」写的就是这里）。\n" +
+    text = "# 系统属性配置（面板「伪装参数」写入，由守护进程应用）。\n" +
            "# 一行一项，格式 `键: 值`；# 开头是注释；空值 = 不覆盖（由模块自己的默认值决定）。\n" +
            "# 为什么不写在 post-fs-data.sh 里：模块升级会把那个脚本整个换掉，写进去的设置会丢。\n" + text;
   }
-  var r = await writeFile(PROPS, text, "0644");
+  // Keep the old file visible until the complete save is ready for the supervisor.
+  var dir = PROPS.replace(/\/[^\/]*$/, "");
+  var cmd = "set -e; mkdir -p " + shQuote(dir) +
+    "; tmp=$(mktemp " + shQuote(PROPS + ".XXXXXXXX") + ")" +
+    "; trap 'rm -f \"$tmp\"' EXIT" +
+    "; printf '%s' " + shQuote(b64(text)) + " | base64 -d > \"$tmp\"" +
+    "; chmod 0644 \"$tmp\"; mv -f \"$tmp\" " + shQuote(PROPS);
+  var r = await exec(cmd);
   if (r.errno !== 0){ toast(t("toast.saveFail", {msg: r.stderr || r.errno}), true); return false; }
   curPropsText = text;
   aDirty = false;
@@ -4137,9 +4144,8 @@ async function syncPatch(){
   }
   if (!(await writePropsKV(kv))) return;
   await saveRemote();
-  /* 伪装只在开机时生效：这里不碰运行中的属性，也不重启 keymint。
-     以前当场 resetprop 再重启 keymint，结果是属性变了、链上还是旧值，两边不一致。 */
-  toast(t("toast.savedBoot"));
+  // The supervisor applies the saved configuration in either service mode.
+  toast(t("toast.saved"));
   refreshPatchSummary();
   refreshSoter().catch(function(){});
 }
@@ -4173,8 +4179,7 @@ async function savePatch(){
     kv["ro.bootimage.build.date"] = epochToPatchDateText(bootEpoch);
   }
   if (!(await writePropsKV(kv))) return;
-  /* 伪装只在开机生效：只写文件，不改运行中的属性，也不重启 keymint。 */
-  toast(t("toast.savedBoot"));
+  toast(t("toast.saved"));
   refreshPatchSummary();
 }
 
