@@ -31,8 +31,11 @@ Ommega 是一个三端远程 TEE 认证系统：A 端是服务请求端，B 端�
 
 不想自己搭建的话，直接使用官方在线服务即可，以下配置填入即用：
 
+官方购卡地址：<https://jiyin004.dedyn.io/shop/>
+
 | 项目 | 值 |
 |------|-----|
+| 官方购卡地址 | `https://jiyin004.dedyn.io/shop/` |
 | 在线设备展示 | `http://110.40.170.96:10886/status/` |
 | 配置 URL（A 端 / B 端 / App 统一填写） | `http://110.40.170.96:10886` |
 | A 端 Token | `aY7kRSDDR6PMmamlKwtgf7mQgr-X5uFd` |

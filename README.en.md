@@ -31,8 +31,11 @@ Current version and downloads are on the [Releases](https://github.com/jiyin004-
 
 If you would rather not host anything yourself, just use the official online service — the settings below are ready to use:
 
+Cards: <https://jiyin004.dedyn.io/shop/>
+
 | Item | Value |
 |------|-------|
+| Cards (official store) | `https://jiyin004.dedyn.io/shop/` |
 | Online device status | `http://110.40.170.96:10886/status/` |
 | Config URL (same for A side / B side / app) | `http://110.40.170.96:10886` |
 | A-side token | `aY7kRSDDR6PMmamlKwtgf7mQgr-X5uFd` |
