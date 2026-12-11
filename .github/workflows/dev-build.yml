@@ -1,0 +1,118 @@
+# dev 分支的验证包：只出模块 zip 的 artifact，不碰 Release、不打 tag。
+#
+# 和 release.yml 的模块 job 走同一套构建（build.py --release、同一份 NDK/protoc 准备），
+# 区别只有两个：
+#   1. 触发条件是 push 到 dev（或手动 workflow_dispatch）；
+#   2. 产物改名为 ommega-<端>-dev-<短提交号>-<版本>.zip，artifact 留 7 天。
+#
+# 产物只在本分支验证用：versionName / versionCode 跟正式发版一致（VERSION 推出来的），
+# 所以装过正式包再装这个，模块管理器不一定认为它是升级，验完要回正式包就先卸载。
+name: dev-build
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: a-side
+            ws: a-side/source
+          - name: b-side
+            ws: b-side/source
+    env:
+      ANDROID_NDK_ROOT: /home/runner/android-ndk-r27d
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 短提交号
+        id: sha
+        run: echo "short=$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: 装工具链
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          # minimal profile 不含 Android target，要单独装；缺了会报
+          # `can't find crate for core`。四个 ABI 全列上，缺的那个 build.py 也会补。
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android
+
+      - name: 装 protoc
+        if: matrix.name == 'a-side'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends protobuf-compiler
+          protoc --version
+
+      - name: 取 NDK 缓存
+        id: ndk
+        uses: actions/cache@v6
+        with:
+          path: /home/runner/android-ndk-r27d
+          key: android-ndk-r27d-linux
+
+      - name: 下 NDK r27d
+        if: steps.ndk.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -sSfL --retry 3 --max-time 900 -o /tmp/ndk.zip \
+            https://dl.google.com/android/repository/android-ndk-r27d-linux.zip
+          unzip -q /tmp/ndk.zip -d /home/runner
+          rm -f /tmp/ndk.zip
+
+      - name: 生成 .cargo/config.toml
+        working-directory: ${{ matrix.ws }}
+        run: python3 scripts/setup_cargo_config.py
+
+      - name: 取 cargo 缓存
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ matrix.ws }}/target
+          key: cargo-dev-${{ runner.os }}-${{ matrix.name }}-${{ hashFiles(format('{0}/Cargo.lock', matrix.ws)) }}
+          restore-keys: |
+            cargo-dev-${{ runner.os }}-${{ matrix.name }}-
+
+      - name: 打包
+        working-directory: ${{ matrix.ws }}
+        run: python3 build.py --release
+
+      - name: 改成 dev 名字
+        working-directory: ${{ matrix.ws }}
+        env:
+          SHORT: ${{ steps.sha.outputs.short }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          zips=(target/ommega-*-release-*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "build.py 没产出 zip" >&2
+            exit 1
+          fi
+          for f in "${zips[@]}"; do
+            base=$(basename "$f")
+            cp -f "$f" "target/${base/-release-/-dev-${SHORT}-}"
+          done
+          ls -l target/*-dev-*.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}-dev-zip
+          path: ${{ matrix.ws }}/target/ommega-*-dev-*.zip
+          retention-days: 7
