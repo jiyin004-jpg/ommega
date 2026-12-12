@@ -463,7 +463,7 @@
       align-items:center;justify-content:center;padding:20px}
   .modal.hidden{display:none}
   #about-modal{--modal-scrim:var(--about-scrim);--sheet-bg:var(--runtime-card-bg);--panel-glass:var(--about-glass)}
-  #about-modal .sheet{border-color:var(--nav-line);
+  #about-modal .sheet,#apps-discard .sheet{border-color:var(--nav-line);
       box-shadow:var(--panel-shadow),inset 0 1px 1px var(--card-rim-highlight)}
   .sheet{background:var(--sheet-bg,var(--card));border-radius:var(--radius-card);width:100%;max-width:520px;max-height:84vh;
       display:flex;flex-direction:column;border:1px solid var(--line);box-shadow:var(--panel-shadow)}
@@ -489,6 +489,15 @@
   .choice-dialog:not([open]){display:none}
   .choice-dialog::backdrop{background:transparent}
   .choice-dialog .sheet{max-width:420px;max-height:min(78vh,100%);min-height:0}
+  #apps-discard{--sheet-bg:var(--runtime-card-bg)}
+  #apps-discard .sheet{max-width:360px}
+  #apps-discard .sheet-head{padding:18px 20px 0;border:0;gap:10px}
+  #apps-discard .sheet-head .icon{color:var(--accent)}
+  #apps-discard-title{font-size:17px;line-height:1.4;overflow-wrap:anywhere}
+  #apps-discard .sheet-body{padding:10px 20px 20px}
+  #apps-discard-message{margin:0;color:var(--dim);font-size:14px;line-height:1.6;text-wrap:balance}
+  #apps-discard .acts{margin:20px 0 0;gap:10px}
+  #apps-discard .btn{min-height:46px;padding-inline:10px;line-height:1.35;text-wrap:balance}
   .choice-list{min-height:0;padding:8px;overscroll-behavior:contain;scroll-padding:8px;
       scrollbar-width:thin;scrollbar-color:var(--scroll-thumb) transparent}
   .choice-option{width:100%;min-height:48px;padding:9px 12px;display:flex;align-items:center;gap:12px;
@@ -697,7 +706,7 @@
   <section class="page" id="page-apps" aria-labelledby="apps-heading" inert>
     <header class="page-heading apps-heading">
       <div><h1 id="apps-heading" data-i18n="nav.apps"></h1><p id="app-count2"></p></div>
-      <button class="btn primary" id="save-apps" data-i18n="apps.save"></button>
+      <button class="btn primary" id="save-apps" data-i18n="apps.save" disabled></button>
     </header>
     <div class="apps-scroll" id="apps-scroll">
       <div class="page-content">
@@ -707,9 +716,10 @@
           <div class="toolbar">
             <button class="btn sm" id="app-reload" data-i18n="apps.refresh"></button>
             <button class="btn sm" id="toggle-system"></button>
-            <button class="btn sm" id="pick-all" data-i18n="apps.all"></button>
-            <button class="btn sm" id="pick-none" data-i18n="apps.unall"></button>
+            <button class="btn sm" id="pick-all" data-i18n="apps.all" disabled></button>
+            <button class="btn sm" id="pick-none" data-i18n="apps.unall" disabled></button>
           </div>
+          <p class="hint" id="apps-error" role="alert" hidden></p>
           <p class="hint" data-i18n="apps.list.hint"></p>
         </div>
         <div class="card">
@@ -976,6 +986,21 @@
     <div class="sheet-body choice-list" id="settings-choice-list" role="listbox" aria-labelledby="settings-choice-title"></div>
   </div>
 </dialog>
+<dialog id="apps-discard" class="modal choice-dialog" aria-labelledby="apps-discard-title" aria-describedby="apps-discard-message">
+  <form method="dialog" class="sheet">
+    <div class="sheet-head">
+      <svg class="icon" aria-hidden="true"><use href="#icon-refresh"/></svg>
+      <b id="apps-discard-title" data-i18n="apps.discardTitle"></b>
+    </div>
+    <div class="sheet-body">
+      <p id="apps-discard-message" data-i18n="apps.discard"></p>
+      <div class="acts">
+        <button type="submit" class="btn" value="cancel" id="apps-discard-cancel" data-i18n="apps.cancel" autofocus></button>
+        <button type="submit" class="btn primary" value="discard" id="apps-discard-confirm" data-i18n="apps.discardAction"></button>
+      </div>
+    </div>
+  </form>
+</dialog>
 <!-- 应用行「接管方式」的共用浮层菜单 -->
 <div id="apick" class="apick hidden"><div id="apick-menu" class="apick-menu"></div></div>
 
@@ -1183,6 +1208,8 @@ var LANG = "zh-CN";
 var SHELL_TEXT = {
   "zh-CN": {
     "nav.main": "主导航", "nav.overview": "概览", "nav.apps": "应用", "nav.settings": "设置",
+    "apps.discardTitle": "放弃未保存的更改？", "apps.cancel": "取消", "apps.discardAction": "放弃并刷新",
+    "apps.discard": "刷新会恢复已保存的应用名单和模式。",
     "overview.brandRole": "请求端",
     "overview.description": "查看请求端最近的运行记录。", "overview.refresh": "刷新概览", "overview.refreshFail": "刷新失败：{msg}",
     "overview.activity": "最近活动", "overview.signing": "SOTER 签名", "overview.signingHint": "记录设备最近一次成功的签名，也包含在本机运行的自检。",
@@ -1197,6 +1224,8 @@ var SHELL_TEXT = {
   },
   "zh-TW": {
     "nav.main": "主導覽", "nav.overview": "總覽", "nav.apps": "應用程式", "nav.settings": "設定",
+    "apps.discardTitle": "放棄未儲存的變更？", "apps.cancel": "取消", "apps.discardAction": "放棄並重新整理",
+    "apps.discard": "重新整理會還原已儲存的應用程式清單和模式。",
     "overview.brandRole": "請求端",
     "overview.description": "查看請求端最近的執行記錄。", "overview.refresh": "重新整理總覽", "overview.refreshFail": "重新整理失敗：{msg}",
     "overview.activity": "最近活動", "overview.signing": "SOTER 簽章", "overview.signingHint": "記錄裝置最近一次成功的簽章，也包含在本機執行的自我檢查。",
@@ -1211,6 +1240,8 @@ var SHELL_TEXT = {
   },
   "en": {
     "nav.main": "Main navigation", "nav.overview": "Overview", "nav.apps": "Apps", "nav.settings": "Settings",
+    "apps.discardTitle": "Discard unsaved changes?", "apps.cancel": "Cancel", "apps.discardAction": "Discard and refresh",
+    "apps.discard": "Refreshing will restore your saved app selections and modes.",
     "overview.brandRole": "Requesting device",
     "overview.description": "See recent activity on the requesting device.", "overview.refresh": "Refresh overview", "overview.refreshFail": "Refresh failed: {msg}",
     "overview.activity": "Recent activity", "overview.signing": "SOTER signing", "overview.signingHint": "The latest successful signature or local self-test recorded on this device.",
@@ -1225,6 +1256,8 @@ var SHELL_TEXT = {
   },
   "ja": {
     "nav.main": "メインナビゲーション", "nav.overview": "概要", "nav.apps": "アプリ", "nav.settings": "設定",
+    "apps.discardTitle": "未保存の変更を破棄しますか？", "apps.cancel": "キャンセル", "apps.discardAction": "破棄して更新",
+    "apps.discard": "更新すると、アプリの選択とモードが保存済みの状態に戻ります。",
     "overview.brandRole": "リクエスト端末",
     "overview.description": "リクエスト端末の最近の動作を確認できます。", "overview.refresh": "概要を更新", "overview.refreshFail": "更新に失敗しました：{msg}",
     "overview.activity": "最近の動作", "overview.signing": "SOTER 署名", "overview.signingHint": "最後に成功した署名または端末のセルフテストの記録です。",
@@ -1239,6 +1272,8 @@ var SHELL_TEXT = {
   },
   "ko": {
     "nav.main": "기본 탐색", "nav.overview": "개요", "nav.apps": "앱", "nav.settings": "설정",
+    "apps.discardTitle": "저장하지 않은 변경 사항을 버릴까요?", "apps.cancel": "취소", "apps.discardAction": "버리고 새로고침",
+    "apps.discard": "새로고침하면 앱 선택과 모드가 저장된 상태로 돌아갑니다.",
     "overview.brandRole": "요청 기기",
     "overview.description": "요청 기기의 최근 동작을 확인합니다.", "overview.refresh": "개요 새로고침", "overview.refreshFail": "새로고침 실패: {msg}",
     "overview.activity": "최근 활동", "overview.signing": "SOTER 서명", "overview.signingHint": "가장 최근에 성공한 서명 또는 기기 자체 테스트 기록입니다.",
@@ -1253,6 +1288,8 @@ var SHELL_TEXT = {
   },
   "ru": {
     "nav.main": "Главная навигация", "nav.overview": "Обзор", "nav.apps": "Приложения", "nav.settings": "Настройки",
+    "apps.discardTitle": "Отменить несохранённые изменения?", "apps.cancel": "Отмена", "apps.discardAction": "Сбросить и обновить",
+    "apps.discard": "После обновления выбор приложений и их режимы вернутся к сохранённым значениям.",
     "overview.brandRole": "Клиент",
     "overview.description": "Последние события на запрашивающем устройстве.", "overview.refresh": "Обновить обзор", "overview.refreshFail": "Не удалось обновить: {msg}",
     "overview.activity": "Последние события", "overview.signing": "Подпись SOTER", "overview.signingHint": "Запись последней успешной подписи или локальной самопроверки.",
@@ -1325,22 +1362,20 @@ var ATTK_PEM  = DATA + "/soter_attk.pem";
 var PROPS    = STATE + "/conf/props.conf";      // 面板写的伪装项（不写进模块脚本）
 var RESETPROP= STATE + "/bin/resetprop";
 
-var DEFAULTS = { url: "http://110.40.170.96:10886", token: "aY7kRSDDR6PMmamlKwtgf7mQgr-X5uFd" };
-
 var REMOTE_FIELDS = [
   {key:"remote",        type:"bool"},
   {key:"url",           type:"text"},
   {key:"token",         type:"text"},
-  {key:"debug_logging", type:"bool"},
-  {key:"adbr",          type:"bool"},
-  {key:"tls_insecure",  type:"bool"},
-  {key:"global_scope",  type:"bool"},
-  {key:"hide_strongbox",type:"bool"},
-  {key:"hide_strongbox_hal",type:"bool"},
-  {key:"hide_device_ids",type:"bool"},
-  {key:"soter_hide",    type:"bool", oneZero:true},
-  {key:"soter_inject",  type:"bool", oneZero:true},
-  {key:"soter_remote",  type:"bool", oneZero:true},
+  {key:"debug_logging", type:"bool", aliases:["debug", "verbose"]},
+  {key:"adbr",          type:"bool", first:true},
+  {key:"tls_insecure",  type:"bool", aliases:["tls_skip_verify", "insecure_tls"]},
+  {key:"global_scope",  type:"bool", first:true},
+  {key:"hide_strongbox",type:"bool", aliases:["no_strongbox", "hide_strongbox_keystore"]},
+  {key:"hide_strongbox_hal",type:"bool", first:true},
+  {key:"hide_device_ids",type:"bool", first:true, aliases:["hide_device_id_attestation"]},
+  {key:"soter_hide",    type:"bool", oneZero:true, aliases:["hide_soter"]},
+  {key:"soter_inject",  type:"bool", oneZero:true, aliases:["inject_soter"]},
+  {key:"soter_remote",  type:"bool", oneZero:true, aliases:["remote_soter"]},
   {key:"device_id",     type:"text", group:"patch"}
 ];
 /* device_id 的说明改了口径：A 端装好默认留空 = 交给服务端挑（控制台可以指定默认设备）。
@@ -1569,7 +1604,21 @@ Object.keys(ATTK_STATE_TEXT).forEach(function(code){
   I18N[code]["toast.skWritten"] = s.written;
   I18N[code]["toast.skCleared"] = s.cleared;
 });
-var MANAGED = REMOTE_FIELDS.map(function(f){ return f.key; });
+var savedConfig = null;
+var settingsBusy = false, settingsRead = 0, maskPending = false;
+var FORM_TEXT = {
+  "zh-CN":["服务器基础地址，留空表示未配置","服务器令牌，留空表示未配置","已写入 {files}，后续保存失败。{msg}","无法读取设置，请重试"],
+  "zh-TW":["伺服器基礎位址，留空表示未設定","伺服器權杖，留空表示未設定","已寫入 {files}，後續儲存失敗。{msg}","無法讀取設定，請重試"],
+  en:["Server base URL. Blank means unset.","Server token. Blank means unset.","Saved {files}. A later step failed. {msg}","Unable to read settings. Try again."],
+  ja:["サーバーの URL。空欄は未設定です。","サーバートークン。空欄は未設定です。","{files} は保存済みです。その後の保存に失敗しました。{msg}","設定を読み取れません。再試行してください。"],
+  ko:["서버 기본 URL. 비워 두면 미설정입니다.","서버 토큰. 비워 두면 미설정입니다.","{files} 저장 후 다음 단계가 실패했습니다. {msg}","설정을 읽을 수 없습니다. 다시 시도하세요."],
+  ru:["Адрес сервера. Пустое поле означает, что адрес не задан.","Токен сервера. Пустое поле означает, что токен не задан.","Сохранено {files}. Следующий шаг не выполнен. {msg}","Не удалось прочитать настройки. Повторите попытку."]
+};
+Object.keys(FORM_TEXT).forEach(function(code){
+  ["f.url.hint","f.token.hint","toast.partialSave","toast.readSettings"].forEach(function(key, i){
+    I18N[code][key] = FORM_TEXT[code][i];
+  });
+});
 /* boot 补丁的三个属性变体：写就写全。出链/检测器各自认一个名字，归一之前三份打
    架过（属性旧、分区新），一份写全了以后读哪份都一样。
    第一个是权威名：bootloader 和 AProbe 的 A13 都用它，daemon 的 OMMEGA_PATCH_BOOT
@@ -1577,7 +1626,7 @@ var MANAGED = REMOTE_FIELDS.map(function(f){ return f.key; });
 var BOOT_PATCH_PROPS = ["ro.boot.image.build.security_patch"];
 var BOOT_PATCH_EXTRA_KEYS = ["ro.boot.build.security_patch", "ro.vendor.boot_security_patch"];
 BOOT_PATCH_PROPS = BOOT_PATCH_PROPS.concat(BOOT_PATCH_EXTRA_KEYS);
-var curConfText = "", curPropsText = "";
+var curPropsText = "";
 /* 伪装参数写进 props.conf 的键。两组：
    PATCH_KEYS = 启动链那几项（模式2 只写这些）；
    IDENT_KEYS = 机型/品牌/指纹/系统版本（模式1 才同步）。
@@ -1606,7 +1655,6 @@ var PROP_KEYS = PATCH_KEYS.concat(IDENT_KEYS);
    （品牌/型号/指纹那几项）。syncPatch 拿它拼 props.conf。 */
 var LAST_PICK = null;
 var RETIRED_KEYS = ["ro.boot.vbmeta.public_key_digest"];
-var curTarget = {normal:[], generate:[], hack:[]};
 /* 本机（A 端）版本号，init 时从 module.prop 读出来；挑 B 端时按它比版本。 */
 var A_VER = "";
 /* 本机（A 端）自己的 os/vendor 补丁日期，init 时 getprop 读一次；挑 B 端时当“当前设备”比。 */
@@ -1740,10 +1788,13 @@ Object.keys(TEEKB_TEXT).forEach(function(code){
 });
 
 /* 概览只显示磁盘上的文件状态；StrongBox 详情沿用 DeviceID。 */
+var keyboxRequest = 0;
 async function refreshKeyboxStatus(){
+  var request = ++keyboxRequest;
   var r = await exec("[ -f " + KEYBOX + " ] && echo SET || echo UNSET; " +
                      "[ -f " + KEYBOX_SB + " ] && { echo SET; grep -o 'DeviceID=\"[^\"]*\"' " + KEYBOX_SB +
                      " 2>/dev/null | head -1; } || echo UNSET");
+  if (request !== keyboxRequest) return;
   var lines = r.stdout.trim().split(/\r?\n/);
   [["overview-tee", lines[0]], ["overview-sb", lines[1]]].forEach(function(pair){
     var key = pair[1] === "SET" ? "overview.keyboxSet" : pair[1] === "UNSET" ? "overview.keyboxUnset" : "status.unknown";
@@ -1762,6 +1813,7 @@ async function refreshKeyboxStatus(){
 /* 最近一次 /api/status/ 的响应：设备信息那块用它显示配对的 B 端与版本。 */
 var LAST_STATUS = null;
 var appRows = [], appFilter = "";
+var appListState = "idle";
 /* 应用列表当前显示的提示（载入中/为空/载入失败）。存的是 i18n 键而不是成品文字，
    切语言时照着它重画一遍就行，不会把「载入中」误写成「载入失败」。 */
 var appHint = {key: "apps.loading", vars: null};
@@ -1888,44 +1940,65 @@ async function writeFile(path, text, mode){
   if (mode) cmd += " && chmod " + mode + " " + path;
   return exec(cmd);
 }
-function parseKV(text, sep){
-  var out = {};
+/* config.rs 的平铺配置按小写键名取最后一项；部分开关的读取方取首项。
+   props.conf 则与 flat_conf::value 一样取首个非空值。 */
+function parseKV(text, props){
+  var out = Object.create(null);
   text.split("\n").forEach(function(line){
     var s = line.trim();
     if (!s || s.charAt(0) === "#") return;
-    var i = sep ? s.indexOf(":") : s.indexOf("=");
+    var i = s.indexOf(":");
     if (i <= 0) return;
-    var k = s.slice(0, i).trim();
-    if (!(k in out)) out[k] = s.slice(i + 1).trim();
+    var k = s.slice(0, i).trim().toLowerCase(), v = s.slice(i+1).trim();
+    if (props && (!v || k in out)) return;
+    if (!props && k in out && REMOTE_FIELDS.some(function(f){ return f.key === k && f.first; })) return;
+    out[k] = v;
   });
   return out;
 }
-function mergeKV(original, vals, managed, dropEmpty){
-  var seen = {}, out = [];
-  original.split("\n").forEach(function(line){
+function encodeSwitch(f, on){
+  return f.oneZero ? (on ? "1" : "0") : String(on);
+}
+function configValues(text, globalDefault){
+  var raw = parseKV(text, false), vals = {};
+  REMOTE_FIELDS.forEach(function(f){
+    var key = [f.key].concat(f.aliases || []).find(function(k){ return k in raw; });
+    var value = key ? raw[key] : "";
+    if (f.type !== "bool"){ vals[f.key] = value; return; }
+    var on = truthy(value);
+    if (f.key === "remote" && !on && !/^(0|false|no|off)$/i.test(value)){
+      on = !!raw.url && !/^(none|off)$/i.test(raw.url);
+    }
+    if (f.key === "global_scope" && !key) on = globalDefault;
+    vals[f.key] = encodeSwitch(f, on);
+  });
+  return vals;
+}
+function mergeKV(original, vals, managed){
+  var seen = Object.create(null), out = [];
+  var newline = original.indexOf("\r\n") >= 0 ? "\r\n" : "\n";
+  var lines = original.split(/\r?\n/);
+  if (lines[lines.length-1] === "") lines.pop();
+  lines.forEach(function(line){
     var s = line.trim();
     if (s && s.charAt(0) !== "#"){
       var i = s.indexOf(":");
       if (i > 0){
-        var k = s.slice(0, i).trim();
+        var k = s.slice(0, i).trim().toLowerCase();
         if (managed.indexOf(k) >= 0){
           if (seen[k]) return;
           seen[k] = true;
-          if (!(k in vals)){ if (!dropEmpty) out.push(line); return; }
-          out.push(k + ": " + vals[k]);
+          if (k in vals) out.push(k + ": " + vals[k]);
           return;
         }
       }
     }
     out.push(line);
   });
-  var missing = managed.filter(function(k){ return !seen[k] && (k in vals); });
-  if (missing.length){
-    while (out.length && out[out.length - 1].trim() === "") out.pop();
-    out.push("");
-    missing.forEach(function(k){ out.push(k + ": " + vals[k]); });
-  }
-  return out.join("\n").replace(/\s*$/, "") + "\n";
+  managed.forEach(function(k){
+    if (!seen[k] && k in vals) out.push(k + ": " + vals[k]);
+  });
+  return out.length ? out.join(newline) + newline : "";
 }
 function quoteShell(v){ return v === "" ? '""' : '"' + String(v).replace(/(["\\$`])/g, "\\$1") + '"'; }
 
@@ -2386,7 +2459,6 @@ function buildBoolRow(f, value, host){
   sw.setAttribute("aria-checked", value ? "true" : "false");
   sw.onclick = function(){
     sw.setAttribute("aria-checked", sw.getAttribute("aria-checked") === "true" ? "false" : "true");
-    aDirty = true;
   };
   row.appendChild(sw);
   (host || document.getElementById("grp-remote")).appendChild(row);
@@ -2617,28 +2689,26 @@ var EYE_ICON = (function(){
     return svg;
   };
 })();
+/* 比较上次磁盘快照与当前控件值。回读期间新产生的编辑也要保留，搜索和其他页不参与比较。 */
 function renderRemote(conf){
-  if (!("soter_remote" in conf) && "remote_soter" in conf) conf.soter_remote = conf.remote_soter;
-  var host = document.getElementById("grp-remote");
-  var patchHost = document.getElementById("grp-patch");
-  host.innerHTML = "";
-  patchHost.innerHTML = "";
+  var draft = savedConfig && collectRemote();
   REMOTE_FIELDS.forEach(function(f){
-    var target = (f.group === "patch") ? patchHost : host;
-    var raw = (f.key in conf) ? conf[f.key] : (DEFAULTS[f.key] || "");
-    /* global_scope 没写在配置里时实际是开的（toml 默认 true），面板也得勾上，
-       否则会出现「面板没勾、行为却在接管」的错位。 */
-    var on = truthy(raw) || (!(f.key in conf) && f.key === "global_scope");
-    if (f.type === "bool") buildBoolRow(f, on, target);
-    else buildTextRow(f, raw, target);
+    var target = document.getElementById("grp-" + (f.group || "remote"));
+    var raw = conf[f.key];
+    if (!draft){
+      if (f.type === "bool") buildBoolRow(f, truthy(raw), target);
+      else buildTextRow(f, raw, target);
+      return;
+    }
+    if (draft[f.key] !== savedConfig[f.key] || raw === savedConfig[f.key]) return;
+    var control = target.querySelector('[data-key="' + f.key + '"]');
+    if (f.type === "bool") control.setAttribute("aria-checked", String(truthy(raw)));
+    else {
+      control.value = raw;
+      if (f.key === "token") control.dispatchEvent(new Event("input"));
+    }
   });
-  /* 「声明不支持 ID 认证」一变就跟着隐藏/显示型号那几项。 */
-  var ids = host.querySelector('input[data-key="hide_device_ids"]');
-  if (ids && !ids.dataset.bound){
-    ids.dataset.bound = "1";
-    ids.addEventListener("change", applyIdentityVisibility);
-  }
-  applyIdentityVisibility();
+  savedConfig = conf;
   paintOverviewConfig(conf);
 }
 function collectRemote(){
@@ -2646,7 +2716,7 @@ function collectRemote(){
   REMOTE_FIELDS.forEach(function(f){
     if (f.type === "bool"){
       var on = document.querySelector('.sw[data-key="' + f.key + '"]').getAttribute("aria-checked") === "true";
-      vals[f.key] = f.oneZero ? (on ? "1" : "0") : (on ? "true" : "false");
+      vals[f.key] = encodeSwitch(f, on);
     } else {
       vals[f.key] = document.querySelector('input[data-key="' + f.key + '"]').value.trim();
     }
@@ -2655,10 +2725,24 @@ function collectRemote(){
 }
 
 /* --------------------------------- 应用 --------------------------------- */
-function modeOf(pkg){
-  if (curTarget.generate.indexOf(pkg) >= 0) return "generate";
-  if (curTarget.hack.indexOf(pkg) >= 0) return "hack";
-  return "normal";
+/* 列表只在完整读取成功后可写。加载、保存互斥，失败时保留上次的列表供查看。 */
+function setAppListState(state){
+  appListState = state;
+  var busy = state === "loading" || state === "saving";
+  ["save-apps", "pick-all", "pick-none"].forEach(function(id){
+    document.getElementById(id).disabled = state !== "ready";
+  });
+  document.getElementById("app-reload").disabled = busy;
+  document.getElementById("apps-error").hidden = state !== "failed";
+  var list = document.getElementById("applist");
+  list.toggleAttribute("inert", state === "saving" || state === "failed");
+  list.setAttribute("aria-busy", String(busy));
+}
+function appSelection(a){ return a.checked ? a.mode : "off"; }
+function selectVisibleApps(checked){
+  if (appListState !== "ready") return;
+  visibleApps().forEach(function(a){ a.checked = checked; });
+  renderApps();
 }
 /* 当前列表里看得见的那批：默认没有系统应用，搜索还再筛一道。
    「全选 / 取消全选」都按这一批算 —— 显示用户应用时只动用户应用，点开「显示系统应用」
@@ -2764,19 +2848,18 @@ function openMenu(btn, items, cur, cb, wide){
   placePick(btn, menu);
 }
 function openPick(a, btn){
-  var cur = a.checked ? a.mode : "off";
+  if (appListState !== "ready") return;
+  var cur = appSelection(a);
   var items = ["off", "normal", "generate", "hack"].map(function(v){
     return {v: v, label: t("pick." + v)};
   });
   openMenu(btn, items, cur, function(v){
+    if (appListState !== "ready") return;
     a.checked = v !== "off";
     a.mode = v === "off" ? "normal" : v;
     if (btn.parentNode) btn.parentNode.className = "app" + (a.checked ? " on" : " off");
     paintPick(btn, v);
     updateCount();
-    /* 原来是 <select>，改值会冒泡出 change 事件，靠它置位 aDirty；换成按钮后没人置位了，
-       补一句：有没保存的改动就别让 refreshFromDisk 把列表冲掉。 */
-    aDirty = true;
   });
 }
 /* 关于里的语言选择：按钮只写当前语言名，菜单列出全部；选中后 setLang 会整套重绘。 */
@@ -2859,9 +2942,8 @@ function paintAppsWindow(force){
   var total = appShown.length;
   if (!total){
     appWinStart = appWinEnd = -1;
-    /* 正在重载时列表是空的，但提示得留着「载入中」，别被换成「列表为空」。 */
-    if (appHint && appHint.key === "apps.loading") return;
-    appHint = appRows.length ? {key: "apps.empty"} : {key: "toast.appsFail", vars: {msg: "-"}};
+    if (appListState === "idle" || appListState === "loading" || (appListState === "failed" && !appRows.length)) return;
+    appHint = {key: "apps.empty"};
     paintAppHint();
     return;
   }
@@ -2900,6 +2982,7 @@ function paintAppsWindow(force){
   }
 }
 function renderApps(){
+  if (appListState === "idle" || appListState === "loading") return;
   closePick();                        /* 行都要重建了，浮层菜单别留着指向旧按钮 */
   var box = document.getElementById("applist");
   if (box) box.innerHTML = "";
@@ -2911,20 +2994,26 @@ function renderApps(){
 function updateCount(){
   var n = appRows.filter(function(a){ return a.checked; }).length;
   var e = document.getElementById("app-count2");
+  if (appListState === "failed" && !appRows.length) return;
   if (e) setT(e, n ? "apps.selected" : "apps.none", n ? {n: n} : null);
 }
+// 概览与应用页共用磁盘计数，不能用未保存的勾选数代替。
+var countRequest = 0;
 async function refreshCount(){
-  var count = document.getElementById("app-count");
-  var overview = document.getElementById("overview-count");
+  if (appListState === "saving") return;
+  var request = ++countRequest;
   var r = await exec("cat " + TARGET + " 2>/dev/null");
+  if (request !== countRequest) return;
   var lines = r.stdout.split("\n");
   if (Number(r.errno) !== 0){
-    if (await targetExists()){
-      count.textContent = overview.textContent = "—";
-      return;
-    }
-    lines = await defaultScopePackages();
+    lines = (await targetExists()) ? null : await defaultScopePackages();
   }
+  if (request === countRequest) paintListedCount(lines);
+}
+function paintListedCount(lines){
+  var count = document.getElementById("app-count");
+  var overview = document.getElementById("overview-count");
+  if (!lines){ count.textContent = overview.textContent = "—"; return; }
   var listed = new Set(lines.map(function(line){
     var value = line.trim();
     return /^[#\[]/.test(value) ? "" : value.replace(/[!?]+$/, "").trim();
@@ -2939,16 +3028,21 @@ function loadPackages(){
   // 两条 pm 顺序跑，中间用一个分隔行切开。
   var now = Date.now();
   if (__pkgCache && (now - __pkgAt) < 60000) return Promise.resolve(__pkgCache);
-  var script = "pm list packages -3 2>/dev/null | sed 's/^package://'; echo '---'; "
-    + "pm list packages -s 2>/dev/null | sed 's/^package://'";
+  // 在 JS 中去掉前缀，避免管道末尾的 sed 掩盖 pm 失败。
+  var script = "pm list packages -3 && echo '---' && pm list packages -s";
   return exec(script)
     .then(function(r){
       var parts = r.stdout.split("---");
-      var user = (parts[0] || "").split("\n").map(function(s){ return s.trim(); }).filter(Boolean);
-      var sys = (parts[1] || "").split("\n").map(function(s){ return s.trim(); }).filter(Boolean);
-      var sysSet = {};
-      sys.forEach(function(p){ sysSet[p] = true; });
-      var result = {all: user.concat(sys), system: sysSet};
+      function packages(text){
+        return text.split("\n").map(function(s){ return s.trim(); }).filter(Boolean).map(function(s){
+          if (!/^package:\S+$/.test(s)) throw new Error("pm list packages");
+          return s.slice(8);
+        });
+      }
+      if (Number(r.errno) !== 0 || parts.length !== 2) throw new Error(r.stderr || "pm list packages");
+      var user = packages(parts[0]), sys = packages(parts[1]);
+      if (!sys.length) throw new Error("pm list packages -s");
+      var result = {all: user.concat(sys), system: new Set(sys)};
       __pkgCache = result;
       __pkgAt = Date.now();
       return result;
@@ -2966,26 +3060,27 @@ function loadLabels(pkgs){
   });
 }
 async function reloadAppFiles(){
-  var r = await exec("cat " + TARGET + " 2>/dev/null; echo '---S---'; cat " + SYSTEMAPP + " 2>/dev/null");
+  var request = ++countRequest;
+  // 一次读取区分缺文件、空名单和读取失败，不能让后一个 cat 的返回值掩盖前一个错误。
+  var r = await exec("test -d " + DATA + " || exit 1; " +
+    "if [ -e " + TARGET + " ]; then cat " + TARGET + " || exit 1; else echo '---MISSING---'; fi; " +
+    "echo '---S---'; if [ -e " + SYSTEMAPP + " ]; then cat " + SYSTEMAPP + " || exit 1; fi");
   var parts = r.stdout.split("---S---");
+  if (Number(r.errno) !== 0 || parts.length !== 2) throw new Error(r.stderr || t("toast.readSettings"));
+  // 仅首次未创建名单时使用默认值；用户保存的空文件表示未勾选任何应用。
+  var lines = parts[0].trim() === "---MISSING---" ? await defaultScopePackages() : parts[0].split("\n");
+  if (request === countRequest) paintListedCount(lines);
   var gen = [], hack = [], norm = [];
-  (parts[0] || "").split("\n").forEach(function(line){
+  lines.forEach(function(line){
     var s = line.trim();
     if (!s) return;
     if (/!$/.test(s)) gen.push(s.slice(0, -1));
     else if (/\?$/.test(s)) hack.push(s.slice(0, -1));
     else norm.push(s);
   });
-  /* target.txt 根本不存在（面板从没保存过作用域）时，真正生效的是 injector.toml
-     里那份 scoop 默认值。这时候把默认值勾上，面板显示的范围才是实际被接管的范围；
-     文件空着（打开保存但一个都没勾）就是真的一个都不接管，不能拿默认值顶上。 */
-  if (!norm.length && !gen.length && !hack.length && !(await targetExists())) {
-    norm = await defaultScopePackages();
-  }
-  var sysSet = {};
-  (parts[1] || "").split("\n").forEach(function(line){ var s = line.trim(); if (s) sysSet[s] = true; });
-  curTarget = {normal: norm, generate: gen, hack: hack};
-  return sysSet;
+  var sysSet = new Set();
+  (parts[1] || "").split("\n").forEach(function(line){ var s = line.trim(); if (s) sysSet.add(s); });
+  return {normal: norm, generate: gen, hack: hack, system: sysSet};
 }
 /* 作用域文件在不在：决定「没勾」到底是没配过、还是配成了空的。 */
 async function targetExists(){
@@ -2995,37 +3090,63 @@ async function targetExists(){
 /* injector.toml 里的 scoop 默认值（跟模块自带配置同一个源）。 */
 async function defaultScopePackages(){
   var r = await exec("sed -n '/^scoop/,/^]/p' " + MODDIR + "/injector.toml 2>/dev/null");
-  var out = [];
+  if (Number(r.errno) !== 0) throw new Error(t("toast.readSettings"));
+  var out = new Set();
   (r.stdout || "").split("\n").forEach(function(line){
     var m = line.match(/"([A-Za-z0-9_.]+)"/);
-    if (m && out.indexOf(m[1]) < 0) out.push(m[1]);
+    if (m) out.add(m[1]);
   });
-  return out;
+  return Array.from(out);
 }
 async function loadApps(){
+  if (appListState === "loading" || appListState === "saving") return;
+  if (appRows.some(function(a){ return appSelection(a) !== a.savedPick; })){
+    var dialog = document.getElementById("apps-discard");
+    if (dialog.open) return;
+    // 未提交表单就关闭弹窗时会保留上一次的 returnValue，只有本次明确点了放弃才重新读取。
+    dialog.returnValue = "cancel";
+    dialog.showModal();
+    await new Promise(function(resolve){ dialog.addEventListener("close", resolve, {once:true}); });
+    if (dialog.returnValue !== "discard") return;
+  }
+  setAppListState("loading");
+  closePick();
   appHint = {key: "apps.loading", vars: null};
   var box0 = document.getElementById("applist");
   if (box0) box0.innerHTML = "";
   paintAppHint();
   appShown = [];                       /* 载入期间别让滚动事件拿旧数据重建列表 */
   appWinStart = appWinEnd = -1;
-  var sysSet = {};
-  try { sysSet = await reloadAppFiles(); } catch (e){}
-  var pkgs;
-  try { pkgs = await loadPackages(); }
-  catch (e){ toast(t("toast.appsFail", {msg: e.message}), true); return; }
-  var listed = {};
-  curTarget.normal.concat(curTarget.generate, curTarget.hack).forEach(function(p){ listed[p] = true; });
-  Object.keys(sysSet).forEach(function(p){ listed[p] = true; });
-  var all = pkgs.all.filter(function(v, i, a){ return a.indexOf(v) === i; });
-  Object.keys(listed).forEach(function(p){ if (all.indexOf(p) < 0) all.push(p); });
+  try {
+    appRows = await readAppRows();
+    setAppListState("ready");
+  } catch (e){
+    setT(document.getElementById("apps-error"), "toast.appsFail", {msg: e.message || String(e)});
+    setAppListState("failed");
+  }
+  renderApps();
+}
+async function readAppRows(){
+  var curTarget = await reloadAppFiles();
+  var sysSet = curTarget.system;
+  var pkgs = await loadPackages();
+  // 保留名单原有的分组顺序。同一包有多种模式时，generate 优先于 hack，其次是 normal。
+  var modes = new Map();
+  curTarget.normal.forEach(function(p){ modes.set(p, "normal"); });
+  curTarget.generate.forEach(function(p){ modes.set(p, "generate"); });
+  curTarget.hack.forEach(function(p){ if (modes.get(p) !== "generate") modes.set(p, "hack"); });
+  sysSet.forEach(function(p){ if (!modes.has(p)) modes.set(p, "normal"); });
+  var packages = new Set(pkgs.all);
+  modes.forEach(function(_, p){ packages.add(p); });
+  var all = Array.from(packages);
   var labels = await loadLabels(all.slice(0, 400));
   var canIcon = (typeof ksu !== "undefined" && ksu && typeof ksu.getPackagesInfo === "function");
-  appRows = all.map(function(p){
+  return all.map(function(p){
+    var mode = modes.get(p);
     return { pkg: p, label: labels[p] || "", icon: canIcon ? ("ksu://icon/" + p) : "",
-             mode: modeOf(p), checked: !!listed[p], system: !!sysSet[p] || !!pkgs.system[p] };
+             mode: mode || "normal", checked: !!mode, savedPick: mode || "off",
+             system: sysSet.has(p) || pkgs.system.has(p) };
   });
-  renderApps();
 }
 
 /* --------------------------------- 状态 --------------------------------- */
@@ -3043,14 +3164,13 @@ var attkCustom = false;
 
 async function readSoterRecord(){
   var r = await exec("tail -n 1 /data/misc/keystore/ommega/soter_ok 2>/dev/null");
-  soterRecord = null;
   var fields = r.stdout.trimEnd().split("\t");
   var op = fields[1];
-  if (!op) return;
+  if (!op) return null;
   var epoch = /^\d+$/.test(fields[0]) ? Number(fields[0]) : NaN;
   /* 两个写入端都使用设备的 Unix 秒，设备时钟异常时仍保留成功事件。 */
   var valid = Number.isSafeInteger(epoch) && epoch >= SOTER_EARLIEST_EPOCH && epoch <= Date.now() / 1000;
-  soterRecord = {epoch: valid ? epoch : null, op: op};
+  return {epoch: valid ? epoch : null, op: op};
 }
 function paintOverviewConfig(conf){
   var relayEnabled = truthy(conf.remote);
@@ -3096,7 +3216,9 @@ function paintSoterRecord(){
   });
 }
 
+var statusRequest = 0;
 async function refreshStatus(){
+  var request = ++statusRequest;
   /* keymint 现在跑在 memfd 里、进程名换成了系统 HAL 的名字，`pidof keymint`
      再也找不到了。改读守护自己写的 pidfile（内容是 `pid starttime`），
      活着就算运行中 —— 这也是模块内部判断死活的口径。 */
@@ -3107,12 +3229,14 @@ async function refreshStatus(){
     + " echo '---'; cat " + MOD + "/zygisk.conf 2>/dev/null;"
     + " echo '---'; cat /data/adb/zygisksu/linker 2>/dev/null;"
     + " echo '---'; cat /data/adb/zygisksu/memory_type 2>/dev/null");
+  if (request !== statusRequest) return;
   var p = r.stdout.split("---");
   function first(s){ s = (s || "").trim(); return s ? s.split(/\s+/)[0] : ""; }
   var kmPid = first(p[0]);
   /* pidfile 里那个 pid 还活着才算数（pid 会被复用，但面板只要不误报就够）。 */
   var kmOn = false;
   if (kmPid){ var alive = await exec("kill -0 " + kmPid + " 2>/dev/null && echo yes"); kmOn = (alive.stdout || "").trim() === "yes"; }
+  if (request !== statusRequest) return;
   [["keymint", kmOn], ["keystore", !!first(p[1])], ["adbr", !!first(p[2])]].forEach(function(pair){
     var on = pair[1];
     document.getElementById("dot-" + pair[0]).className = "dot " + (on ? "on" : "off");
@@ -3208,14 +3332,19 @@ function paintSoter(){
   setT(document.getElementById("st-soter"), key);
 }
 /* 顺带把 /api/status/ 拉一次：本机没记录时才用它。 */
+var soterRequest = 0;
 async function refreshSoter(){
-  await readSoterRecord();
+  var request = ++soterRequest;
+  var record = await readSoterRecord();
+  if (request !== soterRequest) return;
+  soterRecord = record;
   paintSoterRecord();
   if (soterRecord){ soterState = "local"; paintSoter(); return; }
   var id = fieldVal("device_id", "");
   if (!id){ soterState = "unknown"; paintSoter(); return; }
   try {
-    var data = await fetchStatus();
+    var data = await fetchStatus(request);
+    if (request !== soterRequest) return;
     var hit = null, list = (data && (data.online_b_devices || data.connected)) || [];
     for (var i = 0; i < list.length; i++){ if (list[i] && list[i].device_id === id){ hit = list[i]; break; } }
     if (!hit){ soterState = "unknown"; }
@@ -3224,7 +3353,10 @@ async function refreshSoter(){
     else if (hit.soter_sign === true){ soterState = "ok"; }
     else if (hit.soter === true){ soterState = "nosign"; }
     else { soterState = "unknown"; }
-  } catch (e){ soterState = "unknown"; }
+  } catch (e){
+    if (request !== soterRequest) return;
+    soterState = "unknown";
+  }
   paintSoter();
 }
 
@@ -3607,8 +3739,12 @@ function paintRkpStatus(st){
     elx.textContent = t("rkp.blocked", {list: (st.blockers || []).join(", ") || "-"});
   }
 }
+var rkpStatusRequest = 0;
 function refreshRkpStatus(){
-  return runCli(["--webui-rkp-status"]).then(function(r){ paintRkpStatus(cliValue(r)); });
+  var request = ++rkpStatusRequest;
+  return runCli(["--webui-rkp-status"]).then(function(r){
+    if (request === rkpStatusRequest) paintRkpStatus(cliValue(r));
+  });
 }
 var rkpListRequest = 0;
 function refreshRkpList(){
@@ -3711,7 +3847,9 @@ function buildPifSwitch(key, on){
   row.appendChild(sw);
   return row;
 }
-async function fetchStatus(){
+var serverStatusRequest = 0;
+async function fetchStatus(sourceRequest){
+  var request = ++serverStatusRequest;
   var base = serverBase();
   if (!base) throw new Error(t("toast.noUrl"));
   if (base.indexOf("'") >= 0) throw new Error(t("toast.noNet"));
@@ -3719,7 +3857,10 @@ async function fetchStatus(){
   var out;
   try { out = await httpGetText(base + "/api/status/", 6); }
   catch (e){ throw new Error(t("toast.noNet")); }
-  try { var data = JSON.parse(out); LAST_STATUS = data; return data; } catch (e){ throw new Error(t("toast.notJson")); }
+  var data;
+  try { data = JSON.parse(out); } catch (e){ throw new Error(t("toast.notJson")); }
+  if (request === serverStatusRequest && (sourceRequest == null || sourceRequest === soterRequest)) LAST_STATUS = data;
+  return data;
 }
 function fieldVal(key, fallback){
   var inp = document.querySelector('input[data-key="' + key + '"]');
@@ -3727,8 +3868,8 @@ function fieldVal(key, fallback){
   return fallback || "";
 }
 function serverBase(){
-  var conf = parseKV(curConfText, true);
-  return String(fieldVal("url", conf.url || DEFAULTS.url)).replace(/\/+$/, "");
+  var url = fieldVal("url", "");
+  return /^(none|off)$/i.test(url) ? "" : url.replace(/\/+$/, "");
 }
 
 /* ------------------------------- 本地密钥 ------------------------------- */
@@ -3791,8 +3932,11 @@ function paintAttk(){
   var e = document.getElementById("sk-state");
   if (e) setT(e, attkCustom ? "sk.custom" : "sk.builtin");
 }
+var attkRequest = 0;
 async function refreshAttk(){
+  var request = ++attkRequest;
   var r = await exec("[ -f " + ATTK_PEM + " ] && echo yes || echo no");
+  if (request !== attkRequest) return;
   attkCustom = (r.stdout || "").trim() === "yes";
   paintAttk();
 }
@@ -3805,12 +3949,18 @@ function fpOpen(kind){
   document.getElementById("fp-modal").className = "modal";
   fpList();
 }
-function fpClose(){ document.getElementById("fp-modal").className = "modal hidden"; }
+var fpRequest = 0;
+function fpClose(){
+  fpRequest++;
+  document.getElementById("fp-modal").className = "modal hidden";
+}
 async function fpList(){
-  document.getElementById("fp-path").value = fpDir;
-  var r = await exec("cd '" + fpDir + "' 2>/dev/null && ls -1Ap 2>/dev/null");
+  var request = ++fpRequest;
   var box = document.getElementById("fp-list");
   box.innerHTML = "";
+  document.getElementById("fp-path").value = fpDir;
+  var r = await exec("cd '" + fpDir + "' 2>/dev/null && ls -1Ap 2>/dev/null");
+  if (request !== fpRequest) return;
   var entries = (r.stdout || "").split("\n").map(function(s){ return s.trim(); }).filter(Boolean);
   if (!entries.length){ box.appendChild(el("p", "hint", t("fp.empty"))); return; }
   entries.sort(function(a, b){
@@ -3877,19 +4027,76 @@ async function syncCapabilityMask(sb, ids, sbHal){
   return Number(r.errno) === 0;
 }
 
-async function saveRemote(){
+/* 仅合并本页有改动的键。其它页的草稿、手写项和没有编辑过的旧别名均不重写。 */
+function configUpdate(disk, group){
   var vals = collectRemote();
-  var text = mergeKV(curConfText, vals, MANAGED, false);
-  var r = await writeFile(CONF, text, "644");
-  if (r.errno !== 0){ toast(t("toast.saveFail", {msg: r.stderr || r.errno}), true); return; }
-  curConfText = text;
-  aDirty = false;
-  paintOverviewConfig(vals);
-  var masked = await syncCapabilityMask(truthy(vals.hide_strongbox), truthy(vals.hide_device_ids), truthy(vals.hide_strongbox_hal));
-  if (!masked){ toast(t("toast.maskFail", {msg: "capability-mask.xml"}), true); return; }
-  var note = (truthy(vals.hide_strongbox) || truthy(vals.hide_device_ids)) ? " " + t("toast.maskReboot") : "";
-  toast(t("toast.saved") + note);
-  setTimeout(function(){ refreshStatus().catch(function(){}); }, 2000);
+  var edits = {};
+  REMOTE_FIELDS.forEach(function(f){
+    if ((f.group || "remote") === group && vals[f.key] !== savedConfig[f.key]) edits[f.key] = vals[f.key];
+  });
+  if (("remote" in edits || "url" in edits) && truthy(vals.remote) && !serverBase()) throw new Error(t("toast.noUrl"));
+  var keys = Object.keys(edits);
+  if (!keys.length) return disk.config;
+  REMOTE_FIELDS.forEach(function(f){
+    if (f.key in edits && f.aliases) keys.push.apply(keys, f.aliases);
+  });
+  var text = mergeKV(disk.config, edits, keys);
+  // 仅当 URL 会改变隐式默认值时才补写 remote，保留手写的有效开关。
+  if ("url" in edits && configValues(text, disk.globalDefault).remote !== vals.remote){
+    text = mergeKV(text, {remote:vals.remote}, ["remote"]);
+  }
+  return text;
+}
+async function saveSettings(action){
+  if (settingsBusy || !savedConfig) return;
+  var remote = action === "remote", sync = action === "sync";
+  var group = remote ? "remote" : "patch";
+  var pane = document.getElementById("settings-" + group);
+  var written = [], note = "";
+  settingsBusy = true;
+  settingsRead++; // 丢弃保存前发出、保存后才返回的读请求。
+  pane.setAttribute("inert", "");
+  var buttons = ["save-remote","save-patch","patch-sync"].map(function(id){ return document.getElementById(id); });
+  buttons.forEach(function(btn){ btn.disabled = true; });
+  try {
+    if (sync && !(await fetchDeviceBoot())) return;
+    var disk = await readFromDisk();
+    applyDisk(disk);
+    var text = configUpdate(disk, group);
+    var props = sync ? syncedProps() : remote ? null : manualProps();
+    if (props){
+      await writePropsKV(props);
+      written.push("props.conf");
+      propsToPatchFields();
+    }
+    if (text !== disk.config){
+      var r = await writeFile(CONF, text, "644");
+      if (Number(r.errno) !== 0) throw new Error(r.stderr || String(r.errno));
+      written.push("config");
+      var next = configValues(text, disk.globalDefault);
+      if (remote && ["hide_strongbox","hide_device_ids","hide_strongbox_hal"].some(function(k){
+        return next[k] !== savedConfig[k];
+      })) maskPending = true;
+      renderRemote(next);
+    }
+    if (remote && maskPending){
+      var masked = await syncCapabilityMask(truthy(savedConfig.hide_strongbox), truthy(savedConfig.hide_device_ids), truthy(savedConfig.hide_strongbox_hal));
+      if (!masked) throw new Error(t("toast.maskFail", {msg: "mask.state"}));
+      maskPending = false;
+      note = " " + t("toast.maskReboot");
+    }
+    refreshPatchSummary();
+    toast(t("toast.saved") + note);
+    if (sync) refreshSoter().catch(function(){});
+    if (remote) setTimeout(function(){ refreshStatus().catch(function(){}); }, 2000);
+  } catch (e){
+    var msg = e.message || String(e);
+    toast(written.length ? t("toast.partialSave", {files: written.join(", "), msg: msg}) : t("toast.saveFail", {msg: msg}), true);
+  } finally {
+    buttons.forEach(function(btn){ btn.disabled = false; });
+    pane.removeAttribute("inert");
+    settingsBusy = false;
+  }
 }
 /* 用系统意图把链接丢出去（面板自己是个 WebView，点 <a> 要么没反应、要么把面板顶掉）。
    QQ 那行给的是 QQ 自己的 scheme：qm.qq.com 那个 http 链接会被浏览器接管、跳不进 QQ，
@@ -3909,29 +4116,41 @@ async function openStatus(){
   await openExternal(base + "/status");
 }
 async function saveApps(){
-  var normal = [], generate = [], hack = [];
-  appRows.forEach(function(a){
-    if (!a.checked) return;
-    if (a.mode === "generate") generate.push(a.pkg);
-    else if (a.mode === "hack") hack.push(a.pkg);
-    else normal.push(a.pkg);
-  });
-  var lines = normal.concat(generate.map(function(p){ return p + "!"; }), hack.map(function(p){ return p + "?"; }))
-                    .filter(function(v, i, arr){ return arr.indexOf(v) === i; }).sort();
-  var r = await writeFile(TARGET, lines.join("\n") + (lines.length ? "\n" : ""), "644");
-  if (r.errno !== 0){ toast(t("toast.saveFail", {msg: r.stderr || r.errno}), true); return; }
-  var sysList = appRows.filter(function(a){ return a.checked && a.system; }).map(function(a){ return a.pkg; }).sort();
-  var r2 = await writeFile(SYSTEMAPP, sysList.join("\n") + (sysList.length ? "\n" : ""), "644");
-  if (r2.errno !== 0) toast(t("toast.appsPartial"), true);
-  else toast(t("toast.appsSaved", {n: lines.length}));
-  refreshCount().catch(function(){});
+  if (appListState !== "ready") return;
+  setAppListState("saving");
+  countRequest++; // 不让保存前发出的读取把计数改回去。
+  closePick();
+  var mainSaved = false;
+  try {
+    var targets = new Set(), sysList = [];
+    appRows.forEach(function(a){
+      if (!a.checked) return;
+      targets.add(a.pkg + (a.mode === "generate" ? "!" : a.mode === "hack" ? "?" : ""));
+      if (a.system) sysList.push(a.pkg);
+    });
+    var lines = Array.from(targets).sort();
+    var r = await writeFile(TARGET, lines.join("\n") + (lines.length ? "\n" : ""), "644");
+    if (Number(r.errno) !== 0) throw new Error(r.stderr || String(r.errno));
+    mainSaved = true;
+    sysList.sort();
+    var r2 = await writeFile(SYSTEMAPP, sysList.join("\n") + (sysList.length ? "\n" : ""), "644");
+    if (Number(r2.errno) !== 0) throw new Error(r2.stderr || String(r2.errno));
+    appRows.forEach(function(a){ a.savedPick = appSelection(a); });
+    toast(t("toast.appsSaved", {n: lines.length}));
+  } catch (e){
+    toast(mainSaved ? t("toast.appsPartial") : t("toast.saveFail", {msg: e.message || String(e)}), true);
+  } finally {
+    setAppListState("ready");
+    if (mainSaved) refreshCount().catch(function(){});
+  }
 }
 /* 「当前」那一块：**一行一个信息**（标签 + 值）。挤成一句长句会被压得只剩省略号，
    而这里的东西本来就是一行一项。 */
 function refreshPatchSummary(){
   var box = document.getElementById("patch-summary");
   if (!box) return;
-  function v(id){ var e = document.getElementById(id); return e ? (e.value || "").trim() : ""; }
+  // “当前”始终取上次成功读取或写入的快照，不把校验失败或未保存的输入当成现值。
+  function v(id){ return patchValues[id] || ""; }
   var rows = [];
   /* 模式1 同步进去的身份/补丁项直接列出来：面板上说“已同步”但文件里到底有什么，
      以 props.conf 为准才看得出来。 */
@@ -3956,11 +4175,12 @@ function refreshPatchSummary(){
   var hash = v("boot-hash");
   if (hash) rows.push([t("patch.short.hash"), hash.slice(0, 12) + "…"]);
   /* 搭配的 B 端和它的版本号也列一行：这台到底接的是哪一版 relay，一眼可见。 */
-  var dev = null, wantId = fieldVal("device_id", "");
+  var dev = null, wantId = savedConfig && savedConfig.device_id;
   var list = (LAST_STATUS && (LAST_STATUS.online_b_devices || LAST_STATUS.connected)) || [];
   if (wantId){ for (var di = 0; di < list.length; di++){ if (list[di] && list[di].device_id === wantId){ dev = list[di]; break; } } }
-  if (!dev && list.length) dev = pickBestDevice(list, v("patch-boot"));
+  if (!wantId && list.length) dev = pickBestDevice(list, v("patch-boot"));
   if (dev) rows.push([t("patch.short.bdev"), (dev.machine_id || dev.device_id) + (dev.version ? " · v" + dev.version : "")]);
+  else if (wantId) rows.push([t("patch.short.bdev"), wantId]);
   box.innerHTML = "";
   if (!rows.length){ box.appendChild(el("p", "hint", t("patch.none"))); return; }
   rows.forEach(function(pair){
@@ -4089,7 +4309,6 @@ async function fetchDeviceBoot(){
   var b = hit.boot;
   document.getElementById("boot-hash").value = b.boot_hash || "";
   document.getElementById("patch-boot").value = patchDate(b.patch_boot);
-  capturePatchInputs();
   var major = androidMajor(b.os_version);
   var name = (hit.machine_id || hit.device_id) + (major ? " (Android " + major + ")" : "") + (hit.version ? " · v" + hit.version : "");
   LAST_PICK = {boot: b, identity: hit.identity || {}, name: name};
@@ -4099,16 +4318,15 @@ async function fetchDeviceBoot(){
 /* props.conf 里当前已有的那些项（只认我们管的键） */
 function currentPropsKV(){
   var kv = {};
-  (curPropsText || "").split("\n").forEach(function(line){
-    var m = /^([A-Za-z0-9_.]+)\s*:\s*(.*)$/.exec(line.trim());
-    if (m && PROP_KEYS.indexOf(m[1]) >= 0) kv[m[1]] = m[2].trim();
+  var raw = parseKV(curPropsText, true);
+  PROP_KEYS.forEach(function(key){
+    if (key in raw) kv[key] = raw[key];
   });
   return kv;
 }
-/* 把 kv 写回 props.conf：模式1 管全集，模式2 把身份那几行直接去掉（daemon 那边就又能
-   按链里带的身份自己对齐了）；当前模式用不到的值一律不写 ——— 空值 = 不覆盖。 */
-async function writePropsKV(kv){
-  var text = dropKeys(mergeKV(curPropsText, kv, PROP_KEYS, true), RETIRED_KEYS);
+/* 只替换本次编辑涉及的字段。清空输入框时，keys 中有该键但 values 中没有。 */
+async function writePropsKV(change){
+  var text = dropKeys(mergeKV(curPropsText, change.values, change.keys), RETIRED_KEYS);
   if (!curPropsText.trim()){
     text = "# 系统属性配置（面板「伪装参数」写入，由守护进程应用）。\n" +
            "# 一行一项，格式 `键: 值`；# 开头是注释；空值 = 不覆盖（由模块自己的默认值决定）。\n" +
@@ -4122,15 +4340,12 @@ async function writePropsKV(kv){
     "; printf '%s' " + shQuote(b64(text)) + " | base64 -d > \"$tmp\"" +
     "; chmod 0644 \"$tmp\"; mv -f \"$tmp\" " + shQuote(PROPS);
   var r = await exec(cmd);
-  if (r.errno !== 0){ toast(t("toast.saveFail", {msg: r.stderr || r.errno}), true); return false; }
+  if (Number(r.errno) !== 0) throw new Error(r.stderr || String(r.errno));
   curPropsText = text;
-  aDirty = false;
-  return true;
 }
-async function syncPatch(){
-  if (!(await fetchDeviceBoot())) return;
+function syncedProps(){
   var pick = LAST_PICK || {}, b = pick.boot || {};
-  var kv = currentPropsKV();
+  var kv = {};
   var hash = String(b.boot_hash || "").toLowerCase();
   if (/^[0-9a-f]{64}$/.test(hash)) kv["ro.boot.vbmeta.digest"] = hash;
   var bootPatch = patchDate(b.patch_boot);
@@ -4142,75 +4357,46 @@ async function syncPatch(){
       kv["ro.bootimage.build.date"] = epochToPatchDateText(bootEpoch);
     }
   }
-  if (!(await writePropsKV(kv))) return;
-  await saveRemote();
-  // The supervisor applies the saved configuration in either service mode.
-  toast(t("toast.saved"));
-  refreshPatchSummary();
-  refreshSoter().catch(function(){});
+  var keys = Object.keys(kv);
+  return keys.length ? {values:kv, keys:keys} : null;
 }
-async function savePatch(){
+function manualProps(){
   var hash = document.getElementById("boot-hash").value.trim().toLowerCase();
   var boot = document.getElementById("patch-boot").value.trim();
   var sys = document.getElementById("patch-system").value.trim();
   var vendor = document.getElementById("patch-vendor").value.trim();
-  if (hash && !/^[0-9a-f]{64}$/.test(hash)){ toast(t("toast.hashBad"), true); return; }
+  if (hash && !/^[0-9a-f]{64}$/.test(hash)) throw new Error(t("toast.hashBad"));
   var bad = [[boot, t("patch.boot")], [sys, t("patch.system")], [vendor, t("patch.vendor")]].filter(function(p){
-    return p[0] && !/^\d{4}-\d{2}-\d{2}$/.test(p[0]);
+    return p[0] && (!/^\d{4}-\d{2}-\d{2}$/.test(p[0]) || epochToPatchDate(patchDateToEpoch(p[0])) !== p[0]);
   });
-  if (bad.length){ toast(t("toast.patchBad", {field: bad[0][1]}), true); return; }
-  /* 以表单为准重建我们管的那一整组：清空的项就从 props.conf 里去掉（空 = 不覆盖）。 */
-  var kv = {};
+  if (bad.length) throw new Error(t("toast.patchBad", {field: bad[0][1]}));
+  var kv = {}, keys = [];
   patchInputs().forEach(function(pair){
     var e = document.getElementById(pair[0]);
     var v = e ? String(e.value || "").trim() : "";
-    if (!v || !pair[1]) return;
-    kv[pair[1]] = v;
+    if (v === patchValues[pair[0]]) return;
+    if (pair[0] === "patch-boot"){
+      keys = keys.concat(BOOT_PATCH_PROPS, ["ro.bootimage.build.date.utc","ro.bootimage.build.date"]);
+      return;
+    }
+    keys.push(pair[1]);
+    if (v) kv[pair[1]] = v;
     /* 厂商有 attestation 专用属性时一起写，值跟主体项一致；没有这项就跳过。 */
     if (ATTEST_PROPS.indexOf(pair[1] + "_for_attestation") >= 0) {
-      kv[pair[1] + "_for_attestation"] = v;
+      keys.push(pair[1] + "_for_attestation");
+      if (v) kv[pair[1] + "_for_attestation"] = v;
     }
   });
-  if (boot){
+  if (boot && boot !== patchValues["patch-boot"]){
     var bootEpoch = patchDateToEpoch(boot);
-    if (!bootEpoch){ toast(t("toast.patchBad", {field: t("patch.boot")}), true); return; }
     BOOT_PATCH_PROPS.forEach(function(k){ kv[k] = boot; });
     kv["ro.bootimage.build.date.utc"] = String(bootEpoch);
     kv["ro.bootimage.build.date"] = epochToPatchDateText(bootEpoch);
   }
-  if (!(await writePropsKV(kv))) return;
-  toast(t("toast.saved"));
-  refreshPatchSummary();
+  return keys.length ? {values:kv, keys:keys} : null;
 }
 
 /* -------------------------------- 语言切换 ------------------------------- */
-function capturePatchInputs(){
-  patchInputs().forEach(function(pair){
-    var e = document.getElementById(pair[0]);
-    if (e) patchValues[pair[0]] = e.value;
-  });
-}
-function fillPatchInputs(){
-  patchInputs().forEach(function(pair){
-    var e = document.getElementById(pair[0]);
-    if (e && patchValues[pair[0]] !== undefined) e.value = patchValues[pair[0]];
-  });
-}
-/* 「声明不支持 ID 认证」开着的时候，型号/品牌那几项就隐藏起来（也不需要同步）：
-   系统不再上报 device_id_attestation，应用和检测器会整项跳过。 */
-function identityEnabled(){
-  var box = document.querySelector('input[data-key="hide_device_ids"]');
-  if (box) return !box.checked;
-  var text = /^[\s\S]*hide_device_ids[\s\S]*$/.test(curConfText || "") ? curConfText : "";
-  var m = /^[ \t]*hide_device_ids[ \t]*:[ \t]*([^\r\n]*)/m.exec(text);
-  return !(m && /^(1|true|yes|on)$/i.test((m[1] || "").trim()));
-}
-/* 手动编辑里机型那组不管哪个模式都显示：模式只决定「自动同步」拉不拉它们，
-   不限制手填。 */
-function applyIdentityVisibility(){
-  var box = document.getElementById("patch-identity");
-  if (box) box.classList.remove("hidden");
-}
 
 function setLang(code){
   if (!I18N[code]) code = "zh-CN";
@@ -4269,61 +4455,66 @@ function langPassNow(){
 /* 从磁盘读一遍配置、伪装参数与版本。init 用一次，页面重新可见/拿回焦点时也用它 ——
    WebView 常把上次那页留着不重建，只在 init 里读会让人一直看到旧值（B 端就是这么中招的）。 */
 async function readFromDisk(){
-  var r = await exec(
-    "cat " + CONF + " 2>/dev/null; echo '---P---'; cat " + PROPS + " 2>/dev/null; " +
-    "echo '---M---'; cat " + MOD + "/module.prop 2>/dev/null"
-  );
-  var parts = r.stdout.split("---P---");
-  curConfText = parts[0] || "";
-  var parts2 = (parts[1] || "").split("---M---");
-  curPropsText = parts2[0] || "";
-  var prop = parts2[1] || "";
+  // 缺文件可以使用空配置，已有文件读失败必须中止，不能拿空值覆盖。
+  function read(path){ return "if [ -e " + path + " ]; then cat " + path + " || exit 1; fi; "; }
+  var sep = "---ommega-" + Date.now() + "---";
+  var files = [CONF, PROPS, MOD + "/module.prop", DATA + "/injector.toml"];
+  var r = await exec("test -d " + DATA + " || exit 1; " + files.map(read).join("printf '%s' '" + sep + "'; "));
+  var parts = r.stdout.split(sep);
+  if (Number(r.errno) !== 0 || parts.length !== 4) throw new Error(t("toast.readSettings"));
   var ver = "?";
-  prop.split("\n").forEach(function(l){ if (l.indexOf("version=") === 0) ver = l.slice(8).trim(); });
-  return ver;
+  parts[2].split("\n").forEach(function(l){ if (l.indexOf("version=") === 0) ver = l.slice(8).trim(); });
+  var filter = false, globalDefault = true;
+  parts[3].split("\n").forEach(function(line){
+    if (/^\s*\[/.test(line)) filter = /^\s*\[\s*filter\s*\]/.test(line);
+    var m = filter && /^\s*global_scope\s*=\s*(true|false)\s*(?:#.*)?$/.exec(line);
+    if (m) globalDefault = m[1] === "true";
+  });
+  return {config:parts[0], props:parts[1], version:ver, globalDefault:globalDefault};
+}
+function applyDisk(disk){
+  renderRemote(configValues(disk.config, disk.globalDefault));
+  curPropsText = disk.props;
+  propsToPatchFields();
 }
 /* 把 props.conf 里那几个键填进「伪装参数」的输入框和「当前」摘要。 */
-async function propsToPatchFields(){
-  var rp = {};
-  curPropsText.split("\n").forEach(function(line){
-    var m = /^([A-Za-z0-9_.]+)\s*:\s*(.*)$/.exec(line.trim());
-    if (m && PROP_KEYS.indexOf(m[1]) >= 0) rp[m[1]] = m[2].trim();
-  });
-  patchValues = {
+function propsToPatchFields(){
+  var rp = currentPropsKV();
+  var next = {
     "boot-hash": rp["ro.boot.vbmeta.digest"] || "",
     "patch-boot": rp["ro.boot.image.build.security_patch"] ||
-                  epochToPatchDate(rp["ro.bootimage.build.date.utc"]) ||
-                  (rp["ro.vendor.boot_security_patch"] || "")
+                  rp["ro.boot.build.security_patch"] ||
+                  rp["ro.vendor.boot_security_patch"] ||
+                  epochToPatchDate(rp["ro.bootimage.build.date.utc"])
   };
-  IDENT_FIELDS.forEach(function(pair){ patchValues[pair[0]] = rp[pair[1]] || ""; });
-  fillPatchInputs();
+  IDENT_FIELDS.forEach(function(pair){ next[pair[0]] = rp[pair[1]] || ""; });
+  Object.keys(next).forEach(function(id){
+    var e = document.getElementById(id);
+    if (e && (!(id in patchValues) || e.value === patchValues[id]) && e.value !== next[id]) e.value = next[id];
+  });
+  patchValues = next;
   refreshPatchSummary();
 }
-/* 页面又露出来了（或者拿回焦点）就重读一次：没动过手的直接刷新，动过手的不碰 ——
-   否则会把用户正在改、还没保存的东西冲掉。 */
-var aDirty = false;
-var lastRefresh = 0;
+/* 两个事件通常一起到达，合并同一轮读取；不影响应用名单和 PIF 各自的草稿。 */
+var refreshPending = false;
 async function refreshFromDisk(){
-  if (aDirty) return;
-  /* 焦点事件可能连着来，2 秒内只读一次。 */
-  var now = Date.now();
-  if (now - lastRefresh < 2000) return;
-  lastRefresh = now;
+  if (!savedConfig || settingsBusy || refreshPending) return;
+  var request = ++settingsRead;
+  refreshPending = true;
   try {
-    await readFromDisk();
-    renderRemote(parseKV(curConfText, true));
-    propsToPatchFields();
+    var disk = await readFromDisk();
+    if (request !== settingsRead) return;
+    applyDisk(disk);
     refreshOverview().catch(function(){});
     refreshAttk().catch(function(){});
-  } catch (e){}
+  } catch (e){
+    if (request === settingsRead) toast(t("toast.readSettings"), true);
+  } finally { refreshPending = false; }
 }
 document.addEventListener("visibilitychange", function(){ if (!document.hidden) refreshFromDisk(); });
 if (typeof window !== "undefined" && window && typeof window.addEventListener === "function"){
   window.addEventListener("focus", function(){ refreshFromDisk(); });
 }
-/* 表单里任何一处被改过就置 aDirty；保存/重读成功之后清掉。语言下拉不算「改配置」。 */
-document.addEventListener("input", function(ev){ if (!(ev && ev.target && ev.target.id === "lang")) aDirty = true; }, true);
-document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.target.id === "lang")) aDirty = true; }, true);
 
 (async function init(){
   try {
@@ -4346,14 +4537,13 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
 
     /* 这四笔互不依赖（读配置 / 自己的伪装参数 / 证明属性 / StrongBox 实时状态），
        各是一次 exec 往返。串行 await 等于把这几次 fork 相加，改成并发只要最慢那次。 */
-    var ver = "";
-    await Promise.all([
-      readFromDisk().then(function(v){ ver = v; }, function(){}),
+    var initial = await Promise.all([
+      readFromDisk(),
       loadOwnPatch().catch(function(){}),
       loadAttestationProps().catch(function(){}),
       loadStrongboxLive().catch(function(){})
     ]);
-    A_VER = ver;
+    A_VER = initial[0].version;
 
     var langBtn = document.getElementById("lang");
     langBtn.onclick = openLangMenu;
@@ -4365,11 +4555,8 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
     }
 
     setT(document.getElementById("toggle-system"), showSystem ? "apps.hideSys" : "apps.showSys");
-    document.getElementById("about-ver").textContent = ver;
-
-    renderRemote(parseKV(curConfText, true));
-
-    propsToPatchFields();
+    document.getElementById("about-ver").textContent = A_VER;
+    applyDisk(initial[0]);
     bindSettingChoices();
 
     /* 关于 / 文件选择器 */
@@ -4422,13 +4609,12 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
     };
 
     /* 远控页 */
-    document.getElementById("save-remote").onclick = function(){
-      capturePatchInputs();
-      saveRemote().catch(function(e){ toast(t("toast.saveFail", {msg: e.message}), true); });
-    };
+    document.getElementById("save-remote").onclick = function(){ saveSettings("remote"); };
     document.getElementById("open-status").onclick = function(){ openStatus().catch(function(){}); };
     /* 作用域页 */
-    document.getElementById("app-reload").onclick = function(){ appRows = []; loadApps().catch(function(e){ toast(t("toast.appsFail", {msg: e.message}), true); }); };
+    var discard = document.getElementById("apps-discard");
+    discard.onclick = function(ev){ if (ev.target === discard) discard.close("cancel"); };
+    document.getElementById("app-reload").onclick = loadApps;
     document.getElementById("app-search").oninput = function(ev){
       appFilter = ev.target.value || "";
       /* 列表变短后旧滚动位置会落到内容外，先回顶部再按窗口重画。 */
@@ -4437,9 +4623,9 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
       appWinStart = appWinEnd = -1;
       renderApps();
     };
-    document.getElementById("pick-all").onclick = function(){ visibleApps().forEach(function(a){ a.checked = true; }); renderApps(); };
-    document.getElementById("pick-none").onclick = function(){ visibleApps().forEach(function(a){ a.checked = false; }); renderApps(); };
-    document.getElementById("save-apps").onclick = function(){ saveApps().catch(function(e){ toast(t("toast.saveFail", {msg: e.message}), true); }); };
+    document.getElementById("pick-all").onclick = function(){ selectVisibleApps(true); };
+    document.getElementById("pick-none").onclick = function(){ selectVisibleApps(false); };
+    document.getElementById("save-apps").onclick = saveApps;
     document.getElementById("toggle-system").onclick = function(){
       openSysApp().catch(function(e){ toast(String(e.message), true); });
     };
@@ -4562,33 +4748,18 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
       this.setAttribute("aria-expanded", String(shown));
     };
     document.getElementById("patch-sync").onclick = function(){
-      capturePatchInputs();
       /* 这一步要连服务器拿启动信息，同样给个常驻提示 + 禁用，别让面板看着像卡死。 */
-      runBusy("patch-sync", t("patch.syncing"), function(){ return syncPatch(); });
+      runBusy("patch-sync", t("patch.syncing"), function(){ return saveSettings("sync"); });
     };
     document.getElementById("patch-clear").onclick = function(){
       patchInputs().forEach(function(pair){
         var e = document.getElementById(pair[0]);
         if (!e) return;
         e.value = "";
-        patchValues[pair[0]] = "";
       });
-      refreshPatchSummary();
       toast(t("toast.cleared"));
     };
-    document.getElementById("save-patch").onclick = function(){
-      capturePatchInputs();
-      /* 手动保存也把配置里那几项（设备 ID / 服务器 / 令牌…）一起落盘：
-         设备 ID 就在这一页，只点「保存」却存不下去会很迷惑。 */
-      savePatch()
-        .then(function(){ return saveRemote(); })
-        .then(function(){ refreshPatchSummary(); })
-        .catch(function(e){ toast(t("toast.saveFail", {msg: e.message}), true); });
-    };
-    ["boot-hash", "patch-boot"].forEach(function(id){
-      var e = document.getElementById(id);
-      if (e) e.addEventListener("input", capturePatchInputs);
-    });
+    document.getElementById("save-patch").onclick = function(){ saveSettings("patch"); };
 
     /* 首屏先出来，状态/密钥信息在后台补 */
     document.getElementById("boot").className = "hidden";
@@ -4602,7 +4773,7 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
     refreshOverview().catch(function(){});
     refreshAttk().catch(function(){});
     /* 应用列表（几百个包 + 图标）延后一拍再拉：首屏先出，列表随后补上。 */
-    setTimeout(function(){ loadApps().catch(function(){}); }, 300);
+    setTimeout(function(){ if (appListState === "idle") loadApps(); }, 300);
     /* PIF / Zygisk 开关先用上次的状态摆好，再等 CLI 校正。 */
     var cachedPif = readPifCache();
     if (cachedPif) paintPifState(cachedPif, false);
