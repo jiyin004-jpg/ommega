@@ -55,6 +55,16 @@ flag_off() {
   return 1
 }
 
+# 与 patch_policy 一致：补丁日期统一归一成 YYYY-MM-01
+patch_day() {
+  _raw=$(printf '%s' "$1" | tr -cd '0-9')
+  case ${#_raw} in
+    8) printf '%s-%s-01' "$(printf '%s' "$_raw" | cut -c1-4)" "$(printf '%s' "$_raw" | cut -c5-6)" ;;
+    6) printf '%s-%s-01' "$(printf '%s' "$_raw" | cut -c1-4)" "$(printf '%s' "$_raw" | cut -c5-6)" ;;
+    *) printf '' ;;
+  esac
+}
+
 conf_val() {
   sed -n "s/^[[:space:]]*$1[[:space:]]*:[[:space:]]*//p" "$TARGET_CONF" 2>/dev/null | head -n1 | tr -d '\r'
 }
@@ -89,7 +99,14 @@ unify_build_props() {
         _model=$(sed -n 's/.*"model"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PIF_PROFILE_JSON" 2>/dev/null | head -n1)
         ;;
     esac
-    _sp=$(sed -n 's/.*"security_patch"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PIF_PROFILE_JSON" 2>/dev/null | head -n1)
+  fi
+
+  # 补丁日期独立于指纹来源，但跟 patch_policy 一样受 spoof_props 约束
+  if [ -f "$PIF_PROFILE_JSON" ]; then
+    case "$(sed -n 's/.*"spoof_props"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p' "$PIF_PROFILE_JSON" 2>/dev/null | head -n1)" in
+      false) : ;;
+      *) _sp=$(sed -n 's/.*"security_patch"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PIF_PROFILE_JSON" 2>/dev/null | head -n1) ;;
+    esac
   fi
 
   if [ -n "$_fp" ]; then
@@ -126,7 +143,11 @@ unify_build_props() {
     done
     log "build props <- $_prod/$_model ($_typ/$_tags)"
   fi
-  [ -n "$_sp" ] && rp ro.build.version.real_security_patch "$_sp"
+  if [ -n "$_sp" ]; then
+    _spday=$(patch_day "$_sp")
+    [ -n "$_spday" ] && rp ro.build.version.real_security_patch "$_spday"
+    unset _spday
+  fi
   unset _fp _model _sp _brand _after _prod _rest _rest2 _rel _rest3 _bid _rest4 _inc _tt _typ _tags _part _fld _iu _idv _cu _cd
 }
 
