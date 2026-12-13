@@ -11,7 +11,7 @@
 # ro.boot.vbmeta.{avb_version,hash_alg,size,invalidate_on_error} 只记录不修改。
 # 日志：$LOG_DIR/daemon.log。关闭：config 里 props_unify: off
 
-MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
+MODDIR=${OMMEGA_MODDIR:-$(cd "${0%/*}" 2>/dev/null && pwd)}
 [ -z "$MODDIR" ] && MODDIR=$PWD
 TARGET_DIR=/data/misc/keystore/ommega
 TARGET_CONF=$TARGET_DIR/config

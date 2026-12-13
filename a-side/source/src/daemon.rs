@@ -36,6 +36,33 @@ const REMOTE_IDENTITY_UPDATED: &str = "/data/adb/ommega/conf/remote_identity.upd
 const PROPS_CONF: &str = crate::consts::PROPS_CONF;
 
 const RESTART_FILE: &str = "/data/adb/ommega/run/restart.keymint";
+
+/// 日志里/崩溃文件里会出现本模块名字的位置标记。
+const TRACE_MARKERS: [&str; 6] = [
+    "ommega",
+    "Ommega",
+    "pathmask",
+    "daemon-injector",
+    "kmod-loader",
+    "soterta",
+];
+/// 需要静音的 log tag（logd 源头丢弃，不产生缓冲区条目）。
+const TRACE_LOG_TAGS: [&str; 9] = [
+    "ommega",
+    "Ommega",
+    "ommega-boot",
+    "ommega-cli",
+    "injector",
+    "keymint",
+    "soterta",
+    "pathmask",
+    "daemon-injector",
+];
+/// 单个崩溃文件超过这个大小就跳过（避免整文件重写）。
+const TRACE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// 痕迹清理间隔。
+const TRACE_INTERVAL: Duration = Duration::from_secs(1800);
+
 const LOCK_DIR: &str = "/data/adb/ommega/run/keymint-daemon.lock";
 
 /// 身份同步周期：同步的是「链里声明的身份」，只在远程出证时才变一次。
@@ -60,6 +87,96 @@ const KEYMINT_ENV: [&str; 6] = [
 /// keystore2 的 mount namespace 里 `/apex/apex-info-list.xml` 是开机早期副本
 /// （实测 4 条）；daemon 在 ksu 域能看到最终的 44 条，用 `su -Z` 以 keystore
 /// 域写进 ommega 目录，inproc 直接读这份。
+/// 日志痕迹：静音自身 tag，并定期删除 ANR / tombstone 中提到本模块的行。
+///
+/// 用现有的守护线程跑，不再单独起一个常驻进程。config 里 trace_scrub: off 关闭。
+fn trace_hygiene_loop() {
+    let configured = fs::read_to_string(CONF_PATH).unwrap_or_default();
+    if let Some(value) = flat_conf::value(&configured, "trace_scrub") {
+        if matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ) {
+            log("trace hygiene disabled by config");
+            return;
+        }
+    }
+    for tag in TRACE_LOG_TAGS {
+        set_prop(&format!("persist.log.tag.{tag}"), "S");
+    }
+    loop {
+        sleep(TRACE_INTERVAL);
+        trace_scrub_once();
+    }
+}
+
+/// 扫一遍 ANR / tombstone，把带本模块标记的行删掉（逐行过滤，不清空文件）。
+fn trace_scrub_once() {
+    let mut cleaned = 0usize;
+    for (dir, matches) in [
+        (
+            "/data/anr",
+            TraceMatcher::PrefixOrEqual(&["anr_"], "traces.txt"),
+        ),
+        (
+            "/data/tombstones",
+            TraceMatcher::PrefixOrEqual(&["tombstone_"], ""),
+        ),
+    ] {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !matches.hit(&name) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > TRACE_MAX_BYTES {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if !TRACE_MARKERS.iter().any(|marker| text.contains(marker)) {
+                continue;
+            }
+            let mut kept = String::with_capacity(text.len());
+            for line in text.lines() {
+                if TRACE_MARKERS.iter().any(|marker| line.contains(marker)) {
+                    continue;
+                }
+                kept.push_str(line);
+                kept.push('\n');
+            }
+            if fs::write(&path, kept).is_ok() {
+                cleaned += 1;
+            }
+        }
+    }
+    if cleaned > 0 {
+        log(&format!("trace scrub: cleaned {cleaned} file(s)"));
+    }
+}
+
+enum TraceMatcher {
+    PrefixOrEqual(&'static [&'static str], &'static str),
+}
+
+impl TraceMatcher {
+    fn hit(&self, name: &str) -> bool {
+        match self {
+            TraceMatcher::PrefixOrEqual(prefixes, exact) => {
+                (!exact.is_empty() && name == *exact)
+                    || prefixes.iter().any(|prefix| name.starts_with(prefix))
+            }
+        }
+    }
+}
+
 fn module_info_sync_loop() {
     use crate::keymaster::apex::{FINAL_APEX_INFO_LIST_PATH, GLOBAL_APEX_INFO_LIST_PATH};
     let script = format!(
@@ -479,6 +596,7 @@ pub fn run(extra: Vec<String>) -> ! {
     std::thread::spawn(supervisor_loop);
     // 把 init 命名空间的最终 APEX 列表同步给 inproc（keystore2 看到的是早期副本）。
     std::thread::spawn(module_info_sync_loop);
+    std::thread::spawn(trace_hygiene_loop);
     if let Some((pid, read_fd)) = telephony_seed {
         std::thread::spawn(move || finish_telephony_seed(pid, read_fd));
     }

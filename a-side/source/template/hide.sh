@@ -2,11 +2,27 @@
 # 把 GMS / 商店等进程加入 Magisk DenyList（只加列表项，不改「强制执行」开关）。
 # 关闭：config 里 denylist: off。KernelSU / APatch 无等价命令，直接跳过。
 
-MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
+MODDIR=${OMMEGA_MODDIR:-$(cd "${0%/*}" 2>/dev/null && pwd)}
 [ -z "$MODDIR" ] && MODDIR=$PWD
 CONF=/data/misc/keystore/ommega/config
 
-log() { echo "[denylist] $*"; }
+TAG=denylist
+debug_on() {
+  _v=$(grep -iE '^[[:space:]]*(debug_logging|debug|verbose)[[:space:]]*:' "$CONF" 2>/dev/null | head -n1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r' | tr 'A-Z' 'a-z')
+  case "$_v" in
+    1|true|yes|on) return 0 ;;
+  esac
+  return 1
+}
+
+log() {
+  debug_on || return 0
+  mkdir -p /data/misc/keystore/ommega/logs 2>/dev/null
+  printf '%s [INFO] %s: %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S')" "$TAG" "$*" \
+    >> /data/misc/keystore/ommega/logs/daemon.log 2>/dev/null
+  return 0
+}
+
 
 flag_off() {
   _v=$(grep -iE "^[[:space:]]*$1[[:space:]]*:" "$CONF" 2>/dev/null | head -n1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r' | tr 'A-Z' 'a-z')

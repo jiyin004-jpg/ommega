@@ -336,12 +336,11 @@ if [ -f "$MODDIR/kmod-loader.sh" ]; then
   ( sh "$MODDIR/kmod-loader.sh" >> "$kmod_log" 2>&1 & )
 fi
 
-# 辅助脚本：hide.sh（DenyList）、trace_scrub.sh（日志痕迹）；各自失败不影响主链路。
-for _aux in hide.sh trace_scrub.sh; do
-  [ -f "$MODDIR/$_aux" ] || continue
-  ( sh "$MODDIR/$_aux" >> "$(log_target daemon)" 2>&1 & )
-done
-unset _aux
+# 辅助脚本：hide.sh（DenyList）；失败不影响主链路。
+# hide.sh 是一次性的（毫秒级），前台跑完就走，不常驻。
+[ -f "$MODDIR/hide.sh" ] && OMMEGA_MODDIR="$MODDIR" sh "$MODDIR/hide.sh" >/dev/null 2>&1
+
+# 日志痕迹（静音 tag + 定期清理 ANR/tombstone）跑在 Rust 守护里，不额外起进程。
 
 # adbr 公网调试通道（默认关，WebUI 里点头才跑）：单独一个监管循环，跟 keymint/
 # injector 那两根线互不影响；它自己拿锁，service.sh 被拉多次也不会长出第二份。
