@@ -35,8 +35,10 @@ const PROFILE_CACHE_PREFIX: &str = "pif_profile_cache_";
 /// 默认走 HTTP：国内环境下这台服务器的 443 对部分网络不通（实测直连超时），
 /// 而 `http://110.40.170.96/pif/...` 是通的；指纹是公开数据，不需要 TLS。
 const PIF_BASE_DEFAULT: &str = "http://110.40.170.96/pif";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 机型 profile 的本地缓存有效期：过期才联网，避免反复应用时被网络拖住。
+const PROFILE_CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// PIF 会注入的包：GMS 整包（含 `.unstable` 这些点子进程）和 Play 商店。开关变化时
 /// 把这些包下的进程都刷掉，免得进程内已经打上的补丁留到下次重启。
 const TARGET_PACKAGES: [&str; 2] = ["com.google.android.gms", "com.android.vending"];
@@ -134,16 +136,19 @@ pub fn apply_fingerprint(
         .find(|entry| entry.product == product)
         .ok_or_else(|| anyhow!("selected product is not present in the current PIF catalog"))?;
     // 源 profile 每次都试最新的；连不上时退到上次缓存的那份，面板不至于“点应用就报错”。
-    let contents = match download_feed(&FeedResource::Profile(product.to_string())) {
-        Ok(contents) => {
-            if let Err(error) = write_cache(&profile_cache_path(product), &contents) {
-                log::warn!("PIF profile cache not written: {error:#}");
+    let contents = match fresh_cached_profile(product) {
+        Some(cached) => cached,
+        None => match download_feed(&FeedResource::Profile(product.to_string())) {
+            Ok(contents) => {
+                if let Err(error) = write_cache(&profile_cache_path(product), &contents) {
+                    log::warn!("PIF profile cache not written: {error:#}");
+                }
+                contents
             }
-            contents
-        }
-        Err(error) => cached_profile_source(product).with_context(|| {
-            format!("download PIF profile and no cached copy available: {error:#}")
-        })?,
+            Err(error) => cached_profile_source(product).with_context(|| {
+                format!("download PIF profile and no cached copy available: {error:#}")
+            })?,
+        },
     };
     let mut profile = PifProfile::from_source(selected, contents.as_bytes())
         .map_err(anyhow::Error::msg)
@@ -154,6 +159,10 @@ pub fn apply_fingerprint(
     profile.patch_day01 = patch_day01;
 
     let _lock = ommega_data::lock_data_operation(true)?;
+    // 已经是这份配置：不写盘、不杀 GMS/商店进程（重复点应用不该反复打断系统）
+    if load_profile(&profile_path())?.as_ref() == Some(&profile) {
+        return state_json(Some(&profile));
+    }
     persist_profile(&profile)?;
     ommega_data::kill_package_processes(&TARGET_PACKAGES)
         .context("refresh processes after PIF update")?;
@@ -197,6 +206,16 @@ fn catalog_cache_is_stale() -> bool {
 
 fn profile_cache_path(product: &str) -> String {
     crate::consts::data_path(&format!("{PROFILE_CACHE_PREFIX}{product}.json"))
+}
+
+/// 缓存还在有效期内就用它，不再联网。
+fn fresh_cached_profile(product: &str) -> Option<String> {
+    let path = profile_cache_path(product);
+    let modified = fs::metadata(&path).ok()?.modified().ok()?;
+    if modified.elapsed().ok()? > PROFILE_CACHE_TTL {
+        return None;
+    }
+    cached_profile_source(product)
 }
 
 fn cached_profile_source(product: &str) -> Option<String> {
