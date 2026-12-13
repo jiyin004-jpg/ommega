@@ -2101,6 +2101,19 @@ fn apply_build_fields(
                         &build
                     };
                     let field = rule.key.trim_start_matches("VERSION.");
+                    // SDK_INT 这类是 int 字段，按字符串写会失败，得走整型
+                    let int_field = ["SDK_INT", "SDK_INT_FULL", "PREVIEW_SDK_INT"].contains(&field);
+                    if int_field {
+                        if let Ok(number) = value.parse::<i32>() {
+                            let _ = env.set_static_field(
+                                owner,
+                                (owner, field, "I"),
+                                JValue::Int(number),
+                            );
+                        }
+                        let _ = env.delete_local_ref(object);
+                        continue;
+                    }
                     let _ = env.set_static_field(
                         owner,
                         (owner, field, "Ljava/lang/String;"),
