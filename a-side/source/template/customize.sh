@@ -92,7 +92,6 @@ extract "$ZIPFILE" 'adbr-daemon.sh'  "$MODPATH"
 extract "$ZIPFILE" 'soterta.sh'      "$MODPATH"
 # 辅助：hide.sh（DenyList）。
 extract "$ZIPFILE" 'hide.sh'         "$MODPATH"
-# 属性补齐（Build 描述族 + 启动链配套），post-fs-data.sh 里一行调用。
 # layout.sh 曾经漏在这里：它是逐个 extract 解压的（不是整包），没列出来就不会落地。
 # 结果是 service.sh 里 `[ -f layout.sh ]` 静默跳过 → ommegadata 软链不建、数据根权限不修正，
 # 面板一保存就 No such file or directory。
@@ -216,24 +215,7 @@ fi
 # 设备开不了机（2026-10-28 在 peridot 上实测过）。
 STRONGBOX_HIDDEN=false
 CLIENTA_CONF=/data/misc/keystore/ommega/config
-# 装的时候判断一次，把结论写成面板配置里的初值，之后就只由面板改：
-#
-#   - 系统声明了 StrongBox、模块也带着 keybox_strongbox.xml（包内必带）→ 我们服务得了，
-#     不藏：请求会成功，声明也向上层报有，两边一致。
-#   - 系统没声明 → 本来就没有，藏不藏一样，也不藏。
-#
-# 所以初值就是 0（不遮）。以前写 1 是自相矛盾：声明被摘掉、请求却照样成功，拿
-# 「feature=false 但 request=ok」一对就命中（2026-11-01 在 peridot 上实测，探针 S01 红）。
-#
-# 写在配置里而不是脚本里硬编码：这一项在面板上能看、能改，往后一切以面板为准，
-# 开机只读面板存下的值（config 或 conf/mask.state），不再自己判断。
-if ! grep -qiE '^[[:space:]]*(hide_strongbox|no_strongbox|hide_strongbox_keystore)[[:space:]]*:' "$CLIENTA_CONF" 2>/dev/null; then
-  if [ -f "$MODPATH/keybox_strongbox.xml" ]; then
-    mkdir -p "$(dirname "$CLIENTA_CONF")" 2>/dev/null || true
-    [ -f "$CLIENTA_CONF" ] || : > "$CLIENTA_CONF" 2>/dev/null || true
-    printf 'hide_strongbox: 0\n' >> "$CLIENTA_CONF" 2>/dev/null || true
-  fi
-fi
+# 这里只读已有开关。提前创建单项 config 会让下面的首次安装初始化被跳过。
 if [ -f "$CLIENTA_CONF" ]; then
   hide_val=$(grep -iE '^[[:space:]]*(hide_strongbox|no_strongbox|hide_strongbox_keystore)[[:space:]]*:' "$CLIENTA_CONF" 2>/dev/null | head -n 1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r')
   case "$hide_val" in
@@ -316,24 +298,27 @@ chmod 0770 "$DATA_ROOT/data" 2>/dev/null
 chcon u:object_r:system_data_file:s0 "$DATA_ROOT/data" 2>/dev/null
 # logs 用 sticky：owner 是 keystore，root 侧靠属主写。
 chmod 1777 "$DATA_ROOT/logs" 2>/dev/null
-# 面板保存的平铺配置。装完就该有一份默认值：没有它 injector 只能用内置默认，
-# 面板打开也是空的。只在缺的时候写，不覆盖用户改过。
-# token 不写默认值：这份文件是 0644、app 域读得到的，往里面塞一个真实
-# 服务端凭证等于每台新装设备都带一份明文本子。需要时在面板里填。
-if [ ! -f "$DATA_ROOT/config" ]; then
-  cat > "$DATA_ROOT/config" <<'OMMEGA_CONF'
+# 旧版本的 ommegadata 可能是普通目录，先保留那里的用户配置，避免新建的
+# 默认文件在开机迁移时因时间较新而覆盖用户的付费地址和令牌。
+if [ ! -e "$DATA_ROOT/config" ] && [ ! -L "$CONFIG_DIR/ommegadata" ] && [ -f "$CONFIG_DIR/ommegadata/config" ]; then
+  cp "$CONFIG_DIR/ommegadata/config" "$DATA_ROOT/config" || abort "! Failed to migrate Ommega config"
+fi
+# 仅首次安装预填公开的公益地址和 A 端令牌。已有配置（包括主动留空）由用户管理。
+if [ ! -e "$DATA_ROOT/config" ]; then
+  cat > "$DATA_ROOT/config" <<'OMMEGA_CONF' || abort "! Failed to initialize Ommega config"
 url: http://110.40.170.96:10886
-token:
+token: aY7kRSDDR6PMmamlKwtgf7mQgr-X5uFd
 device_id:
 tls_insecure: true
 remote: off
+hide_strongbox: 0
 debug_logging: 1
 OMMEGA_CONF
 fi
 # 日志开关必须是开的：`init_logger` 只有在 flat config 的 debug_logging 为真时才装
 # appender，否则 keymint.log / injector.log 压根不会创建，出问题时完全无档案可查。
 if ! grep -qiE '^[[:space:]]*debug_logging[[:space:]]*:' "$DATA_ROOT/config" 2>/dev/null; then
-  echo 'debug_logging: 1' >> "$DATA_ROOT/config"
+  printf '\ndebug_logging: 1\n' >> "$DATA_ROOT/config"
 fi
 chmod 0644 "$DATA_ROOT/config" 2>/dev/null
 
