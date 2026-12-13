@@ -132,11 +132,15 @@ case "$_ri_locked" in
 esac
 unset _OMMEGA_RI _ri_locked _ri_state
 resetprop ro.boot.veritymode enforcing
+
 resetprop ro.secure 1
 resetprop ro.adb.secure 1
 resetprop ro.debuggable 0
 resetprop sys.oem_unlock_allowed ""
 resetprop ro.secureboot.devicelock 1
+
+# 属性补齐在 attributes.sh 里；日志进 daemon.log。
+[ -f "$MODDIR/attributes.sh" ] && sh "$MODDIR/attributes.sh" >/dev/null 2>&1
 
 # 厂商 ROM 的锁状态 / 机型指纹属性。
 #
