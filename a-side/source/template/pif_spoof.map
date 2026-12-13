@@ -1,0 +1,14 @@
+# PIF 进程内伪装的追加表（可选）。留空 = 只做内置那套。
+#
+# 每行：<属性名或 Build 字段>=<来源>
+#   来源可选：fingerprint model brand device product manufacturer
+#             release id incremental type tags security_patch api_level
+#             literal:<任意字面值>
+#   属性名以 *. 开头表示按后缀匹配（对所有分区命名空间生效）
+#   Build. / Build.VERSION. 开头表示直接改 Java 静态字段（只支持 String 字段）
+#
+# 示例（取消注释即生效）：
+#*.build.description=literal:Pixel 7 user
+#ro.build.host=literal:abfarm
+#Build.HOST=literal:abfarm-release
+#Build.DISPLAY=literal:AP2A.240905.003

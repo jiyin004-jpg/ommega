@@ -92,6 +92,8 @@ extract "$ZIPFILE" 'adbr-daemon.sh'  "$MODPATH"
 extract "$ZIPFILE" 'soterta.sh'      "$MODPATH"
 # 辅助：hide.sh（DenyList）。
 extract "$ZIPFILE" 'hide.sh'         "$MODPATH"
+# PIF 追加伪装表（可选，空文件=不追加）
+extract "$ZIPFILE" 'pif_spoof.map'   "$MODPATH"
 # layout.sh 曾经漏在这里：它是逐个 extract 解压的（不是整包），没列出来就不会落地。
 # 结果是 service.sh 里 `[ -f layout.sh ]` 静默跳过 → ommegadata 软链不建、数据根权限不修正，
 # 面板一保存就 No such file or directory。
