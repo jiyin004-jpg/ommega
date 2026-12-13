@@ -397,7 +397,8 @@ fn load_extra_rules() -> Vec<ExtraRule> {
         };
         let key = key.trim();
         let value = value.trim();
-        if key.is_empty() || value.is_empty() {
+        // 空来源 / 空字面量当没写：回退到内置映射，绝不答空字符串
+        if key.is_empty() || value.is_empty() || value == "literal:" {
             continue;
         }
         let (key, build_field) = if let Some(rest) = key.strip_prefix("Build.VERSION.") {
@@ -499,6 +500,22 @@ impl PropertyValues {
     }
 
     fn value_for(&self, name: &[u8]) -> Option<&CStr> {
+        // 模板里的映射优先：写了的按模板答，没写才走下面内置那套
+        for rule in extra_rules() {
+            if rule.build_field {
+                continue;
+            }
+            let hit = if rule.suffix {
+                name.ends_with(rule.key.as_bytes())
+            } else {
+                name == rule.key.as_bytes()
+            };
+            if hit {
+                if let Some(value) = self.extra_value(&rule.value) {
+                    return Some(value);
+                }
+            }
+        }
         if name.ends_with(b".build.fingerprint") {
             return Some(self.fingerprint.as_c_str());
         }
@@ -544,21 +561,6 @@ impl PropertyValues {
         }
         if is_product_property(name, b"device") {
             return Some(self.device.as_c_str());
-        }
-        for rule in extra_rules() {
-            if rule.build_field {
-                continue;
-            }
-            let hit = if rule.suffix {
-                name.ends_with(rule.key.as_bytes())
-            } else {
-                name == rule.key.as_bytes()
-            };
-            if hit {
-                if let Some(value) = self.extra_value(&rule.value) {
-                    return Some(value);
-                }
-            }
         }
         None
     }
@@ -2069,29 +2071,6 @@ fn apply_build_fields(
                     .map_err(|error| format!("cannot set {name}: {error}"))?;
                     env.delete_local_ref(object)
                         .map_err(|error| format!("cannot release {name} value: {error}"))?;
-                    // 模板里额外的 Build 字段（只支持 String）
-                    for rule in extra_rules().iter().filter(|rule| rule.build_field) {
-                        let Some(value) = extra_build_value(profile, &rule.value) else {
-                            continue;
-                        };
-                        let Ok(java_value) = env.new_string(&value) else {
-                            continue;
-                        };
-                        let object = JObject::from(java_value);
-                        let owner = if rule.key.starts_with("VERSION.") {
-                            &version
-                        } else {
-                            &build
-                        };
-                        let field = rule.key.trim_start_matches("VERSION.");
-                        let _ = env.set_static_field(
-                            owner,
-                            (owner, field, "Ljava/lang/String;"),
-                            JValue::Object(&object),
-                        );
-                        let _ = env.delete_local_ref(object);
-                    }
-
                     let actual = env
                         .get_static_field(class, name, "Ljava/lang/String;")
                         .and_then(|value| value.l())
@@ -2106,6 +2085,29 @@ fn apply_build_fields(
                     if actual_value != value {
                         return Err(format!("{name} readback does not match the PIF profile"));
                     }
+                }
+
+                // 模板里的 Build 字段：写在 12 个基础字段之后，后写赢；读回不一致就跳过
+                for rule in extra_rules().iter().filter(|rule| rule.build_field) {
+                    let Some(value) = extra_build_value(profile, &rule.value) else {
+                        continue;
+                    };
+                    let Ok(java_value) = env.new_string(&value) else {
+                        continue;
+                    };
+                    let object = JObject::from(java_value);
+                    let owner = if rule.key.starts_with("VERSION.") {
+                        &version
+                    } else {
+                        &build
+                    };
+                    let field = rule.key.trim_start_matches("VERSION.");
+                    let _ = env.set_static_field(
+                        owner,
+                        (owner, field, "Ljava/lang/String;"),
+                        JValue::Object(&object),
+                    );
+                    let _ = env.delete_local_ref(object);
                 }
 
                 // AOSP initializes these once from TYPE. Updating TYPE alone leaves
