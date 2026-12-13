@@ -104,9 +104,6 @@ impl PifProfile {
         if fingerprint.product != selected.product {
             return Err("fingerprint PRODUCT does not match the selected product".to_string());
         }
-        if source.manufacturer != "Google" || fingerprint.brand != "google" {
-            return Err("PIF profile must describe a Google device".to_string());
-        }
         if fingerprint.build_type != "user" || fingerprint.tags != "release-keys" {
             return Err("fingerprint must describe a user/release-keys build".to_string());
         }
@@ -174,9 +171,6 @@ impl PifProfile {
             if actual != from_fingerprint {
                 return Err(format!("stored {name} does not match fingerprint"));
             }
-        }
-        if self.manufacturer != "Google" || self.brand != "google" {
-            return Err("stored PIF profile must describe a Google device".to_string());
         }
         if self.build_type != "user" || self.tags != "release-keys" {
             return Err("stored fingerprint must describe a user/release-keys build".to_string());
@@ -304,11 +298,14 @@ pub fn validate_product(value: &str) -> Result<(), String> {
     let Some(first) = bytes.next() else {
         return Err("product must not be empty".to_string());
     };
-    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
-        return Err("product must start with a lowercase ASCII letter or digit".to_string());
+    if !first.is_ascii_alphanumeric() {
+        return Err("product must start with an ASCII letter or digit".to_string());
     }
-    if !bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_') {
+    if !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')) {
         return Err("product contains an unsupported character".to_string());
+    }
+    if value.contains("..") || value.starts_with('.') {
+        return Err("product must not contain path traversal".to_string());
     }
     Ok(())
 }
