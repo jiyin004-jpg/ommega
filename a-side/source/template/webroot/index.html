@@ -912,6 +912,7 @@
           <div class="kv"><span data-i18n="pif.state"></span><span id="pif-state">-</span></div>
           <div class="kv"><span data-i18n="pif.model"></span><span id="pif-model">-</span></div>
           <div class="kv"><span data-i18n="pif.fingerprint"></span><span id="pif-fp">-</span></div>
+          <div class="kv"><span data-i18n="pif.patch"></span><span id="pif-patch">-</span></div>
           <div class="acts" id="pif-state-actions" hidden><button type="button" class="btn sm" id="pif-state-retry" data-i18n="pif.retry"></button></div>
         </div>
       </div>
@@ -1107,6 +1108,7 @@ var LANG = "zh-CN";
       "f.pif_build": "伪装 Build 字段", "f.pif_build.hint": "在 GMS 进程内替换 android.os.Build 的机型/品牌等字段",
       "f.pif_props": "伪装系统属性", "f.pif_props.hint": "在 GMS 进程内替换 ro.build.* / ro.product.* 的读取结果",
       "f.pif_vending": "伪装 Play 商店 Build", "f.pif_vending.hint": "同时也对 com.android.vending 进程生效",
+      "pif.patch": "补丁级别", "pif.refreshed": "刷新完成",
       "pif.refresh": "刷新列表", "pif.apply": "应用", "pif.cancel": "取消更改", "pif.retry": "重试",
       "pif.stateFail": "读取当前配置失败",
       "pif.day01": "补丁日期取当月 1 号", "pif.day01.hint": "只影响 GMS 与 Play 商店进程内读到的补丁日期；关闭则按 profile 原值（如 2026-11-05）", "pif.zygisk": "需另行启用 Zygisk Next。首次使用 PIF 时，若刚启用 Zygisk Next 或安装、更新模块，需重启手机一次。应用后，系统会按需重新拉起 GMS 和 Play 商店的相关进程。",
@@ -1156,6 +1158,7 @@ var LANG = "zh-CN";
       "f.pif_build": "Spoof Build fields", "f.pif_build.hint": "Replace android.os.Build fields in the GMS process",
       "f.pif_props": "Spoof system properties", "f.pif_props.hint": "Replace ro.build.* / ro.product.* reads in the GMS process",
       "f.pif_vending": "Spoof Play Store Build", "f.pif_vending.hint": "Also applies to the com.android.vending process",
+      "pif.patch": "Patch level", "pif.refreshed": "List refreshed",
       "pif.refresh": "Refresh list", "pif.apply": "Apply", "pif.cancel": "Discard changes", "pif.retry": "Retry",
       "pif.stateFail": "Unable to load the current configuration",
       "pif.zygisk": "Requires Zygisk Next. Before first using PIF, reboot once if you just enabled Zygisk Next or installed or updated the module. After applying, Android restarts the affected Play services and Play Store processes as needed.",
@@ -3539,6 +3542,7 @@ function paintPifState(st, restoreDraft){
   setT(document.getElementById("pif-state"), on ? "pif.enabled" : "pif.disabled");
   document.getElementById("pif-model").textContent = on ? (st.model || "-") : "-";
   document.getElementById("pif-fp").textContent = on ? (st.fingerprint || "-") : "-";
+  document.getElementById("pif-patch").textContent = on ? (st.security_patch || "-") : "-";
   document.getElementById("pif-state-actions").hidden = true;
   if (restoreDraft || !pifDraftDirty) restorePifDraft();
   else syncPifControls();
@@ -4537,7 +4541,7 @@ document.addEventListener("change", function(ev){ if (!(ev && ev.target && ev.ta
       document.getElementById("pif-refresh").onclick = function(){
         runBusy("pif-refresh", t("kb.auto.working"), function(){
           return loadPifDevices(true);
-        });
+        }).then(function(){ toast(t("pif.refreshed")); });
       };
       document.getElementById("pif-apply").onclick = function(){
         pifBusy = true;
