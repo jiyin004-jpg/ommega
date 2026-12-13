@@ -511,10 +511,8 @@ impl PropertyValues {
             } else {
                 name == rule.key.as_bytes()
             };
-            if hit {
-                if let Some(value) = self.extra_value(&rule.value) {
-                    return Some(value);
-                }
+            if hit && let Some(value) = self.extra_value(&rule.value) {
+                return Some(value);
             }
         }
         if name.ends_with(b".build.fingerprint") {
