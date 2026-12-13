@@ -467,7 +467,7 @@ impl PropertyValues {
     }
 
     /// 追加表里的字面量要活到进程结束：泄漏一份 CString 缓存住（进程级、量很小）。
-    fn extra_value(&self, source: &str) -> Option<&'static CStr> {
+    fn extra_value(&self, source: &str) -> Option<&CStr> {
         let from_profile = match source {
             "fingerprint" => Some(&self.fingerprint),
             "model" => Some(&self.model),
@@ -492,7 +492,8 @@ impl PropertyValues {
         let cached = EXTRA_LITERALS.get_or_init(|| Mutex::new(Vec::new()));
         let mut cache = cached.lock().ok()?;
         if let Some(pos) = cache.iter().position(|item| **item == owned) {
-            return Some(cache[pos].as_c_str());
+            let existing: &'static CString = cache[pos];
+            return Some(existing.as_c_str());
         }
         let leaked: &'static CString = Box::leak(Box::new(owned));
         cache.push(leaked);
