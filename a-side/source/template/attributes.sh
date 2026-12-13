@@ -55,6 +55,11 @@ flag_off() {
   return 1
 }
 
+# 只改已经存在的属性：新建属性会在 prop_area 里占用新条目
+has_prop() {
+  [ -n "$(getprop "$1" 2>/dev/null)" ]
+}
+
 # 与 patch_policy 一致：补丁日期统一归一成 YYYY-MM-01
 patch_day() {
   _raw=$(printf '%s' "$1" | tr -cd '0-9')
@@ -127,25 +132,27 @@ unify_build_props() {
     [ "$_tags" = "$_tt" ] && _tags=release-keys
     [ -n "$_typ" ] || _typ=user
 
-    [ -n "$_prod" ] && rp ro.build.product "$_prod"
-    [ -n "$_bid" ] && rp ro.build.description "$_prod-$_typ $_rel $_bid $_inc $_tags"
-    rp ro.build.tags "$_tags"
-    rp ro.build.type "$_typ"
-    rp ro.system.build.tags "$_tags"
-    rp ro.system.build.type "$_typ"
-    [ -n "$_model" ] && rp ro.product.system.model "$_model"
+    [ -n "$_prod" ] && has_prop ro.build.product && rp ro.build.product "$_prod"
+    [ -n "$_bid" ] && has_prop ro.build.description && \
+      rp ro.build.description "$_prod-$_typ $_rel $_bid $_inc $_tags"
+    has_prop ro.build.tags && rp ro.build.tags "$_tags"
+    has_prop ro.build.type && rp ro.build.type "$_typ"
+    has_prop ro.system.build.tags && rp ro.system.build.tags "$_tags"
+    has_prop ro.system.build.type && rp ro.system.build.type "$_typ"
+    [ -n "$_model" ] && has_prop ro.product.system.model && rp ro.product.system.model "$_model"
 
     # 删除而非覆盖：keymint_profile 读 ro.product.vendor.* 优先，删掉后回落 ro.product.*
     for _part in odm vendor product system_ext; do
       for _fld in model brand manufacturer device name; do
-        rp --delete "ro.product.$_part.$_fld" 2>/dev/null
+        has_prop "ro.product.$_part.$_fld" && rp --delete "ro.product.$_part.$_fld" 2>/dev/null
       done
     done
     log "build props <- $_prod/$_model ($_typ/$_tags)"
   fi
   if [ -n "$_sp" ]; then
     _spday=$(patch_day "$_sp")
-    [ -n "$_spday" ] && rp ro.build.version.real_security_patch "$_spday"
+    [ -n "$_spday" ] && has_prop ro.build.version.real_security_patch && \
+      rp ro.build.version.real_security_patch "$_spday"
     unset _spday
   fi
   unset _fp _model _sp _brand _after _prod _rest _rest2 _rel _rest3 _bid _rest4 _inc _tt _typ _tags _part _fld _iu _idv _cu _cd
@@ -158,9 +165,9 @@ unify_boot_state() {
   case "$_bs" in green|yellow|orange|red) ;; *) _bs=green ;; esac
   case "$_ds" in locked|unlocked) ;; *) _ds=locked ;; esac
 
-  rp vendor.boot.verifiedbootstate "$_bs"
-  rp vendor.boot.vbmeta.device_state "$_ds"
-  rp vendor.boot.veritymode enforcing
+  has_prop vendor.boot.verifiedbootstate && rp vendor.boot.verifiedbootstate "$_bs"
+  has_prop vendor.boot.vbmeta.device_state && rp vendor.boot.vbmeta.device_state "$_ds"
+  has_prop vendor.boot.veritymode && rp vendor.boot.veritymode enforcing
   for _vm in vendor.boot.mode vendor.boot.bootmode; do
     [ "$(getprop "$_vm" 2>/dev/null)" = recovery ] && rp "$_vm" unknown
   done
@@ -168,11 +175,11 @@ unify_boot_state() {
   # 声明 unlocked 时不动保修位与错误位
   if [ "$_ds" = locked ]; then
     for _wb in ro.boot.warranty_bit ro.vendor.warranty_bit ro.vendor.boot.warranty_bit ro.warranty_bit; do
-      rp "$_wb" 0
+      has_prop "$_wb" && rp "$_wb" 0
     done
     rp --delete ro.boot.verifiedbooterror 2>/dev/null
     rp --delete ro.boot.verifyerrorpart 2>/dev/null
-    rp ro.boot.veritymode.managed yes
+    has_prop ro.boot.veritymode.managed && rp ro.boot.veritymode.managed yes
   fi
   unset _bs _ds _vm _wb
 }

@@ -101,8 +101,12 @@ fn trace_hygiene_loop() {
             return;
         }
     }
+    // 只静音已经存在的属性：新建属性会在 prop_area 里多占条目（可被检测出空洞）
     for tag in TRACE_LOG_TAGS {
-        set_prop(&format!("persist.log.tag.{tag}"), "S");
+        let name = format!("persist.log.tag.{tag}");
+        if resetprop::read_string_property(&name).is_some() {
+            set_prop(&name, "S");
+        }
     }
     loop {
         sleep(TRACE_INTERVAL);
