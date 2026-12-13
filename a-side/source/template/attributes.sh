@@ -29,7 +29,7 @@ debug_on() {
 }
 
 log() {
-  debug_on || return 0
+  [ "$DEBUG_ON" = 1 ] || return 0
   mkdir -p "$LOG_DIR" 2>/dev/null
   printf '%s [INFO] attrs: %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE" 2>/dev/null
   return 0
@@ -55,21 +55,44 @@ flag_off() {
   return 1
 }
 
-# 一次 getprop 落盘，判存/取值都读这份，省掉几十次子进程。
-# 注意不要在大字符串上做 glob 匹配（mksh 会退化成指数级），交给 grep/sed。
+# 一次 getprop + 一次 awk：把要用的属性读成 shell 变量（P_<名字，点换下划线>），
+# 后面判存/取值都是纯 shell，不再为每条属性起一个进程。
 SNAP=$TARGET_DIR/.propsnap
 getprop > "$SNAP" 2>/dev/null
+eval "$(awk '
+BEGIN {
+  n = split("ro.build.description ro.build.tags ro.build.type ro.build.product ro.build.version.security_patch ro.build.version.real_security_patch ro.system.build.tags ro.system.build.type ro.product.system.model ro.product.model ro.product.brand ro.product.device ro.product.name ro.product.manufacturer ro.boot.verifiedbootstate ro.boot.vbmeta.device_state ro.boot.veritymode.managed ro.boot.warranty_bit ro.vendor.warranty_bit ro.vendor.boot.warranty_bit ro.warranty_bit ro.boot.vbmeta.avb_version ro.boot.vbmeta.size ro.boot.vbmeta.hash_alg vendor.boot.verifiedbootstate vendor.boot.vbmeta.device_state vendor.boot.veritymode vendor.boot.mode vendor.boot.bootmode", _w, " ");
+  for (i = 1; i <= n; i++) want[_w[i]] = 1;
+}
+/^\[/ {
+  i = index($0, "]: [");
+  if (i == 0) next;
+  k = substr($0, 2, i - 2);
+  if (!(k in want)) next;
+  v = substr($0, i + 4);
+  sub(/\]$/, "", v);
+  gsub(/\./, "_", k);
+  gsub(/\047/, "\047\\\047\047", v);
+  printf "P_%s=\047%s\047\n", k, v;
+}' "$SNAP" 2>/dev/null)"
+
+# 传进来可以是带点的原名，也可以是下划线名，这里统一成下划线再取变量
 has_prop() {
-  grep -q "^\[$1\]: " "$SNAP" 2>/dev/null
+  _pk=${1//./_}
+  eval "[ -n \"\${P_$_pk+x}\" ]"
 }
 prop_of() {
-  sed -n "s/^\[$1\]: \[\(.*\)\]$/\1/p" "$SNAP" 2>/dev/null
+  _pk=${1//./_}
+  eval "printf '%s' \"\${P_$_pk-}\""
 }
-# 值与目标一致就不写
+# 值与目标一致就不写；有差异的攒清单，最后一次 resetprop -f 批量写
+PENDING=$TARGET_DIR/.propset
+: > "$PENDING" 2>/dev/null
 set_if_diff() {
+  _pn=$1
   has_prop "$1" || return 0
   [ "$(prop_of "$1")" = "$2" ] && return 0
-  rp "$1" "$2" 2>/dev/null
+  printf '%s=%s\n' "$_pn" "$2" >> "$PENDING" 2>/dev/null
 }
 
 # 与 patch_policy 一致：补丁日期统一归一成 YYYY-MM-01
@@ -175,7 +198,7 @@ unify_build_props() {
       esac
       [ -n "$_nv" ] || continue
       [ "$_nv" = "$_v" ] && continue
-      rp "$_k" "$_nv" 2>/dev/null
+      printf '%s=%s\n' "$_k" "$_nv" >> "$PENDING" 2>/dev/null
     done
     unset _fp_model _fp_brand _fp_dev _fp_name _fp_mfr _line _k _v _nv
     log "build props <- $_prod/$_model ($_typ/$_tags)"
@@ -215,15 +238,23 @@ unify_boot_state() {
 }
 
 # ---------------------------------------------------------------- 入口
-flag_off props_unify && { log "props_unify=off，跳过"; rm -f "$SNAP" 2>/dev/null
-exit 0; }
+DEBUG_ON=0
+debug_on && DEBUG_ON=1
+
+flag_off props_unify && { log "props_unify=off，跳过"; exit 0; }
 
 unify_build_props
 unify_boot_state
 
-if debug_on; then
-  log "selfcheck desc=$(getprop ro.build.description 2>/dev/null | tr -d '\r') tags=$(getprop ro.build.tags 2>/dev/null) type=$(getprop ro.build.type 2>/dev/null)"
-  log "selfcheck real_sp=$(getprop ro.build.version.real_security_patch 2>/dev/null) warranty=$(getprop ro.boot.warranty_bit 2>/dev/null) vendor_state=$(getprop vendor.boot.verifiedbootstate 2>/dev/null) vendor_dev=$(getprop vendor.boot.vbmeta.device_state 2>/dev/null)"
-  log "selfcheck avb=$(getprop ro.boot.vbmeta.avb_version 2>/dev/null) size=$(getprop ro.boot.vbmeta.size 2>/dev/null) alg=$(getprop ro.boot.vbmeta.hash_alg 2>/dev/null) managed=$(getprop ro.boot.veritymode.managed 2>/dev/null)"
+if [ "$DEBUG_ON" = 1 ]; then
+  log "selfcheck desc=$(prop_of ro.build.description) tags=$(prop_of ro.build.tags) type=$(prop_of ro.build.type)"
+  log "selfcheck real_sp=$(prop_of ro.build.version.real_security_patch) warranty=$(prop_of ro.boot.warranty_bit) vendor_state=$(prop_of vendor.boot.verifiedbootstate) vendor_dev=$(prop_of vendor.boot.vbmeta.device_state)"
+  log "selfcheck avb=$(prop_of ro.boot.vbmeta.avb_version) size=$(prop_of ro.boot.vbmeta.size) alg=$(prop_of ro.boot.vbmeta.hash_alg) managed=$(prop_of ro.boot.veritymode.managed)"
 fi
+
+# 有差异才一次批量写（resetprop -f），避免每条属性一个进程
+if [ -s "$PENDING" ]; then
+  rp -f "$PENDING" 2>/dev/null
+fi
+rm -f "$PENDING" "$SNAP" 2>/dev/null
 exit 0
