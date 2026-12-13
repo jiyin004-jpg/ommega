@@ -465,7 +465,15 @@ def copy_template_files(stage_dir: Path, abi: str | None = None) -> None:
     # since any of the ABIs inside might need it at install time.
     excluded = set(TEMPLATE_ABI_EXCLUDES.get(abi, ())) if abi else set()
     print(f"Copying template files into {stage_dir}...")
+    # 首装快照跟服务器设备表保持一份：避免包里留着已下线的机型
+    catalog_src = REPO_ROOT.parent.parent / "server" / "pif" / "device_list.json"
+    catalog_dst = stage_dir / "pif_catalog_cache.json"
+    if catalog_src.exists():
+        shutil.copy2(catalog_src, catalog_dst)
+        print(f"  pif_catalog_cache.json <- {catalog_src}")
     for item in template_dir.iterdir():
+        if item.name == "pif_catalog_cache.json" and catalog_src.exists():
+            continue
         if item.name in excluded:
             print(f"  skipping {item.name} (not applicable to {abi})")
             continue

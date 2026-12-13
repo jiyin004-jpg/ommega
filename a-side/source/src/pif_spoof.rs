@@ -134,7 +134,9 @@ pub fn apply_fingerprint(
     let selected = catalog
         .iter()
         .find(|entry| entry.product == product)
-        .ok_or_else(|| anyhow!("selected product is not present in the current PIF catalog"))?;
+        .ok_or_else(|| {
+            anyhow!("所选机型已不在服务器设备表里，请点「刷新列表」后重新选择（{product}）")
+        })?;
     // 源 profile 每次都试最新的；连不上时退到上次缓存的那份，面板不至于“点应用就报错”。
     let contents = match fresh_cached_profile(product) {
         Some(cached) => cached,

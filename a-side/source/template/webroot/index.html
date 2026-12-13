@@ -3708,12 +3708,15 @@ function loadPifDevices(refresh){
       options.appendChild(opt);
     });
     var applied = sel.selectedOptions[0];
-    // The saved profile may have been removed from the current catalog.
-    if (applied && applied.dataset.saved && !Array.from(options.children).some(function(opt){ return opt.value === keep; })){
+    var keepPresent = Array.from(options.children).some(function(opt){ return opt.value === keep; });
+    // 只在没刷新时保留旧选择；刷新过说明名单是新的，下线的机型不能再留着
+    if (!refresh && applied && applied.dataset.saved && !keepPresent){
       options.appendChild(applied.cloneNode(true));
     }
     sel.replaceChildren(options);
-    if (Array.from(sel.options).some(function(opt){ return opt.value === keep; })) sel.value = keep;
+    var fallback = (pifState && pifState.product) || (sel.options[0] && sel.options[0].value) || "";
+    var finalKeep = Array.from(sel.options).some(function(opt){ return opt.value === keep; }) ? keep : fallback;
+    if (finalKeep) sel.value = finalKeep;
     paintSettingChoice(sel);
     syncPifControls();
     pifDevicesReady = true;
