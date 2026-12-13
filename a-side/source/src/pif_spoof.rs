@@ -228,8 +228,9 @@ fn download_feed(resource: &FeedResource) -> Result<String> {
 
 fn fetch_text(url: &str, resource: &FeedResource) -> Result<String> {
     validate_feed_url(url, resource)?;
+    // pif_base 是 http 时不能强制 https_only，否则请求在客户端就被拒掉
     let client = reqwest::blocking::Client::builder()
-        .https_only(true)
+        .https_only(pif_base().starts_with("https://"))
         .redirect(reqwest::redirect::Policy::none())
         .timeout(REQUEST_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
