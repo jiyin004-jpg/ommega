@@ -20,6 +20,11 @@ on:
         description: "要挂产物的 release tag（必须已存在，比如 v1.7.9）"
         required: true
         type: string
+      abis:
+        description: "模块包构建哪些 ABI"
+        type: choice
+        options: [arm64, all]
+        default: arm64
 
 permissions:
   contents: write
@@ -41,6 +46,8 @@ jobs:
             ws: b-side/source
     env:
       ANDROID_NDK_ROOT: /home/runner/android-ndk-r27d
+      # 默认只编 arm64-v8a；手动跑时选 all 才出四个 ABI。
+      BUILD_ABIS: ${{ inputs.abis || 'arm64' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -50,7 +57,8 @@ jobs:
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
           # minimal profile 不含 Android target，要单独装；缺了会报
-          # `can't find crate for core`。四个 ABI 全列上，缺的那个 build.py 也会补。
+          # `can't find crate for core`。默认只编 arm64-v8a；四个仍列上，
+          # 手动选 all 时不用再改 workflow。
           rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android
 
       - name: 装 protoc
@@ -94,7 +102,13 @@ jobs:
 
       - name: 打包
         working-directory: ${{ matrix.ws }}
-        run: python3 build.py --release
+        run: |
+          set -euo pipefail
+          if [ "${BUILD_ABIS:-arm64}" = "all" ]; then
+            python3 build.py --release
+          else
+            python3 build.py --release --abi arm64-v8a
+          fi
 
       - uses: actions/upload-artifact@v7
         with:
