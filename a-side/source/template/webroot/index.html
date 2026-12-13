@@ -380,8 +380,15 @@
   .tool-status{color:var(--dim);font-size:13px}
   .pif-device-actions{display:flex;justify-content:flex-end;margin:0 0 8px}
   /* Zygisk 未运行时：整页卡片一起模糊、点不动（状态在概览页也有一份，这里糊掉不影响判断） */
+  #settings-pif{position:relative}
   #settings-pif.zygisk-off > .card{filter:blur(3px);pointer-events:none;user-select:none}
   #settings-pif.zygisk-off #zygisk-hint{display:block}
+  /* Zygisk 没在跑时，模糊之上盖一条提示，说明这一页为什么不能操作 */
+  #zygisk-off-overlay{display:none}
+  #settings-pif.zygisk-off #zygisk-off-overlay{display:flex;position:absolute;inset:0;z-index:6;
+    align-items:flex-start;justify-content:center;pointer-events:none;padding:18px 24px 0}
+  #zygisk-off-overlay span{background:var(--card);border:1px solid var(--line);color:var(--fg);
+    border-radius:999px;padding:8px 18px;font-size:14px;font-weight:650;box-shadow:var(--card-shadow)}
   .kv{display:flex;gap:10px;font-size:13px;padding:6px 0;border-top:1px solid var(--line)}
   .kv:first-of-type{border-top:0}
   .kv span:first-child{color:var(--dim);flex:0 0 104px}
@@ -870,6 +877,7 @@
       </div>
 
       <div id="settings-pif" data-settings-pane hidden>
+        <div id="zygisk-off-overlay" aria-hidden="true"><span data-i18n="zygisk.off.overlay"></span></div>
         <div class="card" id="zygisk-card">
           <h2 data-i18n="zygisk.title"></h2>
           <div class="kv"><span data-i18n="zygisk.state"></span><span id="zygisk-state">-</span></div>
@@ -1084,6 +1092,7 @@ var LANG = "zh-CN";
       "zygisk.sync": "补丁动态同步",
       "zygisk.sync.hint": "app 进程起来时把 Build 里的补丁级别对齐当前系统属性。zygote 会缓存开机值，关了就会出现「证书是新值、app 还是旧值」，检测器判篡改",
       "zygisk.off": "Zygisk 未运行",
+      "zygisk.off.overlay": "Zygisk 未启用",
       "zygisk.off.hint": "这一页要 Zygisk Next 在运行才生效；未运行时下面的 PIF 设置不可用，也不会往任何进程里注入",
       "zygisk.roots": "受信根证书数组",
       "zygisk.roots.hint": "GMS、Play 商店和测试包读 vendor_required_attestation_certificates 时，把我们当前发出的证书链接上去",
@@ -1132,6 +1141,7 @@ var LANG = "zh-CN";
       "zygisk.sync": "Live patch sync",
       "zygisk.sync.hint": "Aligns the patch level inside Build with the current system property when an app process starts. Zygote caches the boot value, so turning this off makes certificates and what apps read drift apart",
       "zygisk.off": "Zygisk is not running",
+      "zygisk.off.overlay": "Zygisk is not enabled",
       "zygisk.off.hint": "This page needs Zygisk Next running; until then the PIF settings below stay disabled and nothing is injected",
       "zygisk.roots": "Trusted root array",
       "zygisk.roots.hint": "Appends the certificate chain we currently issue when GMS, the Play Store or the test app reads vendor_required_attestation_certificates",
