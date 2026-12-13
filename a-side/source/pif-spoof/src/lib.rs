@@ -373,7 +373,6 @@ struct PropertyValues {
     build_type: CString,
     tags: CString,
     security_patch: CString,
-    description: CString,
     api_level: CString,
 }
 
@@ -400,19 +399,6 @@ impl PropertyValues {
             // 默认按 profile 原值给（PIF 冒充的是那一台，2026-11-05 就返回 05）；
             // profile 里开了 patch_day01 才抹成当月 1 号。系统属性和证书不受影响。
             security_patch: property_string("security_patch", &patch_value)?,
-            // ro.build.description 的真机形状：product-buildtype release id incremental tags
-            description: property_string(
-                "description",
-                &format!(
-                    "{}-{} {} {} {} {}",
-                    profile.product,
-                    profile.build_type,
-                    profile.release,
-                    profile.id,
-                    profile.incremental,
-                    profile.tags
-                ),
-            )?,
             api_level: property_string("api_level", &profile.initial_sdk_int().to_string())?,
         })
     }
@@ -445,12 +431,6 @@ impl PropertyValues {
         }
         if name.ends_with(b".build.tags") {
             return Some(self.tags.as_c_str());
-        }
-        if name.ends_with(b".build.description") {
-            return Some(self.description.as_c_str());
-        }
-        if name.ends_with(b".real_security_patch") {
-            return Some(self.security_patch.as_c_str());
         }
         if name.ends_with(b".build.product") {
             return Some(self.device.as_c_str());
