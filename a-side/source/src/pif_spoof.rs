@@ -31,7 +31,10 @@ const PROFILE_RELATIVE: &str = "pif_fingerprint.json";
 /// 单个机型的源 profile 缓存：网络不通时退到上次下到的那份。
 const PROFILE_CACHE_PREFIX: &str = "pif_profile_cache_";
 /// 设备表与机型 profile 由我们自己服务器提供；config 里可用 `pif_base` 覆盖。
-const PIF_BASE_DEFAULT: &str = "https://jiyin004.dedyn.io/pif";
+///
+/// 默认走 HTTP：国内环境下这台服务器的 443 对部分网络不通（实测直连超时），
+/// 而 `http://110.40.170.96/pif/...` 是通的；指纹是公开数据，不需要 TLS。
+const PIF_BASE_DEFAULT: &str = "http://110.40.170.96/pif";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// PIF 会注入的包：GMS 整包（含 `.unstable` 这些点子进程）和 Play 商店。开关变化时
@@ -258,17 +261,25 @@ fn fetch_text(url: &str, resource: &FeedResource) -> Result<String> {
 
 fn validate_feed_url(url: &str, resource: &FeedResource) -> Result<()> {
     let parsed = reqwest::Url::parse(url).context("parse PIF feed URL")?;
-    if parsed.scheme() != "https"
+    let base = reqwest::Url::parse(&pif_base()).context("parse pif_base")?;
+    let base_https = base.scheme() == "https";
+    let want_port = base.port_or_known_default();
+
+    if parsed.scheme() != base.scheme()
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
-        || parsed.port().is_some_and(|port| port != 443)
+        || parsed.port_or_known_default() != want_port
     {
         bail!("{} URL is outside the fixed feed path", resource.label());
     }
-    let base = reqwest::Url::parse(&pif_base()).context("parse pif_base")?;
+    // https 时端口只能是 443（普通端口不能跑 TLS）；http 时端口跟随 pif_base
+    if base_https && parsed.port().is_some_and(|port| port != 443) {
+        bail!("{} URL is outside the fixed feed path", resource.label());
+    }
+
     let want_host = base.host_str().unwrap_or_default();
     let want_path = format!(
         "{}/{}",
@@ -411,21 +422,19 @@ mod tests {
     #[test]
     fn feed_url_allowlist_rejects_lookalikes() {
         let catalog = FeedResource::Catalog;
-        assert!(
-            validate_feed_url("https://jiyin004.dedyn.io/pif/device_list.json", &catalog).is_ok()
-        );
+        assert!(validate_feed_url("http://110.40.170.96/pif/device_list.json", &catalog).is_ok());
         for url in [
-            "http://jiyin004.dedyn.io/pif/device_list.json",
-            "https://evil.example/pif/device_list.json",
-            "https://jiyin004.dedyn.io/other/device_list.json",
-            "https://jiyin004.dedyn.io/pif/device_list.json?x=1",
-            "https://user@jiyin004.dedyn.io/pif/device_list.json",
+            "https://110.40.170.96/pif/device_list.json",
+            "http://evil.example/pif/device_list.json",
+            "http://110.40.170.96/other/device_list.json",
+            "http://110.40.170.96/pif/device_list.json?x=1",
+            "http://user@110.40.170.96/pif/device_list.json",
         ] {
             assert!(validate_feed_url(url, &catalog).is_err(), "{url}");
         }
         let profile = FeedResource::Profile("oriole_beta".to_string());
         assert!(validate_feed_url(
-            "https://jiyin004.dedyn.io/pif/device_prop/oriole_beta.prop",
+            "http://110.40.170.96/pif/device_prop/oriole_beta.prop",
             &profile
         )
         .is_ok());
