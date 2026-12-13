@@ -141,12 +141,23 @@ unify_build_props() {
     has_prop ro.system.build.type && rp ro.system.build.type "$_typ"
     [ -n "$_model" ] && has_prop ro.product.system.model && rp ro.product.system.model "$_model"
 
-    # 删除而非覆盖：keymint_profile 读 ro.product.vendor.* 优先，删掉后回落 ro.product.*
+    # 分区级命名空间：只覆盖已存在的属性，不删。
+    # 删除会在 prop_area 里留下空槽（可被检测），覆盖只是原地改值。
+    _fp_model=${_model:-$(getprop ro.product.model 2>/dev/null)}
+    _fp_brand=${_brand:-$(getprop ro.product.brand 2>/dev/null)}
+    _fp_dev=${_devname:-$(getprop ro.product.device 2>/dev/null)}
+    _fp_name=${_prod:-$(getprop ro.product.name 2>/dev/null)}
+    _fp_mfr=$(getprop ro.product.manufacturer 2>/dev/null)
     for _part in odm vendor product system_ext; do
-      for _fld in model brand manufacturer device name; do
-        has_prop "ro.product.$_part.$_fld" && rp --delete "ro.product.$_part.$_fld" 2>/dev/null
+      for _pair in "brand=$_fp_brand" "device=$_fp_dev" "manufacturer=$_fp_mfr" \
+                   "model=$_fp_model" "name=$_fp_name"; do
+        _k=${_pair%%=*}
+        _v=${_pair#*=}
+        [ -n "$_v" ] || continue
+        has_prop "ro.product.$_part.$_k" && rp "ro.product.$_part.$_k" "$_v" 2>/dev/null
       done
     done
+    unset _fp_model _fp_brand _fp_dev _fp_name _fp_mfr _pair _k _v
     log "build props <- $_prod/$_model ($_typ/$_tags)"
   fi
   if [ -n "$_sp" ]; then
