@@ -55,9 +55,21 @@ flag_off() {
   return 1
 }
 
-# 只改已经存在的属性：新建属性会在 prop_area 里占用新条目
+# 一次 getprop 落盘，判存/取值都读这份，省掉几十次子进程。
+# 注意不要在大字符串上做 glob 匹配（mksh 会退化成指数级），交给 grep/sed。
+SNAP=$TARGET_DIR/.propsnap
+getprop > "$SNAP" 2>/dev/null
 has_prop() {
-  [ -n "$(getprop "$1" 2>/dev/null)" ]
+  grep -q "^\[$1\]: " "$SNAP" 2>/dev/null
+}
+prop_of() {
+  sed -n "s/^\[$1\]: \[\(.*\)\]$/\1/p" "$SNAP" 2>/dev/null
+}
+# 值与目标一致就不写
+set_if_diff() {
+  has_prop "$1" || return 0
+  [ "$(prop_of "$1")" = "$2" ] && return 0
+  rp "$1" "$2" 2>/dev/null
 }
 
 # 与 patch_policy 一致：补丁日期统一归一成 YYYY-MM-01
@@ -132,38 +144,45 @@ unify_build_props() {
     [ "$_tags" = "$_tt" ] && _tags=release-keys
     [ -n "$_typ" ] || _typ=user
 
-    [ -n "$_prod" ] && has_prop ro.build.product && rp ro.build.product "$_prod"
+    [ -n "$_prod" ] && has_prop ro.build.product && set_if_diff ro.build.product "$_prod"
     [ -n "$_bid" ] && has_prop ro.build.description && \
-      rp ro.build.description "$_prod-$_typ $_rel $_bid $_inc $_tags"
-    has_prop ro.build.tags && rp ro.build.tags "$_tags"
-    has_prop ro.build.type && rp ro.build.type "$_typ"
-    has_prop ro.system.build.tags && rp ro.system.build.tags "$_tags"
-    has_prop ro.system.build.type && rp ro.system.build.type "$_typ"
-    [ -n "$_model" ] && has_prop ro.product.system.model && rp ro.product.system.model "$_model"
+      set_if_diff ro.build.description "$_prod-$_typ $_rel $_bid $_inc $_tags"
+    set_if_diff ro.build.tags "$_tags"
+    set_if_diff ro.build.type "$_typ"
+    set_if_diff ro.system.build.tags "$_tags"
+    set_if_diff ro.system.build.type "$_typ"
+    [ -n "$_model" ] && set_if_diff ro.product.system.model "$_model"
 
     # 分区级命名空间：只覆盖已存在的属性，不删。
-    # 删除会在 prop_area 里留下空槽（可被检测），覆盖只是原地改值。
-    _fp_model=${_model:-$(getprop ro.product.model 2>/dev/null)}
-    _fp_brand=${_brand:-$(getprop ro.product.brand 2>/dev/null)}
-    _fp_dev=${_devname:-$(getprop ro.product.device 2>/dev/null)}
-    _fp_name=${_prod:-$(getprop ro.product.name 2>/dev/null)}
-    _fp_mfr=$(getprop ro.product.manufacturer 2>/dev/null)
-    for _part in odm vendor product system_ext; do
-      for _pair in "brand=$_fp_brand" "device=$_fp_dev" "manufacturer=$_fp_mfr" \
-                   "model=$_fp_model" "name=$_fp_name"; do
-        _k=${_pair%%=*}
-        _v=${_pair#*=}
-        [ -n "$_v" ] || continue
-        has_prop "ro.product.$_part.$_k" && rp "ro.product.$_part.$_k" "$_v" 2>/dev/null
-      done
+    # 一次 grep 取回全部候选行，逐行在 shell 里比对（短行做 glob 是安全的），只为有差异的调用 resetprop。
+    _fp_model=${_model:-$(prop_of ro.product.model)}
+    _fp_brand=${_brand:-$(prop_of ro.product.brand)}
+    _fp_dev=${_devname:-$(prop_of ro.product.device)}
+    _fp_name=${_prod:-$(prop_of ro.product.name)}
+    _fp_mfr=$(prop_of ro.product.manufacturer)
+    grep -E "^\\[ro\\.product\\.(odm|vendor|product|system_ext)\\." "$SNAP" 2>/dev/null | while IFS= read -r _line; do
+      _k=${_line%%]: [*}
+      _k=${_k#\[}
+      _v=${_line#*]: [}
+      _v=${_v%]}
+      case "$_k" in
+        *.brand)        _nv=$_fp_brand ;;
+        *.device)       _nv=$_fp_dev ;;
+        *.manufacturer) _nv=$_fp_mfr ;;
+        *.model)        _nv=$_fp_model ;;
+        *.name)         _nv=$_fp_name ;;
+        *) continue ;;
+      esac
+      [ -n "$_nv" ] || continue
+      [ "$_nv" = "$_v" ] && continue
+      rp "$_k" "$_nv" 2>/dev/null
     done
-    unset _fp_model _fp_brand _fp_dev _fp_name _fp_mfr _pair _k _v
+    unset _fp_model _fp_brand _fp_dev _fp_name _fp_mfr _line _k _v _nv
     log "build props <- $_prod/$_model ($_typ/$_tags)"
   fi
   if [ -n "$_sp" ]; then
     _spday=$(patch_day "$_sp")
-    [ -n "$_spday" ] && has_prop ro.build.version.real_security_patch && \
-      rp ro.build.version.real_security_patch "$_spday"
+    [ -n "$_spday" ] && set_if_diff ro.build.version.real_security_patch "$_spday"
     unset _spday
   fi
   unset _fp _model _sp _brand _after _prod _rest _rest2 _rel _rest3 _bid _rest4 _inc _tt _typ _tags _part _fld _iu _idv _cu _cd
@@ -171,32 +190,33 @@ unify_build_props() {
 
 # ---------------------------------------------------------------- 启动链配套
 unify_boot_state() {
-  _bs=$(getprop ro.boot.verifiedbootstate 2>/dev/null)
-  _ds=$(getprop ro.boot.vbmeta.device_state 2>/dev/null)
+  _bs=$(prop_of ro.boot.verifiedbootstate)
+  _ds=$(prop_of ro.boot.vbmeta.device_state)
   case "$_bs" in green|yellow|orange|red) ;; *) _bs=green ;; esac
   case "$_ds" in locked|unlocked) ;; *) _ds=locked ;; esac
 
-  has_prop vendor.boot.verifiedbootstate && rp vendor.boot.verifiedbootstate "$_bs"
-  has_prop vendor.boot.vbmeta.device_state && rp vendor.boot.vbmeta.device_state "$_ds"
-  has_prop vendor.boot.veritymode && rp vendor.boot.veritymode enforcing
+  set_if_diff vendor.boot.verifiedbootstate "$_bs"
+  set_if_diff vendor.boot.vbmeta.device_state "$_ds"
+  set_if_diff vendor.boot.veritymode enforcing
   for _vm in vendor.boot.mode vendor.boot.bootmode; do
-    [ "$(getprop "$_vm" 2>/dev/null)" = recovery ] && rp "$_vm" unknown
+    [ "$(prop_of "$_vm")" = recovery ] && rp "$_vm" unknown
   done
 
   # 声明 unlocked 时不动保修位与错误位
   if [ "$_ds" = locked ]; then
     for _wb in ro.boot.warranty_bit ro.vendor.warranty_bit ro.vendor.boot.warranty_bit ro.warranty_bit; do
-      has_prop "$_wb" && rp "$_wb" 0
+      set_if_diff "$_wb" 0
     done
     rp --delete ro.boot.verifiedbooterror 2>/dev/null
     rp --delete ro.boot.verifyerrorpart 2>/dev/null
-    has_prop ro.boot.veritymode.managed && rp ro.boot.veritymode.managed yes
+    set_if_diff ro.boot.veritymode.managed yes
   fi
   unset _bs _ds _vm _wb
 }
 
 # ---------------------------------------------------------------- 入口
-flag_off props_unify && { log "props_unify=off，跳过"; exit 0; }
+flag_off props_unify && { log "props_unify=off，跳过"; rm -f "$SNAP" 2>/dev/null
+exit 0; }
 
 unify_build_props
 unify_boot_state
