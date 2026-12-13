@@ -4,7 +4,7 @@
 //!   - physical (default): A-side creates a task, B-side polls & returns result
 //!   - server_keybox:      A-side requests are intercepted and fulfilled locally
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -4274,5 +4274,45 @@ mod soter_slot_miss_tests {
             server_layer_missed_the_slot("keybox", "init_sign", &json!({ "op": "init_sign" })),
             None
         );
+    }
+}
+
+/// PIF 设备表：从 `OMMEGA_PIF_DIR`（默认 /srv/ommega/pif）读 `device_list.json`。
+///
+/// 设备表与机型 profile 由我们自己维护，A 端只认这台服务器，不再去 GitHub 拉。
+pub async fn pif_catalog() -> Response {
+    pif_file("device_list.json", "application/json")
+}
+
+/// 单个机型的 profile（`device_prop/<product>.prop`）。产品名只允许字母数字下划线。
+pub async fn pif_prop(Path(product): Path<String>) -> Response {
+    if product.is_empty()
+        || product.len() > 64
+        || !product
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    pif_file(
+        &format!("device_prop/{product}.prop"),
+        "text/plain; charset=utf-8",
+    )
+}
+
+fn pif_file(relative: &str, content_type: &'static str) -> Response {
+    let dir = std::env::var("OMMEGA_PIF_DIR").unwrap_or_else(|_| "/srv/ommega/pif".to_string());
+    let path = std::path::Path::new(&dir).join(relative);
+    match std::fs::read(&path) {
+        Ok(body) => (
+            StatusCode::OK,
+            [
+                ("content-type", content_type),
+                ("cache-control", "public, max-age=3600"),
+            ],
+            body,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }

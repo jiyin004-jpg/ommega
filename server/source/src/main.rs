@@ -180,6 +180,9 @@ fn build_router(cfg: &Arc<Config>) -> Router {
     };
 
     Router::new()
+        // PIF 设备表与机型 profile：由我们自己的服务器提供
+        .route("/pif/device_list.json", get(handlers::pif_catalog))
+        .route("/pif/device_prop/:product", get(handlers::pif_prop))
         .route("/api/ping/", get(handlers::ping))
         .route("/api/health/", get(handlers::health))
         .route("/api/status/", get(admin::public_status))

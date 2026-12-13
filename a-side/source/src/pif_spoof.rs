@@ -30,10 +30,8 @@ use crate::ommega_data;
 const PROFILE_RELATIVE: &str = "pif_fingerprint.json";
 /// 单个机型的源 profile 缓存：网络不通时退到上次下到的那份。
 const PROFILE_CACHE_PREFIX: &str = "pif_profile_cache_";
-const PRIMARY_BASE: &str = "https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot";
-const FALLBACK_BASE: &str = "https://fastly.jsdelivr.net/gh/KOWX712/PlayIntegrityFix@bot";
-const JSDELIVR_HOST: &str = "fastly.jsdelivr.net";
-const RAW_HOST: &str = "raw.githubusercontent.com";
+/// 设备表与机型 profile 由我们自己服务器提供；config 里可用 `pif_base` 覆盖。
+const PIF_BASE_DEFAULT: &str = "https://jiyin004.dedyn.io/pif";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// PIF 会注入的包：GMS 整包（含 `.unstable` 这些点子进程）和 Play 商店。开关变化时
@@ -208,16 +206,21 @@ fn write_cache(path: &str, contents: &str) -> Result<()> {
     fs::write(path, contents).with_context(|| format!("write PIF cache {path}"))
 }
 
+/// 取自 config 的 `pif_base`，没写就用默认那台。
+fn pif_base() -> String {
+    crate::flat_conf::value(&crate::flat_conf::config_text(), "pif_base")
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| PIF_BASE_DEFAULT.to_string())
+}
+
 fn download_feed(resource: &FeedResource) -> Result<String> {
     let relative = resource.relative_path();
-    let primary = format!("{PRIMARY_BASE}/{relative}");
-    let fallback = format!("{FALLBACK_BASE}/{relative}");
-    match fetch_text(&primary, resource) {
-        Ok(contents) => Ok(contents),
-        Err(primary_error) => fetch_text(&fallback, resource).with_context(|| {
-            format!("both PIF feed sources failed; primary source error: {primary_error:#}")
-        }),
-    }
+    let base = pif_base();
+    let primary = format!("{base}/{relative}");
+    let fallback = primary.clone();
+    let _ = &fallback;
+    fetch_text(&primary, resource)
 }
 
 fn fetch_text(url: &str, resource: &FeedResource) -> Result<String> {
@@ -265,13 +268,15 @@ fn validate_feed_url(url: &str, resource: &FeedResource) -> Result<()> {
     {
         bail!("{} URL is outside the fixed feed path", resource.label());
     }
-    let relative = resource.relative_path();
+    let base = reqwest::Url::parse(&pif_base()).context("parse pif_base")?;
+    let want_host = base.host_str().unwrap_or_default();
+    let want_path = format!(
+        "{}/{}",
+        base.path().trim_end_matches('/'),
+        resource.relative_path()
+    );
     let host = parsed.host_str().unwrap_or_default();
-    let jsdelivr_path = format!("/gh/KOWX712/PlayIntegrityFix@bot/{relative}");
-    let raw_path = format!("/KOWX712/PlayIntegrityFix/bot/{relative}");
-    let allowed = (host.eq_ignore_ascii_case(JSDELIVR_HOST) && parsed.path() == jsdelivr_path)
-        || (host.eq_ignore_ascii_case(RAW_HOST) && parsed.path() == raw_path);
-    if !allowed {
+    if !host.eq_ignore_ascii_case(want_host) || parsed.path() != want_path {
         bail!("{} URL is outside the fixed feed path", resource.label());
     }
     Ok(())
@@ -406,28 +411,21 @@ mod tests {
     #[test]
     fn feed_url_allowlist_rejects_lookalikes() {
         let catalog = FeedResource::Catalog;
-        assert!(validate_feed_url(
-            "https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_list.json",
-            &catalog
-        )
-        .is_ok());
-        assert!(validate_feed_url(
-            "https://fastly.jsdelivr.net/gh/KOWX712/PlayIntegrityFix@bot/device_list.json",
-            &catalog
-        )
-        .is_ok());
+        assert!(
+            validate_feed_url("https://jiyin004.dedyn.io/pif/device_list.json", &catalog).is_ok()
+        );
         for url in [
-            "http://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_list.json",
-            "https://evil.example/KOWX712/PlayIntegrityFix/bot/device_list.json",
-            "https://raw.githubusercontent.com/other/PlayIntegrityFix/bot/device_list.json",
-            "https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_list.json?x=1",
-            "https://user@raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_list.json",
+            "http://jiyin004.dedyn.io/pif/device_list.json",
+            "https://evil.example/pif/device_list.json",
+            "https://jiyin004.dedyn.io/other/device_list.json",
+            "https://jiyin004.dedyn.io/pif/device_list.json?x=1",
+            "https://user@jiyin004.dedyn.io/pif/device_list.json",
         ] {
             assert!(validate_feed_url(url, &catalog).is_err(), "{url}");
         }
         let profile = FeedResource::Profile("oriole_beta".to_string());
         assert!(validate_feed_url(
-            "https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_prop/oriole_beta.prop",
+            "https://jiyin004.dedyn.io/pif/device_prop/oriole_beta.prop",
             &profile
         )
         .is_ok());
