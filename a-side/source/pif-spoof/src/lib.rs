@@ -360,69 +360,6 @@ fn install_attestation_roots(api: &mut ZygiskApi<'_, V4>, env: &mut JNIEnv<'_>) 
     }
 }
 
-/// 追加伪装表：模板里可选的一份清单，运行时按行解析。
-///
-/// 行格式 `<属性名|Build 字段>=<来源>`；`*.` 前缀表示后缀匹配，
-/// `Build.` / `Build.VERSION.` 前缀表示改 Java 静态字段（只支持 String）。
-const EXTRA_MAP_PATH: &str = "/data/adb/modules/ommega/pif_spoof.map";
-
-struct ExtraRule {
-    key: String,
-    suffix: bool,
-    /// true 表示改 Build 静态字段，否则是属性名
-    build_field: bool,
-    /// 来源名或 `literal:<值>`
-    value: String,
-}
-
-static EXTRA_RULES: OnceLock<Vec<ExtraRule>> = OnceLock::new();
-static EXTRA_LITERALS: OnceLock<Mutex<Vec<&'static CString>>> = OnceLock::new();
-
-fn extra_rules() -> &'static [ExtraRule] {
-    EXTRA_RULES.get_or_init(load_extra_rules)
-}
-
-fn load_extra_rules() -> Vec<ExtraRule> {
-    let Ok(text) = std::fs::read_to_string(EXTRA_MAP_PATH) else {
-        return Vec::new();
-    };
-    let mut rules = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let value = value.trim();
-        // 空来源 / 空字面量当没写：回退到内置映射，绝不答空字符串
-        if key.is_empty() || value.is_empty() || value == "literal:" {
-            continue;
-        }
-        let (key, build_field) = if let Some(rest) = key.strip_prefix("Build.VERSION.") {
-            (format!("VERSION.{rest}"), true)
-        } else if let Some(rest) = key.strip_prefix("Build.") {
-            (rest.to_string(), true)
-        } else {
-            (key.to_string(), false)
-        };
-        let (key, suffix) = if let Some(rest) = key.strip_prefix('*') {
-            (rest.to_string(), true)
-        } else {
-            (key, false)
-        };
-        rules.push(ExtraRule {
-            key,
-            suffix,
-            build_field,
-            value: value.to_string(),
-        });
-    }
-    rules
-}
-
 struct PropertyValues {
     fingerprint: CString,
     manufacturer: CString,
@@ -466,55 +403,7 @@ impl PropertyValues {
         })
     }
 
-    /// 追加表里的字面量要活到进程结束：泄漏一份 CString 缓存住（进程级、量很小）。
-    fn extra_value(&self, source: &str) -> Option<&CStr> {
-        let from_profile = match source {
-            "fingerprint" => Some(&self.fingerprint),
-            "model" => Some(&self.model),
-            "brand" => Some(&self.brand),
-            "product" => Some(&self.product),
-            "device" => Some(&self.device),
-            "manufacturer" => Some(&self.manufacturer),
-            "release" => Some(&self.release),
-            "id" => Some(&self.id),
-            "incremental" => Some(&self.incremental),
-            "type" => Some(&self.build_type),
-            "tags" => Some(&self.tags),
-            "security_patch" => Some(&self.security_patch),
-            "api_level" => Some(&self.api_level),
-            _ => None,
-        };
-        if let Some(value) = from_profile {
-            return Some(value.as_c_str());
-        }
-        let literal = source.strip_prefix("literal:")?;
-        let owned = CString::new(literal).ok()?;
-        let cached = EXTRA_LITERALS.get_or_init(|| Mutex::new(Vec::new()));
-        let mut cache = cached.lock().ok()?;
-        if let Some(pos) = cache.iter().position(|item| **item == owned) {
-            let existing: &'static CString = cache[pos];
-            return Some(existing.as_c_str());
-        }
-        let leaked: &'static CString = Box::leak(Box::new(owned));
-        cache.push(leaked);
-        Some(leaked.as_c_str())
-    }
-
     fn value_for(&self, name: &[u8]) -> Option<&CStr> {
-        // 模板里的映射优先：写了的按模板答，没写才走下面内置那套
-        for rule in extra_rules() {
-            if rule.build_field {
-                continue;
-            }
-            let hit = if rule.suffix {
-                name.ends_with(rule.key.as_bytes())
-            } else {
-                name == rule.key.as_bytes()
-            };
-            if hit && let Some(value) = self.extra_value(&rule.value) {
-                return Some(value);
-            }
-        }
         if name.ends_with(b".build.fingerprint") {
             return Some(self.fingerprint.as_c_str());
         }
@@ -2007,26 +1896,6 @@ fn extract_certificates(xml: &str) -> Vec<String> {
     certs
 }
 
-/// 模板里 Build 字段的来源取值：来源名或 `literal:<值>`。
-fn extra_build_value(profile: &PifProfile, source: &str) -> Option<String> {
-    let value = match source {
-        "fingerprint" => &profile.fingerprint,
-        "model" => &profile.model,
-        "brand" => &profile.brand,
-        "product" => &profile.product,
-        "device" => &profile.device,
-        "manufacturer" => &profile.manufacturer,
-        "release" => &profile.release,
-        "id" => &profile.id,
-        "incremental" => &profile.incremental,
-        "type" => &profile.build_type,
-        "tags" => &profile.tags,
-        "security_patch" => &profile.security_patch,
-        other => other.strip_prefix("literal:")?,
-    };
-    Some(value.to_string())
-}
-
 fn apply_build_fields(
     env: &mut JNIEnv<'_>,
     profile: &PifProfile,
@@ -2070,6 +1939,7 @@ fn apply_build_fields(
                     .map_err(|error| format!("cannot set {name}: {error}"))?;
                     env.delete_local_ref(object)
                         .map_err(|error| format!("cannot release {name} value: {error}"))?;
+
                     let actual = env
                         .get_static_field(class, name, "Ljava/lang/String;")
                         .and_then(|value| value.l())
@@ -2084,42 +1954,6 @@ fn apply_build_fields(
                     if actual_value != value {
                         return Err(format!("{name} readback does not match the PIF profile"));
                     }
-                }
-
-                // 模板里的 Build 字段：写在 12 个基础字段之后，后写赢；读回不一致就跳过
-                for rule in extra_rules().iter().filter(|rule| rule.build_field) {
-                    let Some(value) = extra_build_value(profile, &rule.value) else {
-                        continue;
-                    };
-                    let Ok(java_value) = env.new_string(&value) else {
-                        continue;
-                    };
-                    let object = JObject::from(java_value);
-                    let owner = if rule.key.starts_with("VERSION.") {
-                        &version
-                    } else {
-                        &build
-                    };
-                    let field = rule.key.trim_start_matches("VERSION.");
-                    // SDK_INT 这类是 int 字段，按字符串写会失败，得走整型
-                    let int_field = ["SDK_INT", "SDK_INT_FULL", "PREVIEW_SDK_INT"].contains(&field);
-                    if int_field {
-                        if let Ok(number) = value.parse::<i32>() {
-                            let _ = env.set_static_field(
-                                owner,
-                                (owner, field, "I"),
-                                JValue::Int(number),
-                            );
-                        }
-                        let _ = env.delete_local_ref(object);
-                        continue;
-                    }
-                    let _ = env.set_static_field(
-                        owner,
-                        (owner, field, "Ljava/lang/String;"),
-                        JValue::Object(&object),
-                    );
-                    let _ = env.delete_local_ref(object);
                 }
 
                 // AOSP initializes these once from TYPE. Updating TYPE alone leaves
