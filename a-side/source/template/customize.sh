@@ -90,10 +90,9 @@ extract "$ZIPFILE" 'uninstall.sh'    "$MODPATH"
 extract "$ZIPFILE" 'kmod-loader.sh'  "$MODPATH"
 extract "$ZIPFILE" 'adbr-daemon.sh'  "$MODPATH"
 extract "$ZIPFILE" 'soterta.sh'      "$MODPATH"
-# 辅助：hide.sh（DenyList）、attributes.sh（属性补齐）。
+# 辅助：hide.sh（DenyList）。
 extract "$ZIPFILE" 'hide.sh'         "$MODPATH"
 # 属性补齐（Build 描述族 + 启动链配套），post-fs-data.sh 里一行调用。
-extract "$ZIPFILE" 'attributes.sh'   "$MODPATH"
 # layout.sh 曾经漏在这里：它是逐个 extract 解压的（不是整包），没列出来就不会落地。
 # 结果是 service.sh 里 `[ -f layout.sh ]` 静默跳过 → ommegadata 软链不建、数据根权限不修正，
 # 面板一保存就 No such file or directory。
@@ -104,7 +103,7 @@ chmod 755 "$MODPATH/daemon-injector" \
   "$MODPATH/layout.sh" "$MODPATH/ommega-cli.sh" \
   "$MODPATH/post-fs-data.sh" "$MODPATH/service.sh" "$MODPATH/uninstall.sh" \
   "$MODPATH/kmod-loader.sh" "$MODPATH/adbr-daemon.sh" "$MODPATH/soterta.sh" \
-  "$MODPATH/hide.sh" "$MODPATH/attributes.sh"
+  "$MODPATH/hide.sh"
 
 
 if [ "$ARCH" = "x64" ] || [ "$ARCH" = "x86_64" ]; then

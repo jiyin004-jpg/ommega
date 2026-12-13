@@ -25,6 +25,7 @@ use crate::{
 };
 
 pub mod att_mgr;
+pub mod boot_props;
 pub mod config;
 pub mod consts;
 pub mod daemon;

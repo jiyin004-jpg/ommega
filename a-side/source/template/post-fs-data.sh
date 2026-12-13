@@ -139,8 +139,7 @@ resetprop ro.debuggable 0
 resetprop sys.oem_unlock_allowed ""
 resetprop ro.secureboot.devicelock 1
 
-# 属性补齐在 attributes.sh 里；日志进 daemon.log。
-[ -f "$MODDIR/attributes.sh" ] && sh "$MODDIR/attributes.sh" >/dev/null 2>&1
+# 属性补齐由守护进程启动时做一次（boot_props::apply_once），这里不再拉起脚本。
 
 # 厂商 ROM 的锁状态 / 机型指纹属性。
 #

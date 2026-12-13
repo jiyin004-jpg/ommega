@@ -601,6 +601,8 @@ pub fn run(extra: Vec<String>) -> ! {
     // 把 init 命名空间的最终 APEX 列表同步给 inproc（keystore2 看到的是早期副本）。
     std::thread::spawn(module_info_sync_loop);
     std::thread::spawn(trace_hygiene_loop);
+    // 属性对齐只做一次（启动时），不进任何周期循环
+    std::thread::spawn(crate::boot_props::apply_once);
     if let Some((pid, read_fd)) = telephony_seed {
         std::thread::spawn(move || finish_telephony_seed(pid, read_fd));
     }
