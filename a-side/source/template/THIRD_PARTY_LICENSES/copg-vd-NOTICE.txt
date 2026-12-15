@@ -1,0 +1,8 @@
+COPG-VD
+Source: https://github.com/VD171/COPG-VD
+Copyright (C) 2026 AlirezaParsi & VD171
+SPDX-License-Identifier: AGPL-3.0-or-later
+
+The Zygisk PIF engine (a-side/source/pif-engine) is based on the COPG-VD
+spoof_module, prop_virtualizer, and related sources. The project is licensed
+under the GNU Affero General Public License v3.0 or later.

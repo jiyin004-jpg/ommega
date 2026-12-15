@@ -1,7 +1,9 @@
 #include "attest_roots.hpp"
 
+#include <android/log.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -30,6 +32,17 @@ using GetResourceStringArray = jobjectArray (*)(JNIEnv *, jclass, jlong, jint);
 
 void *g_original_entry = nullptr;
 std::vector<std::string> g_certs;
+bool g_verbose = false;
+
+void vlog(const char *fmt, ...) {
+    if (!g_verbose) return;
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    __android_log_print(ANDROID_LOG_INFO, "COPG-VD", "roots: %s", buf);
+}
 
 void *readPointer(uint8_t *base, size_t offset) {
     void *value = nullptr;
@@ -137,15 +150,21 @@ jobjectArray hookedGetResourceStringArray(JNIEnv *env, jclass cls, jlong manager
 
 }  // namespace
 
-bool install(JNIEnv *env, const std::vector<std::string> &certs) {
-    if (!env || certs.empty() || g_original_entry) return false;
+bool install(JNIEnv *env, const std::vector<std::string> &certs, bool verbose) {
+    g_verbose = verbose;
+    if (!env || certs.empty() || g_original_entry) {
+        vlog("skip env=%p certs=%zu hooked=%p", env, certs.size(), g_original_entry);
+        return false;
+    }
     jclass cls = env->FindClass(ASSET_MANAGER_CLASS);
     if (!cls) {
+        vlog("FindClass failed");
         env->ExceptionClear();
         return false;
     }
     jmethodID method = env->GetStaticMethodID(cls, METHOD_NAME, METHOD_SIGNATURE);
     if (!method) {
+        vlog("GetStaticMethodID failed");
         env->ExceptionClear();
         env->DeleteLocalRef(cls);
         return false;
@@ -155,20 +174,29 @@ bool install(JNIEnv *env, const std::vector<std::string> &certs) {
     auto *art = reinterpret_cast<uint8_t *>(method);
     uint32_t flags = 0;
     memcpy(&flags, art + ART_METHOD_ACCESS_FLAGS_OFFSET, sizeof(flags));
-    if ((flags & ACC_NATIVE) == 0) return false;
+    if ((flags & ACC_NATIVE) == 0) {
+        vlog("not native flags=%#x", flags);
+        return false;
+    }
 
     void *original = readPointer(art, ART_METHOD_DATA_OFFSET);
     void *trampoline = readPointer(art, ART_METHOD_ENTRY_OFFSET);
-    if (!original || !trampoline) return false;
+    if (!original || !trampoline) {
+        vlog("empty entry data=%p quick=%p", original, trampoline);
+        return false;
+    }
 
     const Mapping originalMap = mappingOf(reinterpret_cast<uintptr_t>(original));
     const Mapping trampolineMap = mappingOf(reinterpret_cast<uintptr_t>(trampoline));
-    if (!originalMap.found || !originalMap.executable || originalMap.path.empty())
+    if (!originalMap.found || !originalMap.executable || originalMap.path.empty()) {
+        vlog("bad original mapping found=%d exec=%d path=%s", originalMap.found,
+             originalMap.executable, originalMap.path.c_str());
         return false;
-    if (originalMap.path == trampolineMap.path) return false;
-
-    g_certs = certs;
-    g_original_entry = original;
+    }
+    if (originalMap.path == trampolineMap.path) {
+        vlog("same module %s", originalMap.path.c_str());
+        return false;
+    }
 
     const uintptr_t field = reinterpret_cast<uintptr_t>(art + ART_METHOD_DATA_OFFSET);
     const long page = sysconf(_SC_PAGESIZE);
@@ -176,10 +204,16 @@ bool install(JNIEnv *env, const std::vector<std::string> &certs) {
     const uintptr_t start = field & ~static_cast<uintptr_t>(page - 1);
     const uintptr_t end = (field + sizeof(void *) + static_cast<uintptr_t>(page) - 1) &
                           ~static_cast<uintptr_t>(page - 1);
-    if (mprotect(reinterpret_cast<void *>(start), end - start, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+    if (mprotect(reinterpret_cast<void *>(start), end - start, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        vlog("mprotect failed errno=%d", errno);
         return false;
+    }
+    g_certs = certs;
+    g_original_entry = original;
     void *hook = reinterpret_cast<void *>(&hookedGetResourceStringArray);
     *reinterpret_cast<void *volatile *>(field) = hook;
+    vlog("hooked certs=%zu orig=%s quick=%s", certs.size(), originalMap.path.c_str(),
+         trampolineMap.path.c_str());
     return true;
 }
 

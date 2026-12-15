@@ -958,13 +958,34 @@ private:
             setInt(versionClass, build_version_device_initial_sdk_intField, spoof_info.version_device_initial_sdk_int);
         }
 
+        if (g_verbose && !restrict_global) {
+            auto readStr = [this](jclass cls, jfieldID field) -> std::string {
+                if (!field) return std::string();
+                auto s = static_cast<jstring>(env->GetStaticObjectField(cls, field));
+                if (!s) return std::string();
+                const char* chars = env->GetStringUTFChars(s, nullptr);
+                std::string out = chars ? chars : "";
+                if (chars) env->ReleaseStringUTFChars(s, chars);
+                env->DeleteLocalRef(s);
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                return out;
+            };
+            const std::string model = readStr(buildClass, build_modelField);
+            const std::string brand = readStr(buildClass, build_brandField);
+            const std::string fp = readStr(buildClass, build_fingerprintField);
+            const std::string patch = readStr(versionClass, build_version_security_patchField);
+            LOGV("spoof readback: model=%s brand=%s patch=%s fp=%s",
+                 model.c_str(), brand.c_str(), patch.c_str(), fp.c_str());
+        }
         env->DeleteLocalRef(buildClass);
         if (versionClass) env->DeleteLocalRef(versionClass);
     }
 
     void installPropHook() {
-        if (scope_cfg.motor_prop_hook && scope_cfg.prop_method == "mmap")
-            copgvd::propvirt::install(cfg_effective);
+        if (scope_cfg.motor_prop_hook && scope_cfg.prop_method == "mmap") {
+            const bool ok = copgvd::propvirt::install(cfg_effective);
+            LOGV("prop hook install: ok=%d", ok ? 1 : 0);
+        }
     }
 
     void installDrmHook() {
@@ -1065,10 +1086,13 @@ public:
                     if (nl == payload.size()) break;
                     start = nl + 1;
                 }
-                if (!certs.empty() && ommega_roots::install(env, certs)) {
+                LOGV("roots target: proc=%s certs=%zu", proc.c_str(), certs.size());
+                if (!certs.empty() && ommega_roots::install(env, certs, g_verbose)) {
                     roots_hook_installed = true;
                     keep_resident = true;
                 }
+            } else {
+                LOGV("roots target: proc=%s certs unavailable", proc.c_str());
             }
         }
         if (!inMain && !inDrm && !roots_hook_installed) {
