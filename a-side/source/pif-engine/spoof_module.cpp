@@ -537,8 +537,11 @@ static bool inScope(const ScopeConfig& sc, const std::string& proc) {
         if (sc.playstore.empty())
             return proc == "com.google.android.gms" ||
                    proc == "com.google.android.gms.unstable" ||
+                   proc == "com.google.android.gms.persistent" ||
                    proc == "com.android.vending";
-        for (const auto& e : sc.playstore) if (procMatches(e, proc)) return true;
+        for (const auto& e : sc.playstore) {
+            if (procMatches(e, proc) || proc.rfind(e + ".", 0) == 0) return true;
+        }
         return false;
     }
     return true;

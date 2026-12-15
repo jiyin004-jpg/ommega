@@ -293,10 +293,15 @@ impl PifProfile {
             &[
                 "com.google.android.gms",
                 "com.google.android.gms.unstable",
+                "com.google.android.gms.persistent",
                 "com.android.vending",
             ]
         } else {
-            &["com.google.android.gms", "com.google.android.gms.unstable"]
+            &[
+                "com.google.android.gms",
+                "com.google.android.gms.unstable",
+                "com.google.android.gms.persistent",
+            ]
         };
         let mut device = serde_json::Map::new();
         device.insert("BRAND".to_string(), serde_json::json!(self.brand));
@@ -980,6 +985,7 @@ mod tests {
             serde_json::json!([
                 "com.google.android.gms",
                 "com.google.android.gms.unstable",
+                "com.google.android.gms.persistent",
                 "com.android.vending"
             ])
         );
@@ -1000,7 +1006,11 @@ mod tests {
         assert_eq!(engine["COPG-VD"]["SECURITY_PATCH"], "2026-08-01");
         assert_eq!(
             engine["scope_playstore_targets"],
-            serde_json::json!(["com.google.android.gms", "com.google.android.gms.unstable"])
+            serde_json::json!([
+                "com.google.android.gms",
+                "com.google.android.gms.unstable",
+                "com.google.android.gms.persistent"
+            ])
         );
     }
 

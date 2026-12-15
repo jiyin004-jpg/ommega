@@ -1043,3 +1043,4 @@ ro.boot.veritymode=enforcing
 ro.boot.veritymode.managed=yes
 ro.secureboot.lockstate=locked
 sys.oem_unlock_allowed=
+ro.soc.model=SM8750
