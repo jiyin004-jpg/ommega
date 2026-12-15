@@ -101,6 +101,32 @@ struct Target {
     std::string value;
 };
 
+static bool isTrustStateProperty(const std::string& name) {
+    static const char* const names[] = {
+        "ro.boot.verifiedbootstate",
+        "ro.boot.flash.locked",
+        "ro.boot.vbmeta.device_state",
+        "ro.boot.veritymode",
+        "ro.boot.veritymode.managed",
+    };
+    for (const char* n : names) {
+        if (name == n) return true;
+    }
+    return false;
+}
+
+static bool isIdentityProperty(const std::string& name) {
+    if (isTrustStateProperty(name)) return false;
+    if (name == "ro.serialno" || name == "ro.hardware" || name == "ro.board.platform") return true;
+    static const char* const prefixes[] = {
+        "ro.boot.", "ro.soc.", "ro.product.", "ro.build.",
+    };
+    for (const char* prefix : prefixes) {
+        if (name.rfind(prefix, 0) == 0) return true;
+    }
+    return false;
+}
+
 static bool shouldInjectProp(const std::string& name) {
     if (name.rfind("ro.build.", 0) == 0 || name.rfind("ro.product.", 0) == 0 ||
         name.rfind("ro.vendor.build.", 0) == 0 || name.rfind("ro.odm.build.", 0) == 0 ||
@@ -125,6 +151,7 @@ static bool validKeyChar(unsigned char c) {
 // 直接读属性文件取当前值，避免 __system_property_foreach 把进程里所有属性区都映射出来。
 static void scanPropertyArea(const std::vector<unsigned char>& buf,
                              const std::set<std::string>& wanted,
+                             bool collect_identity,
                              std::map<std::string, std::string>& out) {
     const size_t n = buf.size();
     size_t p = 0;
@@ -137,7 +164,9 @@ static void scanPropertyArea(const std::vector<unsigned char>& buf,
         while (q < n && q - p <= 92 && validKeyChar(buf[q])) q++;
         if (q < n && buf[q] == 0 && q - p >= 2) {
             std::string name(reinterpret_cast<const char*>(buf.data() + p), q - p);
-            if (wanted.find(name) != wanted.end() && p >= 93) {
+            const bool taken = wanted.find(name) != wanted.end() ||
+                               (collect_identity && isIdentityProperty(name));
+            if (taken && p >= 93) {
                 const size_t len = buf[p - 93];
                 if (len <= 91) {
                     const size_t vstart = p - 92;
@@ -257,6 +286,22 @@ static std::string resolvePropertyContext(const std::string& name,
     return best ? *best : std::string();
 }
 
+static bool contextMayHoldIdentity(const std::string& ctx,
+                                   const std::vector<PropertyContextRule>& rules) {
+    static const char* const identity_prefixes[] = {
+        "ro.boot.", "ro.soc.", "ro.product.", "ro.build.",
+        "ro.serialno", "ro.hardware", "ro.board.platform",
+    };
+    for (const auto& rule : rules) {
+        if (rule.context != ctx) continue;
+        for (const char* idp : identity_prefixes) {
+            const std::string id(idp);
+            if (rule.prefix.rfind(id, 0) == 0 || id.rfind(rule.prefix, 0) == 0) return true;
+        }
+    }
+    return false;
+}
+
 // 没有 property_contexts 可读时的兜底：从已映射路径和 context 文件里收集全部属性区。
 static void collectAreaPathsFallback(std::set<std::string>& paths) {
     if (FILE* f = fopen("/proc/self/maps", "r")) {
@@ -337,37 +382,56 @@ bool install(const std::map<std::string, std::string>& values,
             const std::string ctx = resolvePropertyContext(name, rules);
             if (!ctx.empty()) by_context[ctx].insert(name);
         }
+        for (const auto& rule : rules) {
+            if (contextMayHoldIdentity(rule.context, rules)) {
+                by_context[rule.context];  // 确保身份属性所在上下文也被扫描
+            }
+        }
         for (const auto& kv : by_context) {
             const std::string path = "/dev/__properties__/" + kv.first;
             if (!readWholeFile(path.c_str(), buf)) continue;
-            scanPropertyArea(buf, kv.second, current);
+            const bool collect_identity = contextMayHoldIdentity(kv.first, rules);
+            scanPropertyArea(buf, kv.second, collect_identity, current);
         }
     } else {
         std::set<std::string> area_paths;
         collectAreaPathsFallback(area_paths);
         for (const auto& path : area_paths) {
             if (!readWholeFile(path.c_str(), buf)) continue;
-            scanPropertyArea(buf, wanted, current);
+            scanPropertyArea(buf, wanted, true, current);
         }
     }
 
+    std::set<std::string> candidates = wanted;
+    for (const auto& kv : current) {
+        if (isIdentityProperty(kv.first)) candidates.insert(kv.first);
+    }
+
     std::vector<Target> targets;
-    for (const auto& name : wanted) {
+    for (const auto& name : candidates) {
+        const bool identity = isIdentityProperty(name);
         std::string desired;
+        bool has_desired = false;
         auto bit = build_prop->find(name);
-        if (bit != build_prop->end()) {
-            if (bit->second.empty()) continue;
+        if (bit != build_prop->end() && shouldInjectProp(name)) {
             desired = bit->second;
+            has_desired = true;
         } else {
             Override ov = overrideFor(name.c_str(), values);
-            if (!ov.matched || ov.value.empty()) continue;
-            desired = std::move(ov.value);
+            if (ov.matched && !ov.value.empty()) {
+                desired = std::move(ov.value);
+                has_desired = true;
+            } else if (identity && !isTrustStateProperty(name)) {
+                desired.clear();
+                has_desired = true;
+            }
         }
+        if (!has_desired) continue;
         auto cit = current.find(name);
         if (cit == current.end()) continue;
         if (cit->second == desired) continue;
         // 原生为空、模板有默认值的非身份属性不主动补写，避免和运行时状态分叉。
-        if (cit->second.empty() && !desired.empty()) continue;
+        if (!identity && cit->second.empty() && !desired.empty()) continue;
         if (desired.size() >= kValueMax) continue;
         const prop_info* pi = __system_property_find(name.c_str());
         if (!pi) continue;

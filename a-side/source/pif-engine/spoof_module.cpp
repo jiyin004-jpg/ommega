@@ -904,6 +904,35 @@ private:
             if (env->ExceptionCheck()) env->ExceptionClear();
         };
 
+        auto setFixedStr = [this](jclass cls, jfieldID field, const std::string& value) {
+            if (restrict_global || !field) return;
+            jstring js = env->NewStringUTF(value.c_str());
+            if (!js || env->ExceptionCheck()) {
+                env->ExceptionClear();
+                return;
+            }
+            env->SetStaticObjectField(cls, field, js);
+            env->DeleteLocalRef(js);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        };
+        auto applyTemplateStr = [&](jclass cls, jfieldID field, const char* key,
+                                    const char* prop_key) {
+            if (!field) return;
+            if (restrict_global && !isGlobalField(key)) return;
+            if (del.count(key)) {
+                env->SetStaticObjectField(cls, field, nullptr);
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                return;
+            }
+            std::string value;
+            auto it = device.find(key);
+            if (it != device.end()) value = it->second;
+            else if (prop_key) {
+                auto pit = build_prop_values.find(prop_key);
+                if (pit != build_prop_values.end()) value = pit->second;
+            }
+            setFixedStr(cls, field, value);
+        };
         auto setInt = [this](jclass thisClass, jfieldID field, int value) {
             if (restrict_global) return;
             if (!field || value == 0) return;
@@ -955,16 +984,18 @@ private:
         applyStr(buildClass, getField(buildClass, "MANUFACTURER_FOR_ATTESTATION", "Ljava/lang/String;"), "MANUFACTURER");
         applyStr(buildClass, getField(buildClass, "MODEL_FOR_ATTESTATION", "Ljava/lang/String;"), "MODEL");
         applyStr(buildClass, build_boardField, "BOARD");
-        applyStr(buildClass, build_bootloaderField, "BOOTLOADER");
-        applyStr(buildClass, build_hardwareField, "HARDWARE");
+        applyTemplateStr(buildClass, build_bootloaderField, "BOOTLOADER", "ro.bootloader");
+        applyTemplateStr(buildClass, build_hardwareField, "HARDWARE", "ro.hardware");
         applyStr(buildClass, build_idField, "ID");
         applyStr(buildClass, build_displayField, "DISPLAY");
         applyStr(buildClass, build_hostField, "HOST");
-        applyStr(buildClass, build_odm_skuField, "ODM_SKU");
-        applyStr(buildClass, build_skuField, "SKU");
+        applyTemplateStr(buildClass, build_odm_skuField, "ODM_SKU", "ro.boot.product.hardware.sku");
+        applyTemplateStr(buildClass, build_skuField, "SKU", "ro.boot.hardware.sku");
         applyStr(buildClass, build_userField, "USER");
-        applyStr(buildClass, getField(buildClass, "SOC_MANUFACTURER", "Ljava/lang/String;"), "SOC_MANUFACTURER");
-        applyStr(buildClass, getField(buildClass, "SOC_MODEL", "Ljava/lang/String;"), "SOC_MODEL");
+        applyTemplateStr(buildClass, getField(buildClass, "SOC_MANUFACTURER", "Ljava/lang/String;"),
+                         "SOC_MANUFACTURER", "ro.soc.manufacturer");
+        applyTemplateStr(buildClass, getField(buildClass, "SOC_MODEL", "Ljava/lang/String;"),
+                         "SOC_MODEL", "ro.soc.model");
         setLong(buildClass, build_timeField, spoof_info.time);
         setStr(buildClass, build_tagsField, "release-keys");
         setStr(buildClass, build_typeField, "user");
