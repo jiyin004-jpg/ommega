@@ -128,16 +128,9 @@ static bool isIdentityProperty(const std::string& name) {
 }
 
 static bool shouldInjectProp(const std::string& name) {
-    if (name.rfind("ro.build.", 0) == 0 || name.rfind("ro.product.", 0) == 0 ||
-        name.rfind("ro.vendor.build.", 0) == 0 || name.rfind("ro.odm.build.", 0) == 0 ||
-        name.rfind("ro.system.build.", 0) == 0 ||
-        name.rfind("ro.system_ext.build.", 0) == 0 ||
-        name.rfind("ro.boot.", 0) == 0 || name.rfind("ro.soc.", 0) == 0 ||
-        name.rfind("ro.board.", 0) == 0 || name.rfind("ro.secure", 0) == 0) {
-        return true;
-    }
-    return name == "ro.hardware" || name == "ro.boot.hardware" ||
-           name == "ro.debuggable" || name == "ro.adb.secure";
+    // 目标机型的 build.prop 里所有 ro.* 都要覆盖，包含 ro.hardware.*、ro.vendor.*
+    // 等硬件/厂商特征；漏掉它们会透出本机硬件信息。
+    return name.rfind("ro.", 0) == 0;
 }
 
 static bool validKeyStart(unsigned char c) {
