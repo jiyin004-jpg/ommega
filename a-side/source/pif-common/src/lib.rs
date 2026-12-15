@@ -47,6 +47,26 @@ pub struct PifProfile {
     /// 只影响 PIF 载荷注入的属性读，不动系统属性和证书。
     #[serde(default, skip_serializing_if = "is_disabled")]
     pub patch_day01: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_int: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_full: Option<String>,
 }
 
 fn enabled_by_default() -> bool {
@@ -68,6 +88,16 @@ struct SourceProfile {
     model: String,
     security_patch: String,
     device_initial_sdk_int: Option<i32>,
+    board: Option<String>,
+    hardware: Option<String>,
+    display_id: Option<String>,
+    host: Option<String>,
+    user: Option<String>,
+    build_time: Option<String>,
+    android_version: Option<String>,
+    codename: Option<String>,
+    sdk_int: Option<String>,
+    sdk_full: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -129,6 +159,16 @@ impl PifProfile {
             // 面板拉一份新 profile 时三个开关默认全开（含 Play 商店）。
             spoof_vending_build: true,
             patch_day01: false,
+            board: source.board,
+            hardware: source.hardware,
+            display_id: source.display_id,
+            host: source.host,
+            user: source.user,
+            build_time: source.build_time,
+            android_version: source.android_version,
+            codename: source.codename,
+            sdk_int: source.sdk_int,
+            sdk_full: source.sdk_full,
         };
         profile.validate()?;
         Ok(profile)
@@ -143,13 +183,33 @@ impl PifProfile {
                 || !self.spoof_build
                 || !self.spoof_props
                 || self.spoof_vending_build
-                || self.patch_day01)
+                || self.patch_day01
+                || self.board.is_some()
+                || self.hardware.is_some()
+                || self.display_id.is_some()
+                || self.host.is_some()
+                || self.user.is_some()
+                || self.build_time.is_some()
+                || self.android_version.is_some()
+                || self.codename.is_some()
+                || self.sdk_int.is_some()
+                || self.sdk_full.is_some())
         {
             return Err("extended PIF settings require profile version 2".to_string());
         }
         if self.device_initial_sdk_int.is_some_and(|sdk| sdk <= 0) {
             return Err("DEVICE_INITIAL_SDK_INT must be a positive 32-bit integer".to_string());
         }
+        validate_optional_component("BOARD", &self.board)?;
+        validate_optional_component("HARDWARE", &self.hardware)?;
+        validate_optional_component("DISPLAY", &self.display_id)?;
+        validate_optional_component("HOST", &self.host)?;
+        validate_optional_component("USER", &self.user)?;
+        validate_optional_digits("TIMESTAMP", &self.build_time)?;
+        validate_optional_component("ANDROID_VERSION", &self.android_version)?;
+        validate_optional_component("CODENAME", &self.codename)?;
+        validate_optional_digits("SDK_INT", &self.sdk_int)?;
+        validate_optional_sdk_full(&self.sdk_full)?;
         validate_display_value("model", &self.model)?;
         validate_product(&self.product)?;
         validate_display_value("manufacturer", &self.manufacturer)?;
@@ -220,22 +280,53 @@ impl PifProfile {
         } else {
             &["com.google.android.gms", "com.google.android.gms.unstable"]
         };
+        let mut device = serde_json::Map::new();
+        device.insert("BRAND".to_string(), serde_json::json!(self.brand));
+        device.insert("DEVICE".to_string(), serde_json::json!(self.device));
+        device.insert(
+            "MANUFACTURER".to_string(),
+            serde_json::json!(self.manufacturer),
+        );
+        device.insert("MODEL".to_string(), serde_json::json!(self.model));
+        device.insert(
+            "FINGERPRINT".to_string(),
+            serde_json::json!(self.fingerprint),
+        );
+        device.insert("PRODUCT".to_string(), serde_json::json!(self.product));
+        device.insert("ID".to_string(), serde_json::json!(self.id));
+        device.insert(
+            "INCREMENTAL".to_string(),
+            serde_json::json!(self.incremental),
+        );
+        device.insert("SECURITY_PATCH".to_string(), serde_json::json!(patch));
+        device.insert(
+            "FIRST_API_LEVEL".to_string(),
+            serde_json::json!(self.initial_sdk_int().to_string()),
+        );
+        device.insert(
+            "ANDROID_VERSION".to_string(),
+            serde_json::json!(self.android_version.as_deref().unwrap_or(&self.release)),
+        );
+        let optional = [
+            ("BOARD", &self.board),
+            ("HARDWARE", &self.hardware),
+            ("DISPLAY", &self.display_id),
+            ("HOST", &self.host),
+            ("USER", &self.user),
+            ("TIMESTAMP", &self.build_time),
+            ("CODENAME", &self.codename),
+            ("SDK_INT", &self.sdk_int),
+            ("SDK_FULL", &self.sdk_full),
+        ];
+        for (key, value) in optional {
+            if let Some(value) = value {
+                device.insert(key.to_string(), serde_json::json!(value));
+            }
+        }
         let config = serde_json::json!({
             "scope_mode": "playstore",
             "scope_playstore_targets": targets,
-            "COPG-VD": {
-                "BRAND": self.brand,
-                "DEVICE": self.device,
-                "MANUFACTURER": self.manufacturer,
-                "MODEL": self.model,
-                "FINGERPRINT": self.fingerprint,
-                "PRODUCT": self.product,
-                "ID": self.id,
-                "INCREMENTAL": self.incremental,
-                "SECURITY_PATCH": patch,
-                "FIRST_API_LEVEL": self.initial_sdk_int().to_string(),
-                "ANDROID_VERSION": self.release,
-            },
+            "COPG-VD": device,
             "motor_jni": self.spoof_build,
             "motor_prop_hook": self.spoof_props,
             "prop_method": if self.spoof_props { "mmap" } else { "off" },
@@ -354,6 +445,16 @@ fn parse_source_profile(contents: &[u8]) -> Result<SourceProfile, String> {
     let mut model = None;
     let mut security_patch = None;
     let mut device_initial_sdk_int = None;
+    let mut board = None;
+    let mut hardware = None;
+    let mut display_id = None;
+    let mut host = None;
+    let mut user = None;
+    let mut build_time = None;
+    let mut android_version = None;
+    let mut codename = None;
+    let mut sdk_int = None;
+    let mut sdk_full = None;
     let normalized = text.replace("\r\n", "\n");
     if normalized.contains('\r') {
         return Err("PIF source profile contains an invalid line ending".to_string());
@@ -375,6 +476,16 @@ fn parse_source_profile(contents: &[u8]) -> Result<SourceProfile, String> {
             "MODEL" => &mut model,
             "SECURITY_PATCH" => &mut security_patch,
             "DEVICE_INITIAL_SDK_INT" => &mut device_initial_sdk_int,
+            "BOARD" => &mut board,
+            "HARDWARE" => &mut hardware,
+            "DISPLAY" => &mut display_id,
+            "HOST" => &mut host,
+            "USER" => &mut user,
+            "TIMESTAMP" => &mut build_time,
+            "ANDROID_VERSION" => &mut android_version,
+            "CODENAME" => &mut codename,
+            "SDK_INT" => &mut sdk_int,
+            "SDK_FULL" => &mut sdk_full,
             _ => return Err(format!("PIF source profile contains unknown key {key}")),
         };
         if slot.replace(value.to_string()).is_some() {
@@ -402,7 +513,27 @@ fn parse_source_profile(contents: &[u8]) -> Result<SourceProfile, String> {
         security_patch: security_patch
             .ok_or_else(|| "PIF source profile lacks SECURITY_PATCH".to_string())?,
         device_initial_sdk_int,
+        board,
+        hardware,
+        display_id,
+        host,
+        user,
+        build_time,
+        android_version,
+        codename,
+        sdk_int,
+        sdk_full,
     };
+    validate_optional_component("BOARD", &source.board)?;
+    validate_optional_component("HARDWARE", &source.hardware)?;
+    validate_optional_component("DISPLAY", &source.display_id)?;
+    validate_optional_component("HOST", &source.host)?;
+    validate_optional_component("USER", &source.user)?;
+    validate_optional_digits("TIMESTAMP", &source.build_time)?;
+    validate_optional_component("ANDROID_VERSION", &source.android_version)?;
+    validate_optional_component("CODENAME", &source.codename)?;
+    validate_optional_digits("SDK_INT", &source.sdk_int)?;
+    validate_optional_sdk_full(&source.sdk_full)?;
     validate_display_value("MANUFACTURER", &source.manufacturer)?;
     validate_display_value("MODEL", &source.model)?;
     Ok(source)
@@ -463,6 +594,42 @@ fn validate_display_value(name: &str, value: &str) -> Result<(), String> {
             || matches!(byte, b' ' | b'_' | b'.' | b'-' | b'+' | b'(' | b')')
     }) {
         return Err(format!("{name} contains an unsupported character"));
+    }
+    Ok(())
+}
+
+fn validate_optional_component(name: &str, value: &Option<String>) -> Result<(), String> {
+    if let Some(value) = value {
+        validate_component(name, value)?;
+    }
+    Ok(())
+}
+
+fn validate_optional_digits(name: &str, value: &Option<String>) -> Result<(), String> {
+    if let Some(value) = value {
+        validate_length_and_ascii(name, value)?;
+        if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(format!("{name} must be an unsigned integer"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_optional_sdk_full(value: &Option<String>) -> Result<(), String> {
+    if let Some(value) = value {
+        validate_length_and_ascii("SDK_FULL", value)?;
+        let mut parts = value.split('.');
+        let major = parts.next().unwrap_or_default();
+        let minor = parts.next();
+        if parts.next().is_some()
+            || major.is_empty()
+            || !major.bytes().all(|byte| byte.is_ascii_digit())
+            || minor.is_some_and(|minor| {
+                minor.is_empty() || !minor.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        {
+            return Err("SDK_FULL must look like 37 or 37.2".to_string());
+        }
     }
     Ok(())
 }
@@ -636,6 +803,55 @@ mod tests {
                     profile
                 );
             }
+        }
+    }
+
+    #[test]
+    fn source_profile_carries_extended_build_fields() {
+        let source = format!(
+            "{PROP}BOARD=oriole\nHARDWARE=oriole\nDISPLAY=ZP11.260717.006\nHOST=e4df75f83a59\nUSER=android-build\nTIMESTAMP=1793211232\nANDROID_VERSION=17\nCODENAME=CANARY\nSDK_INT=37\nSDK_FULL=37.2\n"
+        );
+        let profile = PifProfile::from_source(&selected(), source.as_bytes()).unwrap();
+        assert_eq!(profile.board.as_deref(), Some("oriole"));
+        assert_eq!(profile.hardware.as_deref(), Some("oriole"));
+        assert_eq!(profile.display_id.as_deref(), Some("ZP11.260717.006"));
+        assert_eq!(profile.host.as_deref(), Some("e4df75f83a59"));
+        assert_eq!(profile.user.as_deref(), Some("android-build"));
+        assert_eq!(profile.build_time.as_deref(), Some("1793211232"));
+        assert_eq!(profile.android_version.as_deref(), Some("17"));
+        assert_eq!(profile.codename.as_deref(), Some("CANARY"));
+        assert_eq!(profile.sdk_int.as_deref(), Some("37"));
+        assert_eq!(profile.sdk_full.as_deref(), Some("37.2"));
+        let json = profile.to_canonical_json().unwrap();
+        assert_eq!(PifProfile::from_json(json.as_bytes()).unwrap(), profile);
+        let engine: serde_json::Value =
+            serde_json::from_str(&profile.engine_config_json().unwrap()).unwrap();
+        assert_eq!(engine["COPG-VD"]["BOARD"], "oriole");
+        assert_eq!(engine["COPG-VD"]["HARDWARE"], "oriole");
+        assert_eq!(engine["COPG-VD"]["DISPLAY"], "ZP11.260717.006");
+        assert_eq!(engine["COPG-VD"]["HOST"], "e4df75f83a59");
+        assert_eq!(engine["COPG-VD"]["USER"], "android-build");
+        assert_eq!(engine["COPG-VD"]["TIMESTAMP"], "1793211232");
+        assert_eq!(engine["COPG-VD"]["ANDROID_VERSION"], "17");
+        assert_eq!(engine["COPG-VD"]["CODENAME"], "CANARY");
+        assert_eq!(engine["COPG-VD"]["SDK_INT"], "37");
+        assert_eq!(engine["COPG-VD"]["SDK_FULL"], "37.2");
+    }
+
+    #[test]
+    fn source_profile_rejects_malformed_extended_fields() {
+        for extra in [
+            "SDK_INT=abc\n",
+            "SDK_FULL=37.2.1\n",
+            "SDK_FULL=37.\n",
+            "TIMESTAMP=-1\n",
+            "BOARD=bad value\n",
+        ] {
+            let source = format!("{PROP}{extra}");
+            assert!(
+                PifProfile::from_source(&selected(), source.as_bytes()).is_err(),
+                "{extra}"
+            );
         }
     }
 
