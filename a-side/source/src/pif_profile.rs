@@ -8,10 +8,9 @@
 //! - 只用 `O_NOFOLLOW` 打开，只认普通文件；
 //! - 属主必须是 keystore，组/其他人不可写；
 //! - 大小不超过上限；
-//! - JSON 必须和规范化输出逐字节一致（和 Zygisk 载荷的判据对齐），
-//!   手工编辑过的非 canonical 文件在两边都会被拒。
+//! - JSON 必须和规范化输出逐字节一致，手工编辑过的非 canonical 文件会被拒。
 //!
-//! 跨进程的 Zygisk 载荷（`pif-spoof` crate）抄的是同一套判据，改这里时要一起看。
+//! 引擎读的 `pif_engine.json` 由面板按同一份 profile 生成，不需要自己再校验。
 
 use std::{
     fs,

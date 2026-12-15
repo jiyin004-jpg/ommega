@@ -2,8 +2,9 @@
 //!
 //! Downloads the device catalog and a single Pixel profile from the fixed
 //! PlayIntegrityFix feed, validates it, and stores the canonical JSON that the
-//! bundled Zygisk module reads from the companion process.  The module itself
-//! only spoofs properties inside the GMS unstable and Play Store processes.
+//! daemon/TA read, plus the engine config in COPG-VD field format that the
+//! bundled Zygisk module reads through its root companion.  The module's
+//! default scope is the Google apps (GMS and Play Store).
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -28,6 +29,8 @@ use crate::ommega_data;
 
 /// 面板写、TA 与 app 读的 profile（绝对路径见 `consts::PIF_PROFILE`）。
 const PROFILE_RELATIVE: &str = "pif_fingerprint.json";
+/// 内置 PIF 引擎（COPG-VD 格式）读的配置，root companion 直接从这份文件取值。
+const ENGINE_PROFILE_RELATIVE: &str = "pif_engine.json";
 /// 单个机型的源 profile 缓存：网络不通时退到上次下到的那份。
 const PROFILE_CACHE_PREFIX: &str = "pif_profile_cache_";
 /// 设备表与机型 profile 由我们自己服务器提供；config 里可用 `pif_base` 覆盖。
@@ -114,8 +117,38 @@ pub fn list_devices(refresh: bool) -> Result<String> {
 }
 
 pub fn fingerprint_state() -> Result<String> {
+    if let Err(error) = sync_engine_config_from_profile() {
+        log::warn!("PIF engine config sync failed: {error:#}");
+    }
     let loaded = crate::pif_profile::load()?;
     state_json(loaded.as_ref().map(|loaded| &loaded.profile))
+}
+
+/// 让引擎配置和当前 profile 对齐（升级后首次启动、文件被删时补回来）。
+pub fn sync_engine_config_from_profile() -> Result<()> {
+    let loaded = crate::pif_profile::load()?;
+    match loaded.as_ref().map(|loaded| &loaded.profile) {
+        Some(profile) => {
+            let contents = profile.engine_config_json().map_err(anyhow::Error::msg)?;
+            let path = engine_config_path();
+            let same = fs::read_to_string(&path)
+                .map(|text| text == contents)
+                .unwrap_or(false);
+            if same {
+                return Ok(());
+            }
+            let _lock = ommega_data::lock_data_operation(true)?;
+            persist_engine_config(&contents)?;
+        }
+        None => {
+            let path = engine_config_path();
+            if fs::symlink_metadata(&path).is_ok() {
+                let _lock = ommega_data::lock_data_operation(true)?;
+                remove_engine_config()?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn apply_fingerprint(
@@ -161,11 +194,16 @@ pub fn apply_fingerprint(
     profile.patch_day01 = patch_day01;
 
     let _lock = ommega_data::lock_data_operation(true)?;
+    let engine_contents = profile.engine_config_json().map_err(anyhow::Error::msg)?;
     // 已经是这份配置：不写盘、不杀 GMS/商店进程（重复点应用不该反复打断系统）
-    if load_profile(&profile_path())?.as_ref() == Some(&profile) {
+    let engine_same = fs::read_to_string(engine_config_path())
+        .map(|text| text == engine_contents)
+        .unwrap_or(false);
+    if load_profile(&profile_path())?.as_ref() == Some(&profile) && engine_same {
         return state_json(Some(&profile));
     }
     persist_profile(&profile)?;
+    persist_engine_config(&engine_contents)?;
     ommega_data::kill_package_processes(&TARGET_PACKAGES)
         .context("refresh processes after PIF update")?;
     state_json(Some(&profile))
@@ -174,6 +212,7 @@ pub fn apply_fingerprint(
 pub fn disable_fingerprint() -> Result<String> {
     let _lock = ommega_data::lock_data_operation(true)?;
     remove_profile()?;
+    remove_engine_config()?;
     ommega_data::kill_package_processes(&TARGET_PACKAGES)
         .context("refresh processes after PIF update")?;
     state_json(None)
@@ -181,6 +220,10 @@ pub fn disable_fingerprint() -> Result<String> {
 
 fn profile_path() -> std::path::PathBuf {
     ommega_data::data_path(PROFILE_RELATIVE)
+}
+
+fn engine_config_path() -> std::path::PathBuf {
+    ommega_data::data_path(ENGINE_PROFILE_RELATIVE)
 }
 
 fn download_catalog() -> Result<Vec<DeviceEntry>> {
@@ -382,6 +425,27 @@ fn persist_profile(profile: &PifProfile) -> Result<()> {
     Ok(())
 }
 
+fn persist_engine_config(contents: &str) -> Result<()> {
+    let path = engine_config_path();
+    validate_profile_target(&path)?;
+    atomic_replace_preserving_metadata(
+        &path,
+        contents.as_bytes(),
+        0o600,
+        KEYSTORE_UID,
+        KEYSTORE_GID,
+    )
+    .with_context(|| format!("atomically replace PIF engine config {}", path.display()))?;
+    validate_profile_target(&path)?;
+    enforce_profile_metadata(&path)?;
+    let saved = fs::read_to_string(&path)
+        .with_context(|| format!("read back PIF engine config {}", path.display()))?;
+    if saved != contents {
+        bail!("PIF engine config read-back does not match the requested profile");
+    }
+    Ok(())
+}
+
 fn validate_profile_target(path: &Path) -> Result<()> {
     let parent = path
         .parent()
@@ -407,34 +471,41 @@ fn enforce_profile_metadata(path: &Path) -> Result<()> {
         .read(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
         .open(path)
-        .with_context(|| format!("reopen PIF profile {}", path.display()))?;
+        .with_context(|| format!("reopen PIF state file {}", path.display()))?;
     if unsafe { libc::fchown(file.as_raw_fd(), KEYSTORE_UID, KEYSTORE_GID) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("set PIF profile owner");
+        return Err(std::io::Error::last_os_error()).context("set PIF state file owner");
     }
     if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("set PIF profile mode");
+        return Err(std::io::Error::last_os_error()).context("set PIF state file mode");
     }
-    file.sync_all().context("sync PIF profile metadata")?;
+    file.sync_all().context("sync PIF state file metadata")?;
     Ok(())
 }
 
-fn remove_profile() -> Result<()> {
-    let path = profile_path();
-    match fs::symlink_metadata(&path) {
+fn remove_state_file(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_file() => {
-            bail!("PIF profile path is not a regular file: {}", path.display())
+            bail!("PIF state path is not a regular file: {}", path.display())
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).context("inspect PIF profile before removal"),
+        Err(error) => return Err(error).context("inspect PIF state file before removal"),
     }
     let parent = path
         .parent()
-        .ok_or_else(|| anyhow!("PIF profile path has no parent"))?;
-    fs::remove_file(&path).with_context(|| format!("remove PIF profile {}", path.display()))?;
+        .ok_or_else(|| anyhow!("PIF state path has no parent"))?;
+    fs::remove_file(path).with_context(|| format!("remove PIF state file {}", path.display()))?;
     File::open(parent)
         .and_then(|directory| directory.sync_all())
         .context("sync PIF state directory after removal")
+}
+
+fn remove_profile() -> Result<()> {
+    remove_state_file(&profile_path())
+}
+
+fn remove_engine_config() -> Result<()> {
+    remove_state_file(&engine_config_path())
 }
 
 #[cfg(test)]

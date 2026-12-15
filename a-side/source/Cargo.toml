@@ -79,7 +79,6 @@ members = [
   "ommega-injector",
   "resetprop",
   "pif-common",
-  "pif-spoof",
   "vendor/rsbinder",
   "vendor/prop-rs",
   "vendor/prop-rs-android",

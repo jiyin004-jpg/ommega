@@ -2,8 +2,8 @@
 //!
 //! 只处理 `vendor.boot.*`、`warranty_bit`、`veritymode.managed` 这些 bootloader 状态位。
 //!
-//! PIF 那一类（Build 指纹族、ro.product.*）不写系统属性：它们在 zygisk 载荷里
-//! 按 profile 在目标进程内伪装（pif-spoof），系统属性保持真值，才不会出现
+//! PIF 那一类（Build 指纹族、ro.product.*）不写系统属性：它们在 zygisk 载荷
+//! 里按 profile 在目标进程内伪装（pif-engine），系统属性保持真值，才不会出现
 //! 「属性说 A、证书说 B」的自相矛盾，也不会让属性区被动态改写。
 //!
 //! 只改已经存在的属性，值一样就不写。由守护进程启动时调用一次，不参与周期循环。

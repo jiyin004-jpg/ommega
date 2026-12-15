@@ -1835,6 +1835,9 @@ fn refresh_patch_levels() {
         Err(error) => log(&format!("patch levels: cannot write state: {error}")),
     }
     apply_patch_props(&levels);
+    if let Err(error) = crate::pif_spoof::sync_engine_config_from_profile() {
+        log(&format!("PIF engine config sync failed: {error}"));
+    }
 }
 
 /// 把解析结果写进属性。boot 的多个变体连同编译日期一起写，检测器读哪个都一致。

@@ -203,28 +203,57 @@ impl PifProfile {
             .unwrap_or(DEFAULT_INITIAL_SDK_INT)
     }
 
-    pub fn build_fields(&self) -> [(&'static str, &'_ str, BuildClass); 12] {
-        [
-            ("MANUFACTURER", &self.manufacturer, BuildClass::Build),
-            ("MODEL", &self.model, BuildClass::Build),
-            ("FINGERPRINT", &self.fingerprint, BuildClass::Build),
-            ("BRAND", &self.brand, BuildClass::Build),
-            ("PRODUCT", &self.product, BuildClass::Build),
-            ("DEVICE", &self.device, BuildClass::Build),
-            ("RELEASE", &self.release, BuildClass::Version),
-            ("ID", &self.id, BuildClass::Build),
-            ("INCREMENTAL", &self.incremental, BuildClass::Version),
-            ("TYPE", &self.build_type, BuildClass::Build),
-            ("TAGS", &self.tags, BuildClass::Build),
-            ("SECURITY_PATCH", &self.security_patch, BuildClass::Version),
-        ]
+    /// 生成内置 PIF 引擎读的配置 JSON（COPG-VD 字段格式）。
+    pub fn engine_config_json(&self) -> Result<String, String> {
+        self.validate()?;
+        let patch = if self.patch_day01 {
+            first_of_month(&self.security_patch)
+        } else {
+            self.security_patch.clone()
+        };
+        let targets: &[&str] = if self.spoof_vending_build {
+            &[
+                "com.google.android.gms",
+                "com.google.android.gms.unstable",
+                "com.android.vending",
+            ]
+        } else {
+            &["com.google.android.gms", "com.google.android.gms.unstable"]
+        };
+        let config = serde_json::json!({
+            "scope_mode": "playstore",
+            "scope_playstore_targets": targets,
+            "COPG-VD": {
+                "BRAND": self.brand,
+                "DEVICE": self.device,
+                "MANUFACTURER": self.manufacturer,
+                "MODEL": self.model,
+                "FINGERPRINT": self.fingerprint,
+                "PRODUCT": self.product,
+                "ID": self.id,
+                "INCREMENTAL": self.incremental,
+                "SECURITY_PATCH": patch,
+                "FIRST_API_LEVEL": self.initial_sdk_int().to_string(),
+                "ANDROID_VERSION": self.release,
+            },
+            "motor_jni": self.spoof_build,
+            "motor_prop_hook": self.spoof_props,
+            "prop_method": if self.spoof_props { "mmap" } else { "off" },
+            "motor_drm": false,
+            "verbose_logs": false,
+            "COPG-VD-Settings": {
+                "autoupdate": false,
+                "resetprop": false,
+                "spoof_version": "force",
+            },
+        });
+        let text = serde_json::to_string(&config)
+            .map_err(|error| format!("failed to serialize PIF engine config: {error}"))?;
+        if text.len() > MAX_PROFILE_BYTES {
+            return Err("serialized PIF engine config exceeds the 4 KiB limit".to_string());
+        }
+        Ok(text)
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BuildClass {
-    Build,
-    Version,
 }
 
 pub fn parse_catalog(contents: &[u8]) -> Result<Vec<DeviceEntry>, String> {
@@ -539,7 +568,44 @@ mod tests {
         assert_eq!(profile.incremental, "16004061");
         assert_eq!(profile.build_type, "user");
         assert_eq!(profile.tags, "release-keys");
-        assert_eq!(profile.build_fields().len(), 12);
+        let engine: serde_json::Value =
+            serde_json::from_str(&profile.engine_config_json().unwrap()).unwrap();
+        assert_eq!(engine["scope_mode"], "playstore");
+        assert_eq!(engine["COPG-VD"]["BRAND"], "google");
+        assert_eq!(engine["COPG-VD"]["ANDROID_VERSION"], "CANARY");
+        assert_eq!(engine["COPG-VD"]["SECURITY_PATCH"], "2026-08-05");
+        assert_eq!(engine["COPG-VD"]["FIRST_API_LEVEL"], "32");
+        assert_eq!(engine["motor_jni"], true);
+        assert_eq!(engine["motor_prop_hook"], true);
+        assert_eq!(engine["prop_method"], "mmap");
+        assert_eq!(engine["COPG-VD-Settings"]["spoof_version"], "force");
+        assert_eq!(
+            engine["scope_playstore_targets"],
+            serde_json::json!([
+                "com.google.android.gms",
+                "com.google.android.gms.unstable",
+                "com.android.vending"
+            ])
+        );
+    }
+
+    #[test]
+    fn engine_config_maps_switches_and_patch_day() {
+        let mut profile = PifProfile::from_source(&selected(), PROP.as_bytes()).unwrap();
+        profile.spoof_build = false;
+        profile.spoof_props = false;
+        profile.spoof_vending_build = false;
+        profile.patch_day01 = true;
+        let engine: serde_json::Value =
+            serde_json::from_str(&profile.engine_config_json().unwrap()).unwrap();
+        assert_eq!(engine["motor_jni"], false);
+        assert_eq!(engine["motor_prop_hook"], false);
+        assert_eq!(engine["prop_method"], "off");
+        assert_eq!(engine["COPG-VD"]["SECURITY_PATCH"], "2026-08-01");
+        assert_eq!(
+            engine["scope_playstore_targets"],
+            serde_json::json!(["com.google.android.gms", "com.google.android.gms.unstable"])
+        );
     }
 
     #[test]

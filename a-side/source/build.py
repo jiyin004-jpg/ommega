@@ -88,9 +88,17 @@ RESETPROP_PACKAGE = "ommega-resetprop"
 RESETPROP_BIN = "resetprop"
 RESETPROP_TARGET_DIR = TARGET_ROOT / "resetprop"
 
-# Zygisk PIF payload. Only 64-bit ABIs are packaged; 32-bit Zygisk builds are
-# not part of the supported matrix (customize.sh tolerates a missing payload).
-PIF_SPOOF_PACKAGE = "pif-spoof"
+# Zygisk PIF payload (COPG-VD based C++ engine). Only 64-bit ABIs are packaged;
+# 32-bit Zygisk builds are not part of the supported matrix (customize.sh
+# tolerates a missing payload).
+PIF_ENGINE_DIR = REPO_ROOT / "pif-engine"
+PIF_ENGINE_SOURCES = (
+    "spoof_module.cpp",
+    "prop_virtualizer.cpp",
+    "atexit.cpp",
+    "attest_roots.cpp",
+)
+PIF_ENGINE_API = 26
 PIF_SPOOF_LIBRARY = "libpif_spoof.so"
 PIF_SPOOF_ABIS = ("arm64-v8a", "x86_64")
 
@@ -198,6 +206,22 @@ def ndk_roots() -> list[Path]:
         if root.is_dir() and root not in seen:
             seen.append(root)
     return seen
+
+
+def find_ndk_bin(name: str) -> Path:
+    """Locate an NDK host tool (clang++, llvm-readelf, ...) in any available NDK."""
+    hosts = ("windows-x86_64", "linux-x86_64", "darwin-x86_64")
+    suffixes = (".exe", "")
+    for ndk in ndk_roots():
+        for host in hosts:
+            bin_dir = ndk / "toolchains" / "llvm" / "prebuilt" / host / "bin"
+            if not bin_dir.is_dir():
+                continue
+            for suffix in suffixes:
+                candidate = bin_dir / f"{name}{suffix}"
+                if candidate.is_file():
+                    return candidate
+    raise FileNotFoundError(f"Android NDK tool not found: {name}")
 
 
 def ensure_x86_builtins() -> None:
@@ -340,24 +364,49 @@ def copy_binary(binary: Path, output_name: str, abi: str, stage_dir: Path) -> No
 
 
 def build_pif_spoof(*, abi: str, target: str, release: bool) -> Path:
-    """Build the Zygisk PIF cdylib for one ABI."""
+    """Compile the Zygisk PIF engine for one ABI with the NDK C++ compiler."""
+    if abi not in PIF_SPOOF_ABIS:
+        raise ValueError(f"unsupported PIF engine ABI: {abi}")
+    sources = [PIF_ENGINE_DIR / name for name in PIF_ENGINE_SOURCES]
+    missing = [str(path) for path in sources if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"PIF engine sources missing: {', '.join(missing)}")
     build_type = "release" if release else "debug"
-    print(f"Building {PIF_SPOOF_PACKAGE} for {abi} ({target}, {build_type})...")
+    work = TARGET_ROOT / "pif-engine" / abi
+    work.mkdir(parents=True, exist_ok=True)
+    library_path = work / PIF_SPOOF_LIBRARY
+    compiler = find_ndk_bin("clang++")
+    print(f"Building pif-engine for {abi} ({target}, {build_type})...")
     cmd = [
-        "cargo",
-        "build",
-        "--target",
-        target,
-        "-p",
-        PIF_SPOOF_PACKAGE,
-        "--lib",
+        str(compiler),
+        f"--target={target}{PIF_ENGINE_API}",
+        "-std=c++17",
+        "-fPIC",
+        "-shared",
+        "-I",
+        str(PIF_ENGINE_DIR),
+        "-Os",
+        "-flto",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fno-unwind-tables",
+        "-fno-asynchronous-unwind-tables",
+        "-Wl,--gc-sections",
+        "-Wl,--icf=all",
+        "-Wl,--exclude-libs,ALL",
+        "-static-libstdc++",
     ]
     if release:
-        cmd.append("--release")
+        cmd.extend(["-g0", "-DNDEBUG", "-s"])
+    cmd.extend(str(path) for path in sources)
+    cmd.extend(["-llog", "-o", str(library_path)])
     run(cmd)
-    library_path = TARGET_ROOT / target / build_type / PIF_SPOOF_LIBRARY
     if not library_path.exists():
-        raise FileNotFoundError(f"Built PIF cdylib not found at {library_path}")
+        raise FileNotFoundError(f"Built PIF engine not found at {library_path}")
     return library_path
 
 
