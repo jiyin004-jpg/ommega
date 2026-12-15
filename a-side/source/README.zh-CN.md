@@ -21,7 +21,7 @@ WebUI 的「设置」里多了两项（都走模块内的 `ommega-inject` 一次
 - **PIF**：从 KOWX712/PlayIntegrityFix 的每日设备表选一台 Pixel，只在
   `com.google.android.gms.unstable` 与 `com.android.vending` 进程内伪装
   `android.os.Build` / `ro.build.*` / `ro.product.*`。需要用户自行启用
-  **Zygisk Next**（模块只带 `zygisk/<abi>.so` 载荷，不自带 Zygisk）。目前只打包
+  **Zygisk**（Zygisk Next、KernelSU 系管理器的内置 Zygisk、ReZygisk 等都行；模块只带 `zygisk/<abi>.so` 载荷，不自带 Zygisk）。目前只打包
   arm64-v8a 与 x86_64 两份；其它 ABI 安装时会提示 PIF 不可用，不影响其余功能。
 - **本机 RKP Keybox 签发**：借设备自身的硬件 RKP（AIDL V1 或高通 native V1/V2）向
   Google 申请一条真实证书链，结果暂存在 `/data/misc/keystore/ommega/data/rkp-artifacts/`，

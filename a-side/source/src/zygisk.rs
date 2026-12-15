@@ -18,7 +18,28 @@ pub const FLAG_PATH: &str = "/data/adb/modules/ommega/zygisk.conf";
 /// 面板上的开关名，写进 `zygisk.conf` 的键；顺序就是写文件的顺序。
 pub const FLAGS: [&str; 2] = ["patch_sync", "roots_array"];
 
-/// zygisk 守护在不在（Zygisk Next 的守护进程是 `zn-daemon`）。
+/// 各家 zygisk 实现的守护进程名（comm、cmdline 的 argv0、exe 的 basename 任意一处命中就算）：
+/// - Zygisk Next：`zn-daemon` / `zn-daemon32` / `zn-daemon64`，companion `zygiskd-zn-companion`
+/// - Magisk 内置 Zygisk：`zygiskd64` / `zygiskd32`
+/// - 内置 Zygisk（SukiSU 等）/ ReZygisk / NeoZygisk / NyaZygisk / YukiZygisk / FolkPatch：
+///   `zygiskd`（含 `zygiskd32/64`、companion `zygiskd-<id>`）、`zygisk-ptrace*`、
+///   `zygisk-comp` / `zygisk_comp`、`rezygisk*`、`nyazygisk*`、`neozygisk*`、`yukizygisk*`
+///
+/// 兜底规则：basename 里带 `zygisk` 的都算（覆盖上面没列到的新实现 / companion）。
+fn is_daemon_name(name: &str) -> bool {
+    let base = name.trim().rsplit('/').next().unwrap_or("");
+    // 带点的多半是包名（app 进程），不按守护认，免得某个包名里带 zygisk 的 app 被当成守护。
+    if base.contains('.') {
+        return false;
+    }
+    let lower = base.to_ascii_lowercase();
+    base.starts_with("zn-daemon") || lower.contains("zygisk")
+}
+
+/// zygisk 守护在不在。
+///
+/// 有的实现会改名、或者通过 `execveat(AT_EMPTY_PATH)` 起进程让 `comm` 变成 fd 号，
+/// 所以 comm、cmdline 的 argv0、exe 的 basename 三处都看。
 pub fn running() -> bool {
     let Ok(entries) = fs::read_dir("/proc") else {
         return false;
@@ -34,11 +55,25 @@ pub fn running() -> bool {
         if pid == 0 {
             continue;
         }
-        let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
-            continue;
-        };
-        if comm.trim().starts_with("zn-daemon") {
-            return true;
+        if let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) {
+            if is_daemon_name(&comm) {
+                return true;
+            }
+        }
+        if let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) {
+            let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or(&[]);
+            if let Ok(argv0) = std::str::from_utf8(argv0) {
+                if is_daemon_name(argv0) {
+                    return true;
+                }
+            }
+        }
+        if let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) {
+            if let Some(name) = exe.file_name().and_then(|name| name.to_str()) {
+                if is_daemon_name(name) {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -111,4 +146,46 @@ pub fn set_flag(name: &str, on: bool) -> Result<String> {
     }
     fs::rename(&tmp, path).context("replace zygisk.conf failed")?;
     state_json()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_daemon_name;
+
+    #[test]
+    fn daemon_names_cover_next_and_builtin() {
+        for name in [
+            "zn-daemon",
+            "zn-daemon64",
+            "zygiskd",
+            "zygiskd32",
+            "zygiskd64",
+            "zygiskd-zn-companion",
+            "zygiskd-my-module",
+            "zygisk-ptrace",
+            "zygisk-ptrace64",
+            "zygisk-comp",
+            "zygisk_comp",
+            "/data/adb/ksu/zygisk/zygiskd",
+            "rezygiskd",
+            "rezygisk",
+            "nyazygiskd",
+            "neozygiskd",
+            "yukizygiskd",
+            "folkzygiskd",
+        ] {
+            assert!(is_daemon_name(name), "{name}");
+        }
+        for name in [
+            "zygote",
+            "zygote64",
+            "ksud",
+            "magiskd",
+            "sh",
+            "",
+            "com.example.zygisk",
+        ] {
+            assert!(!is_daemon_name(name), "{name}");
+        }
+    }
 }
