@@ -1552,6 +1552,13 @@ fn pif_attestation_patchlevels_from(
     if !snapshot.enabled {
         return None;
     }
+    if let (Some(os), Some(vendor), Some(boot)) = (
+        snapshot.patch_levels.os,
+        snapshot.patch_levels.vendor,
+        snapshot.patch_levels.boot,
+    ) {
+        return Some((os, vendor, boot));
+    }
     snapshot
         .security_patch
         .as_deref()

@@ -1247,10 +1247,14 @@ fn patch_property(env: &str, prop: &str) -> Option<String> {
 /// the local TA (`keymaster::keymint_device`), so a device that mints one
 /// certificate locally and another through the relay reports identical dates.
 pub(crate) fn pif_patch_levels(patch: &str) -> Option<(u32, u32, u32)> {
+    pif_patch_levels_from(patch, patch, patch)
+}
+
+pub(crate) fn pif_patch_levels_from(os: &str, vendor: &str, boot: &str) -> Option<(u32, u32, u32)> {
     Some((
-        patch_level_to_yyyymm(patch)?,
-        patch_level_to_yyyymmdd(patch)?,
-        patch_level_to_yyyymmdd(patch)?,
+        patch_level_to_yyyymm(os)?,
+        patch_level_to_yyyymmdd(vendor)?,
+        patch_level_to_yyyymmdd(boot)?,
     ))
 }
 

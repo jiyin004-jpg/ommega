@@ -218,15 +218,14 @@ fn load_snapshot(base: &dyn Fn() -> PatchLevels, generation: u64) -> Result<PifS
         log::info!("PIF profile has property spoofing disabled; patch levels stay real");
         return Ok(disabled_snapshot(base(), generation));
     }
-    let security_patch = loaded.patch_date();
-    if security_patch.is_none() {
+    let patches = loaded.patch_levels();
+    if patches.is_none() {
         log::warn!("PIF profile security_patch is invalid; not overriding patch levels");
     }
-    // 两个消费方都通过 `remote::pif_patch_levels` 展开：这份快照（远程上报）
-    // 和本地 TA 的 `pif_attestation_patchlevels_from`。展开失败时两边一起回落。
-    let patch_levels = match security_patch
-        .as_deref()
-        .and_then(crate::remote::pif_patch_levels)
+    let security_patch = patches.as_ref().map(|(os, _, _)| os.clone());
+    let patch_levels = match patches
+        .as_ref()
+        .and_then(|(os, vendor, boot)| crate::remote::pif_patch_levels_from(os, vendor, boot))
     {
         Some((os, vendor, boot)) => PatchLevels {
             os: Some(os),

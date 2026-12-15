@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_CATALOG_BYTES: usize = 64 * 1024;
 pub const MAX_CATALOG_ENTRIES: usize = 64;
 pub const MAX_PROP_BYTES: usize = 4 * 1024;
+pub const MAX_BUILD_PROP_BYTES: usize = 64 * 1024;
 pub const MAX_PROFILE_BYTES: usize = 4 * 1024;
 pub const MAX_VALUE_BYTES: usize = 126;
 pub const PROFILE_VERSION: u32 = 2;
@@ -67,6 +68,10 @@ pub struct PifProfile {
     pub sdk_int: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdk_full: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_security_patch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_security_patch: Option<String>,
 }
 
 fn enabled_by_default() -> bool {
@@ -98,6 +103,8 @@ struct SourceProfile {
     codename: Option<String>,
     sdk_int: Option<String>,
     sdk_full: Option<String>,
+    vendor_security_patch: Option<String>,
+    boot_security_patch: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -169,6 +176,8 @@ impl PifProfile {
             codename: source.codename,
             sdk_int: source.sdk_int,
             sdk_full: source.sdk_full,
+            vendor_security_patch: source.vendor_security_patch,
+            boot_security_patch: source.boot_security_patch,
         };
         profile.validate()?;
         Ok(profile)
@@ -193,7 +202,9 @@ impl PifProfile {
                 || self.android_version.is_some()
                 || self.codename.is_some()
                 || self.sdk_int.is_some()
-                || self.sdk_full.is_some())
+                || self.sdk_full.is_some()
+                || self.vendor_security_patch.is_some()
+                || self.boot_security_patch.is_some())
         {
             return Err("extended PIF settings require profile version 2".to_string());
         }
@@ -210,6 +221,8 @@ impl PifProfile {
         validate_optional_component("CODENAME", &self.codename)?;
         validate_optional_digits("SDK_INT", &self.sdk_int)?;
         validate_optional_sdk_full(&self.sdk_full)?;
+        validate_optional_security_patch(&self.vendor_security_patch)?;
+        validate_optional_security_patch(&self.boot_security_patch)?;
         validate_display_value("model", &self.model)?;
         validate_product(&self.product)?;
         validate_display_value("manufacturer", &self.manufacturer)?;
@@ -431,13 +444,26 @@ pub fn validate_product(value: &str) -> Result<(), String> {
 }
 
 fn parse_source_profile(contents: &[u8]) -> Result<SourceProfile, String> {
-    if contents.len() > MAX_PROP_BYTES {
-        return Err("PIF source profile exceeds the 4 KiB limit".to_string());
+    if contents.len() > MAX_BUILD_PROP_BYTES {
+        return Err("PIF source profile exceeds the 64 KiB limit".to_string());
     }
     let text = std::str::from_utf8(contents)
         .map_err(|error| format!("PIF source profile is not UTF-8: {error}"))?;
     if text.contains('\0') {
         return Err("PIF source profile contains NUL".to_string());
+    }
+    let normalized = text.replace("\r\n", "\n");
+    if normalized.contains('\r') {
+        return Err("PIF source profile contains an invalid line ending".to_string());
+    }
+    if normalized
+        .lines()
+        .any(|line| line.trim_start().starts_with("ro.") && line.contains('='))
+    {
+        return parse_build_prop_source(&normalized);
+    }
+    if contents.len() > MAX_PROP_BYTES {
+        return Err("PIF source profile exceeds the 4 KiB limit".to_string());
     }
 
     let mut fingerprint = None;
@@ -455,10 +481,8 @@ fn parse_source_profile(contents: &[u8]) -> Result<SourceProfile, String> {
     let mut codename = None;
     let mut sdk_int = None;
     let mut sdk_full = None;
-    let normalized = text.replace("\r\n", "\n");
-    if normalized.contains('\r') {
-        return Err("PIF source profile contains an invalid line ending".to_string());
-    }
+    let mut vendor_security_patch = None;
+    let mut boot_security_patch = None;
     for (index, line) in normalized.split('\n').enumerate() {
         if line.is_empty() && index + 1 == normalized.split('\n').count() {
             continue;
@@ -486,6 +510,8 @@ fn parse_source_profile(contents: &[u8]) -> Result<SourceProfile, String> {
             "CODENAME" => &mut codename,
             "SDK_INT" => &mut sdk_int,
             "SDK_FULL" => &mut sdk_full,
+            "VENDOR_SECURITY_PATCH" => &mut vendor_security_patch,
+            "BOOT_SECURITY_PATCH" => &mut boot_security_patch,
             _ => return Err(format!("PIF source profile contains unknown key {key}")),
         };
         if slot.replace(value.to_string()).is_some() {
@@ -523,6 +549,8 @@ fn parse_source_profile(contents: &[u8]) -> Result<SourceProfile, String> {
         codename,
         sdk_int,
         sdk_full,
+        vendor_security_patch,
+        boot_security_patch,
     };
     validate_optional_component("BOARD", &source.board)?;
     validate_optional_component("HARDWARE", &source.hardware)?;
@@ -534,9 +562,152 @@ fn parse_source_profile(contents: &[u8]) -> Result<SourceProfile, String> {
     validate_optional_component("CODENAME", &source.codename)?;
     validate_optional_digits("SDK_INT", &source.sdk_int)?;
     validate_optional_sdk_full(&source.sdk_full)?;
+    validate_optional_security_patch(&source.vendor_security_patch)?;
+    validate_optional_security_patch(&source.boot_security_patch)?;
     validate_display_value("MANUFACTURER", &source.manufacturer)?;
     validate_display_value("MODEL", &source.model)?;
     Ok(source)
+}
+
+fn parse_build_prop_source(text: &str) -> Result<SourceProfile, String> {
+    let mut values: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for (index, raw_line) in text.lines().enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| format!("build.prop line {} has no '='", index + 1))?;
+        if key.is_empty() || key.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(format!("build.prop line {} has an invalid key", index + 1));
+        }
+        values.insert(key, value);
+    }
+    let first = |keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|key| {
+            values
+                .get(*key)
+                .copied()
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_string)
+        })
+    };
+    let fingerprint = first(&[
+        "ro.build.fingerprint",
+        "ro.product.build.fingerprint",
+        "ro.system_dlkm.build.fingerprint",
+    ])
+    .ok_or_else(|| "build.prop lacks ro.build.fingerprint".to_string())?;
+    let manufacturer = first(&[
+        "ro.product.system_dlkm.manufacturer",
+        "ro.product.manufacturer_for_attestation",
+        "ro.product.manufacturer",
+        "ro.product.odm.manufacturer",
+        "ro.product.vendor.manufacturer",
+    ])
+    .ok_or_else(|| "build.prop lacks manufacturer".to_string())?;
+    let model = first(&[
+        "ro.product.system_dlkm.model",
+        "ro.product.model_for_attestation",
+        "ro.product.model",
+        "ro.product.odm.model",
+        "ro.product.vendor.model",
+    ])
+    .ok_or_else(|| "build.prop lacks model".to_string())?;
+    let security_patch = first(&["ro.build.version.security_patch"])
+        .ok_or_else(|| "build.prop lacks ro.build.version.security_patch".to_string())?;
+    let device_initial_sdk_int =
+        match first(&["ro.product.first_api_level", "ro.board.first_api_level"]) {
+            Some(value) => {
+                if !value.bytes().all(|byte| byte.is_ascii_digit())
+                    || !matches!(value.parse::<i32>(), Ok(sdk) if sdk > 0)
+                {
+                    return Err(
+                        "DEVICE_INITIAL_SDK_INT must be a positive 32-bit integer".to_string()
+                    );
+                }
+                Some(value.parse::<i32>().map_err(|error| error.to_string())?)
+            }
+            None => None,
+        };
+    let board = first(&["ro.product.board"]);
+    let hardware = first(&["ro.hardware", "ro.boot.hardware"]).or_else(|| board.clone());
+    let display_id = first(&["ro.build.display.id", "ro.product.build.id", "ro.build.id"]);
+    let host = first(&["ro.build.host"]);
+    let user = first(&["ro.build.user"]);
+    let build_time = first(&["ro.build.date.utc"]);
+    let android_version = first(&["ro.build.version.release"]);
+    let codename = first(&["ro.build.version.codename"]);
+    let sdk_int = first(&["ro.build.version.sdk"]);
+    let sdk_full = first(&["ro.build.version.sdk_full"]);
+    let vendor_security_patch =
+        first(&["ro.vendor.build.security_patch"]).or_else(|| Some(security_patch.clone()));
+    let boot_security_patch = first(&[
+        "ro.boot.image.build.security_patch",
+        "ro.boot.build.security_patch",
+        "ro.vendor.boot_security_patch",
+    ])
+    .or_else(|| {
+        first(&["ro.bootimage.build.date.utc"])
+            .and_then(|value| value.parse::<i64>().ok())
+            .and_then(epoch_to_month_date)
+    });
+    let source = SourceProfile {
+        fingerprint,
+        manufacturer,
+        model,
+        security_patch,
+        device_initial_sdk_int,
+        board,
+        hardware,
+        display_id,
+        host,
+        user,
+        build_time,
+        android_version,
+        codename,
+        sdk_int,
+        sdk_full,
+        vendor_security_patch,
+        boot_security_patch,
+    };
+    validate_optional_component("BOARD", &source.board)?;
+    validate_optional_component("HARDWARE", &source.hardware)?;
+    validate_optional_component("DISPLAY", &source.display_id)?;
+    validate_optional_component("HOST", &source.host)?;
+    validate_optional_component("USER", &source.user)?;
+    validate_optional_digits("TIMESTAMP", &source.build_time)?;
+    validate_optional_component("ANDROID_VERSION", &source.android_version)?;
+    validate_optional_component("CODENAME", &source.codename)?;
+    validate_optional_digits("SDK_INT", &source.sdk_int)?;
+    validate_optional_sdk_full(&source.sdk_full)?;
+    validate_optional_security_patch(&source.vendor_security_patch)?;
+    validate_optional_security_patch(&source.boot_security_patch)?;
+    validate_display_value("MANUFACTURER", &source.manufacturer)?;
+    validate_display_value("MODEL", &source.model)?;
+    Ok(source)
+}
+
+fn epoch_to_month_date(epoch: i64) -> Option<String> {
+    if epoch <= 0 {
+        return None;
+    }
+    let days = epoch.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    if !(2000..=9999).contains(&year) || !(1..=12).contains(&m) || d <= 0 {
+        return None;
+    }
+    Some(format!("{year:04}-{m:02}-{d:02}"))
 }
 
 fn parse_fingerprint(value: &str) -> Result<FingerprintParts<'_>, String> {
@@ -630,6 +801,13 @@ fn validate_optional_sdk_full(value: &Option<String>) -> Result<(), String> {
         {
             return Err("SDK_FULL must look like 37 or 37.2".to_string());
         }
+    }
+    Ok(())
+}
+
+fn validate_optional_security_patch(value: &Option<String>) -> Result<(), String> {
+    if let Some(value) = value {
+        validate_security_patch_date(value)?;
     }
     Ok(())
 }
@@ -786,6 +964,63 @@ mod tests {
         ] {
             assert!(PifProfile::from_source(&selected(), malformed.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn source_profile_parses_full_build_prop() {
+        let build_prop = "# comment\n\
+ro.build.fingerprint=google/oriole_beta/oriole:CANARY/ZP11.260717.006/16004061:user/release-keys\n\
+ro.build.id=ZP11.260717.006\n\
+ro.build.version.incremental=16004061\n\
+ro.build.version.release=17\n\
+ro.build.version.codename=CANARY\n\
+ro.build.version.sdk=37\n\
+ro.build.version.sdk_full=37.2\n\
+ro.build.version.security_patch=2026-08-05\n\
+ro.vendor.build.security_patch=2026-07-05\n\
+ro.boot.image.build.security_patch=2026-06-05\n\
+ro.product.system_dlkm.model=Pixel 6\n\
+ro.product.system_dlkm.manufacturer=Google\n\
+ro.product.board=oriole\n\
+ro.product.first_api_level=34\n\
+ro.build.display.id=ZP11.260717.006\n\
+ro.build.host=build-host\n\
+ro.build.user=android-build\n\
+ro.build.date.utc=1793211232\n\
+ro.hardware=oriole\n";
+        let profile = PifProfile::from_source(&selected(), build_prop.as_bytes()).unwrap();
+        assert_eq!(profile.security_patch, "2026-08-05");
+        assert_eq!(profile.vendor_security_patch.as_deref(), Some("2026-07-05"));
+        assert_eq!(profile.boot_security_patch.as_deref(), Some("2026-06-05"));
+        assert_eq!(profile.board.as_deref(), Some("oriole"));
+        assert_eq!(profile.hardware.as_deref(), Some("oriole"));
+        assert_eq!(profile.display_id.as_deref(), Some("ZP11.260717.006"));
+        assert_eq!(profile.host.as_deref(), Some("build-host"));
+        assert_eq!(profile.user.as_deref(), Some("android-build"));
+        assert_eq!(profile.build_time.as_deref(), Some("1793211232"));
+        assert_eq!(profile.android_version.as_deref(), Some("17"));
+        assert_eq!(profile.codename.as_deref(), Some("CANARY"));
+        assert_eq!(profile.sdk_int.as_deref(), Some("37"));
+        assert_eq!(profile.sdk_full.as_deref(), Some("37.2"));
+        assert_eq!(profile.device_initial_sdk_int, Some(34));
+        let json = profile.to_canonical_json().unwrap();
+        assert_eq!(PifProfile::from_json(json.as_bytes()).unwrap(), profile);
+    }
+
+    #[test]
+    fn build_prop_boot_patch_can_come_from_bootimage_date() {
+        let build_prop = "ro.build.fingerprint=google/oriole_beta/oriole:CANARY/ZP11.260717.006/16004061:user/release-keys\n\
+ro.build.id=ZP11.260717.006\n\
+ro.build.version.incremental=16004061\n\
+ro.build.version.release=17\n\
+ro.build.version.security_patch=2026-08-05\n\
+ro.product.system_dlkm.model=Pixel 6\n\
+ro.product.system_dlkm.manufacturer=Google\n\
+ro.product.first_api_level=32\n\
+ro.bootimage.build.date.utc=1786343020\n";
+        let profile = PifProfile::from_source(&selected(), build_prop.as_bytes()).unwrap();
+        assert_eq!(profile.vendor_security_patch.as_deref(), Some("2026-08-05"));
+        assert_eq!(profile.boot_security_patch.as_deref(), Some("2026-08-10"));
     }
 
     #[test]

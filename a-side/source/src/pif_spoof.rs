@@ -20,8 +20,8 @@ use kmr_common::{
     runtime::fs::atomic_replace_preserving_metadata,
 };
 use pif_common::{
-    parse_catalog, validate_product, DeviceEntry, PifProfile, MAX_CATALOG_BYTES, MAX_PROFILE_BYTES,
-    MAX_PROP_BYTES,
+    parse_catalog, validate_product, DeviceEntry, PifProfile, MAX_BUILD_PROP_BYTES,
+    MAX_CATALOG_BYTES, MAX_PROFILE_BYTES,
 };
 use serde::Serialize;
 
@@ -31,8 +31,10 @@ use crate::ommega_data;
 const PROFILE_RELATIVE: &str = "pif_fingerprint.json";
 /// 内置 PIF 引擎（COPG-VD 格式）读的配置，root companion 直接从这份文件取值。
 const ENGINE_PROFILE_RELATIVE: &str = "pif_engine.json";
-/// 单个机型的源 profile 缓存：网络不通时退到上次下到的那份。
-const PROFILE_CACHE_PREFIX: &str = "pif_profile_cache_";
+/// 服务器下发的完整 build.prop，引擎通过 root companion 读取并全量注入。
+const BUILD_PROP_RELATIVE: &str = "pif_build.prop";
+/// 单个机型的源 build.prop 缓存：网络不通时退到上次下到的那份。
+const PROFILE_CACHE_PREFIX: &str = "pif_profile_cache_v2_";
 /// 设备表与机型 profile 由我们自己服务器提供；config 里可用 `pif_base` 覆盖。
 ///
 /// 默认走 HTTP：国内环境下这台服务器的 443 对部分网络不通（实测直连超时），
@@ -63,7 +65,7 @@ impl FeedResource {
     fn max_bytes(&self) -> usize {
         match self {
             Self::Catalog => MAX_CATALOG_BYTES,
-            Self::Profile(_) => MAX_PROP_BYTES,
+            Self::Profile(_) => MAX_BUILD_PROP_BYTES,
         }
     }
 
@@ -199,11 +201,15 @@ pub fn apply_fingerprint(
     let engine_same = fs::read_to_string(engine_config_path())
         .map(|text| text == engine_contents)
         .unwrap_or(false);
-    if load_profile(&profile_path())?.as_ref() == Some(&profile) && engine_same {
+    let build_prop_same = fs::read(build_prop_path())
+        .map(|text| text == contents.as_bytes())
+        .unwrap_or(false);
+    if load_profile(&profile_path())?.as_ref() == Some(&profile) && engine_same && build_prop_same {
         return state_json(Some(&profile));
     }
     persist_profile(&profile)?;
     persist_engine_config(&engine_contents)?;
+    persist_build_prop(contents.as_bytes())?;
     ommega_data::kill_package_processes(&TARGET_PACKAGES)
         .context("refresh processes after PIF update")?;
     state_json(Some(&profile))
@@ -213,6 +219,7 @@ pub fn disable_fingerprint() -> Result<String> {
     let _lock = ommega_data::lock_data_operation(true)?;
     remove_profile()?;
     remove_engine_config()?;
+    remove_build_prop()?;
     ommega_data::kill_package_processes(&TARGET_PACKAGES)
         .context("refresh processes after PIF update")?;
     state_json(None)
@@ -224,6 +231,10 @@ fn profile_path() -> std::path::PathBuf {
 
 fn engine_config_path() -> std::path::PathBuf {
     ommega_data::data_path(ENGINE_PROFILE_RELATIVE)
+}
+
+fn build_prop_path() -> std::path::PathBuf {
+    ommega_data::data_path(BUILD_PROP_RELATIVE)
 }
 
 fn download_catalog() -> Result<Vec<DeviceEntry>> {
@@ -446,6 +457,21 @@ fn persist_engine_config(contents: &str) -> Result<()> {
     Ok(())
 }
 
+fn persist_build_prop(contents: &[u8]) -> Result<()> {
+    let path = build_prop_path();
+    validate_profile_target(&path)?;
+    atomic_replace_preserving_metadata(&path, contents, 0o600, KEYSTORE_UID, KEYSTORE_GID)
+        .with_context(|| format!("atomically replace PIF build.prop {}", path.display()))?;
+    validate_profile_target(&path)?;
+    enforce_profile_metadata(&path)?;
+    let saved =
+        fs::read(&path).with_context(|| format!("read back PIF build.prop {}", path.display()))?;
+    if saved != contents {
+        bail!("PIF build.prop read-back does not match the downloaded contents");
+    }
+    Ok(())
+}
+
 fn validate_profile_target(path: &Path) -> Result<()> {
     let parent = path
         .parent()
@@ -506,6 +532,10 @@ fn remove_profile() -> Result<()> {
 
 fn remove_engine_config() -> Result<()> {
     remove_state_file(&engine_config_path())
+}
+
+fn remove_build_prop() -> Result<()> {
+    remove_state_file(&build_prop_path())
 }
 
 #[cfg(test)]

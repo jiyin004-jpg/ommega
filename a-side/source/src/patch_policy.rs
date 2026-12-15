@@ -82,8 +82,10 @@ impl PatchSource {
 /// 解析所需的全部候选值。采集（IO）和决策（纯函数）分开，方便单测。
 #[derive(Debug, Default, Clone)]
 pub struct Candidates {
-    /// PIF profile 里的 `security_patch`（已校验过属性伪装开关）。
+    /// PIF profile 里的补丁级别（已校验过属性伪装开关）。
     pub pif: Option<String>,
+    pub pif_vendor: Option<String>,
+    pub pif_boot: Option<String>,
     pub authored_os: Option<String>,
     pub authored_vendor: Option<String>,
     pub authored_boot: Option<String>,
@@ -102,11 +104,21 @@ pub struct Candidates {
 pub fn resolve(c: &Candidates) -> (PatchLevels, PatchSource) {
     if let Some(pif) = c.pif.as_deref().and_then(clean) {
         // PIF 一档管三个补丁：证书、属性、上报必须同一套日期。
-        // 日一律抹成 01（见 `normalize_*`），和下面几档口径一致。
+        // 三个日期都来自 build.prop（缺失的按可用项回落），日一律抹成 01。
+        let vendor = c
+            .pif_vendor
+            .as_deref()
+            .and_then(clean)
+            .unwrap_or_else(|| pif.clone());
+        let boot = c
+            .pif_boot
+            .as_deref()
+            .and_then(clean)
+            .unwrap_or_else(|| vendor.clone());
         let levels = PatchLevels {
-            os: normalize_os(&pif),
-            vendor: normalize_day(&pif),
-            boot: normalize_day(&pif),
+            os: Some(pif),
+            vendor: Some(vendor),
+            boot: Some(boot),
         };
         return (levels, PatchSource::Pif);
     }
@@ -246,14 +258,17 @@ pub fn collect() -> Candidates {
             property("ro.vendor.build.security_patch").filter(|value| clean(value).is_some())
         })
         .or_else(vbmeta::bootimage_date_patchlevel);
+    let pif_levels = if crate::zygisk::running() {
+        pif_patch_levels()
+    } else {
+        None
+    };
     Candidates {
         // zygisk 没跑就没有进程内注入，PIF 只是面板上一份配置，不能算补丁来源：
         // 否则会出现「证书/属性用着 PIF 的日期，但 PIF 实际上根本没生效」。
-        pif: if crate::zygisk::running() {
-            pif_patchlevel()
-        } else {
-            None
-        },
+        pif: pif_levels.as_ref().map(|(os, _, _)| os.clone()),
+        pif_vendor: pif_levels.as_ref().map(|(_, vendor, _)| vendor.clone()),
+        pif_boot: pif_levels.as_ref().map(|(_, _, boot)| boot.clone()),
         authored_os: flat_conf::value(&props, OS_PROP),
         authored_vendor: flat_conf::value(&props, VENDOR_PROP),
         authored_boot: BOOT_PROPS
@@ -275,11 +290,15 @@ fn explicit(value: &str) -> Option<String> {
 }
 
 /// PIF 当前生效的补丁日期：属性伪装关掉时不算（那时属性还是真值，证书也不能改）。
-pub fn pif_patchlevel() -> Option<String> {
+pub fn pif_patch_levels() -> Option<(String, String, String)> {
     crate::pif_profile::load()
         .ok()
         .flatten()
-        .and_then(|loaded| loaded.patch_date())
+        .and_then(|loaded| loaded.patch_levels())
+}
+
+pub fn pif_patchlevel() -> Option<String> {
+    pif_patch_levels().map(|(os, _, _)| os)
 }
 /// 把最终值落进 `patch.state`。三行 + 来源，消费方只读这里。
 pub fn write_state(levels: &PatchLevels, source: PatchSource) -> std::io::Result<bool> {
@@ -392,6 +411,21 @@ mod tests {
         assert_eq!(levels.os.as_deref(), Some("2026-09-01"));
         assert_eq!(levels.vendor.as_deref(), Some("2026-09-01"));
         assert_eq!(levels.boot.as_deref(), Some("2026-09-01"));
+    }
+
+    #[test]
+    fn pif_keeps_the_build_prop_day_and_supports_per_level_dates() {
+        let candidates = Candidates {
+            pif: Some("2026-11-05".into()),
+            pif_vendor: Some("2026-11-05".into()),
+            pif_boot: Some("2026-10-05".into()),
+            ..Candidates::default()
+        };
+        let (levels, source) = resolve(&candidates);
+        assert_eq!(source, PatchSource::Pif);
+        assert_eq!(levels.os.as_deref(), Some("2026-11-05"));
+        assert_eq!(levels.vendor.as_deref(), Some("2026-11-05"));
+        assert_eq!(levels.boot.as_deref(), Some("2026-10-05"));
     }
 
     #[test]
