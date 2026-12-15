@@ -55,7 +55,23 @@ fn identity_property(prop: &str) -> Option<Vec<u8>> {
 }
 
 /// 身份六项按当前属性取：伪装参数和远端身份改的就是这些属性，改了就认改后的值。
+/// 启用内置 PIF 时，ID 认证里的品牌/设备/产品/制造商/型号跟随 profile，
+/// 与注入给 GMS 的 Build 身份保持一致。
 fn with_current_identity(mut ids: AttestationIdInfo) -> AttestationIdInfo {
+    if let Ok(Some(loaded)) = crate::pif_profile::load() {
+        if loaded.enabled() {
+            let profile = &loaded.profile;
+            ids.brand = profile.brand.as_bytes().to_vec();
+            ids.device = profile.device.as_bytes().to_vec();
+            ids.product = profile.product.as_bytes().to_vec();
+            ids.manufacturer = profile.manufacturer.as_bytes().to_vec();
+            ids.model = profile.model.as_bytes().to_vec();
+            if let Some(serial) = identity_property("ro.serialno") {
+                ids.serial = serial;
+            }
+            return ids;
+        }
+    }
     let current =
         |prop: &str, fallback: Vec<u8>| -> Vec<u8> { identity_property(prop).unwrap_or(fallback) };
     ids.brand = current("ro.product.brand", ids.brand);
