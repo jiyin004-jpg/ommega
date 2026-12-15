@@ -2,5 +2,9 @@
   {
     "model": "Pixel 6a",
     "product": "bluejay_beta"
+  },
+  {
+    "model": "Pixel 9",
+    "product": "tokay_beta"
   }
 ]
