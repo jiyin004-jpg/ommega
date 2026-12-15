@@ -598,28 +598,73 @@ fn parse_build_prop_source(text: &str) -> Result<SourceProfile, String> {
                 .map(str::to_string)
         })
     };
-    let fingerprint = first(&[
-        "ro.build.fingerprint",
-        "ro.product.build.fingerprint",
-        "ro.system_dlkm.build.fingerprint",
-    ])
-    .ok_or_else(|| "build.prop lacks ro.build.fingerprint".to_string())?;
-    let manufacturer = first(&[
-        "ro.product.system_dlkm.manufacturer",
-        "ro.product.manufacturer_for_attestation",
-        "ro.product.manufacturer",
-        "ro.product.odm.manufacturer",
-        "ro.product.vendor.manufacturer",
-    ])
-    .ok_or_else(|| "build.prop lacks manufacturer".to_string())?;
-    let model = first(&[
-        "ro.product.system_dlkm.model",
-        "ro.product.model_for_attestation",
-        "ro.product.model",
-        "ro.product.odm.model",
-        "ro.product.vendor.model",
-    ])
-    .ok_or_else(|| "build.prop lacks model".to_string())?;
+    let product_field = |field: &str| -> Option<String> {
+        let order = values
+            .get("ro.product.property_source_order")
+            .copied()
+            .unwrap_or("");
+        for source in order.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let key = format!("ro.product.{source}.{field}");
+            if let Some(value) = values
+                .get(key.as_str())
+                .copied()
+                .filter(|value| !value.trim().is_empty())
+            {
+                return Some(value.to_string());
+            }
+        }
+        None
+    };
+    let brand = first(&["ro.product.brand"]).or_else(|| product_field("brand"));
+    let product = first(&["ro.product.name"]).or_else(|| product_field("name"));
+    let device = first(&["ro.product.device"]).or_else(|| product_field("device"));
+    let fingerprint = match first(&["ro.build.fingerprint"]) {
+        Some(value) => value,
+        None => {
+            let brand = brand
+                .as_deref()
+                .ok_or_else(|| "build.prop lacks ro.product.brand".to_string())?;
+            let product = product
+                .as_deref()
+                .ok_or_else(|| "build.prop lacks ro.product.name".to_string())?;
+            let device = device
+                .as_deref()
+                .ok_or_else(|| "build.prop lacks ro.product.device".to_string())?;
+            let release = first(&["ro.build.version.release"])
+                .ok_or_else(|| "build.prop lacks ro.build.version.release".to_string())?;
+            let id = first(&["ro.build.id"])
+                .ok_or_else(|| "build.prop lacks ro.build.id".to_string())?;
+            let incremental = first(&["ro.build.version.incremental"])
+                .ok_or_else(|| "build.prop lacks ro.build.version.incremental".to_string())?;
+            let build_type = first(&["ro.build.type"])
+                .ok_or_else(|| "build.prop lacks ro.build.type".to_string())?;
+            let tags = first(&["ro.build.tags"])
+                .ok_or_else(|| "build.prop lacks ro.build.tags".to_string())?;
+            format!("{brand}/{product}/{device}:{release}/{id}/{incremental}:{build_type}/{tags}")
+        }
+    };
+    let manufacturer = product_field("manufacturer")
+        .or_else(|| {
+            first(&[
+                "ro.product.system_dlkm.manufacturer",
+                "ro.product.manufacturer_for_attestation",
+                "ro.product.manufacturer",
+                "ro.product.odm.manufacturer",
+                "ro.product.vendor.manufacturer",
+            ])
+        })
+        .ok_or_else(|| "build.prop lacks manufacturer".to_string())?;
+    let model = product_field("model")
+        .or_else(|| {
+            first(&[
+                "ro.product.system_dlkm.model",
+                "ro.product.model_for_attestation",
+                "ro.product.model",
+                "ro.product.odm.model",
+                "ro.product.vendor.model",
+            ])
+        })
+        .ok_or_else(|| "build.prop lacks model".to_string())?;
     let security_patch = first(&["ro.build.version.security_patch"])
         .ok_or_else(|| "build.prop lacks ro.build.version.security_patch".to_string())?;
     let device_initial_sdk_int =
@@ -1011,6 +1056,38 @@ ro.hardware=oriole\n";
         assert_eq!(profile.device_initial_sdk_int, Some(34));
         let json = profile.to_canonical_json().unwrap();
         assert_eq!(PifProfile::from_json(json.as_bytes()).unwrap(), profile);
+    }
+
+    #[test]
+    fn raw_build_prop_derives_global_identity_from_partition_keys() {
+        let build_prop = "ro.product.property_source_order=odm,vendor,product,system_ext,system\n\
+ro.product.odm.model=Pixel 6\n\
+ro.product.odm.manufacturer=Google\n\
+ro.product.odm.brand=google\n\
+ro.product.odm.name=oriole\n\
+ro.product.odm.device=oriole\n\
+ro.product.system_dlkm.model=mainline\n\
+ro.build.version.release=17\n\
+ro.build.id=ZP11.260717.006\n\
+ro.build.version.incremental=16004061\n\
+ro.build.type=user\n\
+ro.build.tags=release-keys\n\
+ro.build.version.security_patch=2026-08-05\n\
+ro.product.first_api_level=34\n";
+        let selected = DeviceEntry {
+            model: "Pixel 6".to_string(),
+            display: None,
+            product: "oriole".to_string(),
+        };
+        let profile = PifProfile::from_source(&selected, build_prop.as_bytes()).unwrap();
+        assert_eq!(profile.manufacturer, "Google");
+        assert_eq!(
+            profile.fingerprint,
+            "google/oriole/oriole:17/ZP11.260717.006/16004061:user/release-keys"
+        );
+        assert_eq!(profile.brand, "google");
+        assert_eq!(profile.device, "oriole");
+        assert_eq!(profile.boot_security_patch, None);
     }
 
     #[test]

@@ -80,7 +80,22 @@ Override overrideFor(const char* raw, const std::map<std::string, std::string>& 
     return {};
 }
 
+bool isTrustStateProperty(const std::string& name) {
+    static const char* const names[] = {
+        "ro.boot.verifiedbootstate",
+        "ro.boot.flash.locked",
+        "ro.boot.vbmeta.device_state",
+        "ro.boot.veritymode",
+        "ro.boot.veritymode.managed",
+    };
+    for (const char* n : names) {
+        if (name == n) return true;
+    }
+    return false;
+}
+
 bool isIdentityProperty(const std::string& name) {
+    if (isTrustStateProperty(name)) return false;
     if (name == "ro.serialno" || name == "ro.hardware" || name == "ro.board.platform")
         return true;
     static const char* const prefixes[] = {

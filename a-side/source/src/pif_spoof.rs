@@ -34,7 +34,7 @@ const ENGINE_PROFILE_RELATIVE: &str = "pif_engine.json";
 /// 服务器下发的完整 build.prop，引擎通过 root companion 读取并全量注入。
 const BUILD_PROP_RELATIVE: &str = "pif_build.prop";
 /// 单个机型的源 build.prop 缓存：网络不通时退到上次下到的那份。
-const PROFILE_CACHE_PREFIX: &str = "pif_profile_cache_v2_";
+const PROFILE_CACHE_PREFIX: &str = "pif_profile_cache_v3_";
 /// 设备表与机型 profile 由我们自己服务器提供；config 里可用 `pif_base` 覆盖。
 ///
 /// 默认走 HTTP：国内环境下这台服务器的 443 对部分网络不通（实测直连超时），
