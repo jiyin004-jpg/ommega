@@ -1118,7 +1118,7 @@ var LANG = "zh-CN";
       "zygisk.sync": "补丁动态同步",
       "zygisk.sync.hint": "app 进程起来时把 Build 里的补丁级别对齐当前系统属性。zygote 会缓存开机值，关了就会出现「证书是新值、app 还是旧值」，检测器判篡改",
       "zygisk.off": "Zygisk 未运行",
-      "zygisk.off.hint": "这一页要 Zygisk Next 在运行才生效；未运行时下面的 PIF 设置不可用，也不会往任何进程里注入",
+      "zygisk.off.hint": "这一页要 Zygisk 在运行才生效（Zygisk Next、内置 Zygisk 等实现都算）；未运行时下面的 PIF 设置不可用，也不会往任何进程里注入",
       "zygisk.roots": "受信根证书数组",
       "zygisk.roots.hint": "GMS、Play 商店和测试包读 vendor_required_attestation_certificates 时，把我们当前发出的证书链接上去",
       "zygisk.rootsOn": "受信根证书数组已开启",
@@ -1135,7 +1135,7 @@ var LANG = "zh-CN";
       "pif.patch": "补丁级别", "pif.refreshed": "刷新完成",
       "pif.refresh": "刷新列表", "pif.apply": "应用", "pif.cancel": "取消更改", "pif.retry": "重试",
       "pif.stateFail": "读取当前配置失败",
-      "pif.day01": "补丁日期取当月 1 号", "pif.day01.hint": "只影响 GMS 与 Play 商店进程内读到的补丁日期；关闭则按 profile 原值（如 2026-11-05）", "pif.zygisk": "需另行启用 Zygisk Next。首次使用 PIF 时，若刚启用 Zygisk Next 或安装、更新模块，需重启手机一次。应用后，系统会按需重新拉起 GMS 和 Play 商店的相关进程。",
+      "pif.day01": "补丁日期取当月 1 号", "pif.day01.hint": "只影响 GMS 与 Play 商店进程内读到的补丁日期；关闭则按 profile 原值（如 2026-11-05）", "pif.zygisk": "需另行启用 Zygisk（Zygisk Next、内置 Zygisk 等实现都行）。首次使用 PIF 时，若刚启用 Zygisk 或安装、更新模块，需重启手机一次。应用后，系统会按需重新拉起 GMS 和 Play 商店的相关进程。",
       "pif.enabled": "已启用", "pif.disabled": "未启用", "pif.none": "未选择机型",
       "pif.applied": "PIF 已应用：{model}", "pif.disabledToast": "PIF 已关闭",
       "pif.noDevice": "先选择目标机型", "pif.fetchFail": "读取 PIF 设备表失败：{msg}",
@@ -1167,7 +1167,7 @@ var LANG = "zh-CN";
       "zygisk.sync": "Live patch sync",
       "zygisk.sync.hint": "Aligns the patch level inside Build with the current system property when an app process starts. Zygote caches the boot value, so turning this off makes certificates and what apps read drift apart",
       "zygisk.off": "Zygisk is not running",
-      "zygisk.off.hint": "This page needs Zygisk Next running; until then the PIF settings below stay disabled and nothing is injected",
+      "zygisk.off.hint": "This page needs Zygisk running (Zygisk Next, built-in Zygisk and other implementations all count); until then the PIF settings below stay disabled and nothing is injected",
       "zygisk.roots": "Trusted root array",
       "zygisk.roots.hint": "Appends the certificate chain we currently issue when GMS, the Play Store or the test app reads vendor_required_attestation_certificates",
       "zygisk.rootsOn": "Trusted root array enabled",
@@ -1184,7 +1184,7 @@ var LANG = "zh-CN";
       "pif.patch": "Patch level", "pif.refreshed": "List refreshed",
       "pif.refresh": "Refresh list", "pif.apply": "Apply", "pif.cancel": "Discard changes", "pif.retry": "Retry",
       "pif.stateFail": "Unable to load the current configuration",
-      "pif.zygisk": "Requires Zygisk Next. Before first using PIF, reboot once if you just enabled Zygisk Next or installed or updated the module. After applying, Android restarts the affected Play services and Play Store processes as needed.",
+      "pif.zygisk": "Requires Zygisk (Zygisk Next, built-in Zygisk and other implementations all work). Before first using PIF, reboot once if you just enabled Zygisk or installed or updated the module. After applying, Android restarts the affected Play services and Play Store processes as needed.",
       "pif.enabled": "Enabled", "pif.disabled": "Disabled", "pif.none": "No device selected",
       "pif.applied": "PIF applied: {model}", "pif.disabledToast": "PIF disabled",
       "pif.noDevice": "Select a target device first", "pif.fetchFail": "Failed to load the PIF catalog: {msg}",
@@ -3236,7 +3236,6 @@ async function refreshStatus(){
   var r = await exec("awk 'NR==1{print $1}' /data/adb/ommega/run/keymint-daemon.pid 2>/dev/null;"
     + " echo '---'; pidof keystore2 2>/dev/null;"
     + " echo '---'; pidof adbrd 2>/dev/null;"
-    + " echo '---'; pidof zn-daemon 2>/dev/null;"
     + " echo '---'; cat " + MOD + "/zygisk.conf 2>/dev/null;"
     + " echo '---'; cat /data/adb/zygisksu/linker 2>/dev/null;"
     + " echo '---'; cat /data/adb/zygisksu/memory_type 2>/dev/null");
@@ -3253,12 +3252,17 @@ async function refreshStatus(){
     document.getElementById("dot-" + pair[0]).className = "dot " + (on ? "on" : "off");
     setT(document.getElementById("st-" + pair[0]), on ? "status.running" : "status.stopped");
   });
-  zygiskRunning = !!first(p[3]);
-  var conf = p[4] || "";
+  /* Zygisk 在不在跑由模块自己判断（Zygisk Next / 内置 Zygisk 等实现都认），
+     面板不再写死 `pidof zn-daemon`。 */
+  var zygiskState = null;
+  try { zygiskState = cliValue(await runCli(["--webui-zygisk-state"])); } catch (e){ zygiskState = null; }
+  if (request !== statusRequest) return;
+  zygiskRunning = !!(zygiskState && zygiskState.running);
+  var conf = p[3] || "";
   zygiskSync = !/^\s*patch_sync\s*=\s*0\s*$/im.test(conf);
   zygiskRoots = !/^\s*roots_array\s*=\s*0\s*$/im.test(conf);
-  var loader = (p[5] || "").trim() === "1" ? "builtin" : "system";
-  var memory = (p[6] || "").trim() === "1" ? "anonymous" : "default";
+  var loader = (p[4] || "").trim() === "1" ? "builtin" : "system";
+  var memory = (p[5] || "").trim() === "1" ? "anonymous" : "default";
   var loaderText = document.getElementById("zygisk-loader");
   if (loaderText) loaderText.textContent = "linker " + loader + " · memory " + memory;
   paintZygisk();
