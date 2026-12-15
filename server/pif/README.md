@@ -11,8 +11,8 @@ GET /pif/device_prop/<product>.prop -> device_prop/<product>.prop
 
 ## 维护
 
-- `device_list.json`：`[{"model": "...", "product": "..."}, ...]`，机型与 product 的对应关系
-- `device_prop/<product>.prop`：对应机型的指纹字段（FINGERPRINT / MANUFACTURER / MODEL / SECURITY_PATCH …）
+- `device_list.json`：`[{"model": "...", "display": "...", "product": "..."}, ...]`，机型与 product 的对应关系
+- `device_prop/<product>.prop`：对应机型的完整原始 build.prop，并显式写出全局身份/指纹/补丁日期和锁态属性
 
 更新方式：在服务器上按上游镜像拉一份新快照，覆盖本目录后提交；线上目录再同步一次。
 A 端只会按 `/pif/...` 这两个路径取，主机/前缀可用 config 里的 `pif_base` 覆盖。默认是
