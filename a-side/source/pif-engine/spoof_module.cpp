@@ -943,9 +943,6 @@ private:
             env->DeleteLocalRef(js);
             if (env->ExceptionCheck()) env->ExceptionClear();
         };
-        const std::string fb_product = resolved("PRODUCT");
-        const std::string fb_hardware = resolved("HARDWARE");
-
         applyStr(buildClass, build_modelField, "MODEL");
         applyStr(buildClass, build_brandField, "BRAND");
         applyStr(buildClass, build_deviceField, "DEVICE");
@@ -963,11 +960,11 @@ private:
         applyStr(buildClass, build_idField, "ID");
         applyStr(buildClass, build_displayField, "DISPLAY");
         applyStr(buildClass, build_hostField, "HOST");
-        applyStr(buildClass, build_odm_skuField, "ODM_SKU", fb_product);
-        applyStr(buildClass, build_skuField, "SKU", fb_hardware);
+        applyStr(buildClass, build_odm_skuField, "ODM_SKU");
+        applyStr(buildClass, build_skuField, "SKU");
         applyStr(buildClass, build_userField, "USER");
-        applyStr(buildClass, getField(buildClass, "SOC_MANUFACTURER", "Ljava/lang/String;"), "MANUFACTURER");
-        applyStr(buildClass, getField(buildClass, "SOC_MODEL", "Ljava/lang/String;"), "HARDWARE");
+        applyStr(buildClass, getField(buildClass, "SOC_MANUFACTURER", "Ljava/lang/String;"), "SOC_MANUFACTURER");
+        applyStr(buildClass, getField(buildClass, "SOC_MODEL", "Ljava/lang/String;"), "SOC_MODEL");
         setLong(buildClass, build_timeField, spoof_info.time);
         setStr(buildClass, build_tagsField, "release-keys");
         setStr(buildClass, build_typeField, "user");

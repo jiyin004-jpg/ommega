@@ -1858,7 +1858,12 @@ fn apply_patch_props(levels: &patch_policy::PatchLevels) {
             pairs.push((prop, value.clone()));
         }
         if let Some(epoch) = patch_policy::boot_epoch(value) {
-            pairs.push(("ro.bootimage.build.date.utc", epoch.to_string()));
+            let same_month = resetprop::read_string_property("ro.bootimage.build.date.utc")
+                .and_then(|raw| raw.trim().parse::<i64>().ok())
+                .is_some_and(|current| patch_policy::boot_epoch_matches_month(value, current));
+            if !same_month {
+                pairs.push(("ro.bootimage.build.date.utc", epoch.to_string()));
+            }
         }
     }
     let mut failed = Vec::new();

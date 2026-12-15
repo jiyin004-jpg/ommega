@@ -22,16 +22,23 @@
  *  E-mail         : vd.priv8@pm.me
  * ======================================================================
  */
+
 #include "prop_virtualizer.hpp"
 
-#include <sys/mman.h>
-#include <sys/system_properties.h>
+#include <dirent.h>
 #include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <set>
+#include <string>
 #include <vector>
 
 namespace copgvd::propvirt {
@@ -52,54 +59,10 @@ struct Override {
     std::string value;
 };
 
-Override overrideFor(const char* raw, const std::map<std::string, std::string>& v) {
-    const std::string name(raw);
-    auto get = [&](const char* k) -> std::string {
-        auto it = v.find(k);
-        return it == v.end() ? std::string() : it->second;
-    };
-    auto mapped = [&](const char* k) -> Override {
-        return {true, get(k)};
-    };
-    auto ends = [&](const char* s) {
-        const size_t n = strlen(s);
-        return name.size() >= n && name.compare(name.size() - n, n, s) == 0;
-    };
-    if (ends(".build.fingerprint"))        return mapped("FINGERPRINT");
-    if (ends(".build.id") || name == "ro.build.id") return mapped("ID");
-    if (ends(".security_patch"))           return mapped("SECURITY_PATCH");
-    if (name == "ro.product.first_api_level") return mapped("FIRST_API_LEVEL");
-    if (ends(".brand"))                    return mapped("BRAND");
-    if (ends(".model"))                    return mapped("MODEL");
-    if (ends(".device"))                   return mapped("DEVICE");
-    if (ends(".product.name") || ends(".build.product")) return mapped("PRODUCT");
-    if (ends(".manufacturer"))             return mapped("MANUFACTURER");
-    if (ends(".build.version.release"))    return mapped("ANDROID_VERSION");
-    if (ends(".build.version.incremental")) return mapped("INCREMENTAL");
-    if (name == "ro.hardware" || name == "ro.boot.hardware") return mapped("HARDWARE");
-    return {};
-}
-
-bool isTrustStateProperty(const std::string& name) {
-    static const char* const names[] = {
-        "ro.boot.verifiedbootstate",
-        "ro.boot.flash.locked",
-        "ro.boot.vbmeta.device_state",
-        "ro.boot.veritymode",
-        "ro.boot.veritymode.managed",
-    };
-    for (const char* n : names) {
-        if (name == n) return true;
-    }
-    return false;
-}
-
-bool isIdentityProperty(const std::string& name) {
-    if (isTrustStateProperty(name)) return false;
-    if (name == "ro.serialno" || name == "ro.hardware" || name == "ro.board.platform")
-        return true;
+static bool inBuildOrProductNamespace(const std::string& name) {
     static const char* const prefixes[] = {
-        "ro.boot.", "ro.soc.", "ro.product.", "ro.build."
+        "ro.product.", "ro.build.", "ro.vendor.build.", "ro.odm.build.",
+        "ro.system.build.", "ro.system_ext.build.",
     };
     for (const char* prefix : prefixes) {
         if (name.rfind(prefix, 0) == 0) return true;
@@ -107,44 +70,225 @@ bool isIdentityProperty(const std::string& name) {
     return false;
 }
 
-struct Target { const prop_info* pi; std::string value; };
-struct Ctx {
-    const std::map<std::string, std::string>* values;
-    const std::map<std::string, std::string>* build_prop;
-    std::vector<Target>* targets;
+Override overrideFor(const char* raw, const std::map<std::string, std::string>& v) {
+    const std::string name(raw);
+    auto mapped = [&](const char* k) -> Override {
+        auto it = v.find(k);
+        if (it == v.end() || it->second.empty()) return {};
+        return {true, it->second};
+    };
+    auto ends = [&](const char* s) {
+        const size_t n = strlen(s);
+        return name.size() >= n && name.compare(name.size() - n, n, s) == 0;
+    };
+    if (ends(".security_patch")) return mapped("SECURITY_PATCH");
+    if (name == "ro.hardware" || name == "ro.boot.hardware") return mapped("HARDWARE");
+    if (!inBuildOrProductNamespace(name)) return {};
+    if (ends(".build.fingerprint")) return mapped("FINGERPRINT");
+    if (ends(".build.id") || name == "ro.build.id") return mapped("ID");
+    if (name == "ro.product.first_api_level") return mapped("FIRST_API_LEVEL");
+    if (ends(".brand")) return mapped("BRAND");
+    if (ends(".model")) return mapped("MODEL");
+    if (ends(".device")) return mapped("DEVICE");
+    if (ends(".product.name") || ends(".build.product")) return mapped("PRODUCT");
+    if (ends(".manufacturer")) return mapped("MANUFACTURER");
+    if (ends(".build.version.release")) return mapped("ANDROID_VERSION");
+    if (ends(".build.version.incremental")) return mapped("INCREMENTAL");
+    return {};
+}
+
+struct Target {
+    const prop_info* pi;
+    std::string value;
 };
-struct Inner { Ctx* ctx; const prop_info* pi; };
+
+static bool shouldInjectProp(const std::string& name) {
+    if (name.rfind("ro.build.", 0) == 0 || name.rfind("ro.product.", 0) == 0 ||
+        name.rfind("ro.vendor.build.", 0) == 0 || name.rfind("ro.odm.build.", 0) == 0 ||
+        name.rfind("ro.system.build.", 0) == 0 ||
+        name.rfind("ro.system_ext.build.", 0) == 0 ||
+        name.rfind("ro.boot.", 0) == 0 || name.rfind("ro.soc.", 0) == 0 ||
+        name.rfind("ro.board.", 0) == 0 || name.rfind("ro.secure", 0) == 0) {
+        return true;
+    }
+    return name == "ro.hardware" || name == "ro.boot.hardware" ||
+           name == "ro.debuggable" || name == "ro.adb.secure";
+}
+
+static bool validKeyStart(unsigned char c) {
+    return std::isalpha(c) || c == '_';
+}
+
+static bool validKeyChar(unsigned char c) {
+    return std::isalnum(c) || c == '_' || c == '.' || c == '-' || c == '@';
+}
+
+// 直接读属性文件取当前值，避免 __system_property_foreach 把进程里所有属性区都映射出来。
+static void scanPropertyArea(const std::vector<unsigned char>& buf,
+                             const std::set<std::string>& wanted,
+                             std::map<std::string, std::string>& out) {
+    const size_t n = buf.size();
+    size_t p = 0;
+    while (p < n) {
+        if (buf[p] != 'r' || !validKeyStart(buf[p])) {
+            p++;
+            continue;
+        }
+        size_t q = p;
+        while (q < n && q - p <= 92 && validKeyChar(buf[q])) q++;
+        if (q < n && buf[q] == 0 && q - p >= 2) {
+            std::string name(reinterpret_cast<const char*>(buf.data() + p), q - p);
+            if (wanted.find(name) != wanted.end() && p >= 93) {
+                const size_t len = buf[p - 93];
+                if (len <= 91) {
+                    const size_t vstart = p - 92;
+                    if (vstart + len <= p) {
+                        bool zeroed = true;
+                        for (size_t z = vstart + len; z < p; ++z) {
+                            if (buf[z] != 0) {
+                                zeroed = false;
+                                break;
+                            }
+                        }
+                        bool printable = zeroed;
+                        for (size_t z = 0; printable && z < len; ++z) {
+                            const unsigned char c = buf[vstart + z];
+                            if (c < 0x20 || c >= 0x7f) printable = false;
+                        }
+                        if (printable) {
+                            out[name] = std::string(
+                                reinterpret_cast<const char*>(buf.data() + vstart), len);
+                        }
+                    }
+                }
+            }
+            p = q + 1;
+        } else {
+            p++;
+        }
+    }
+}
+
+static bool readWholeFile(const char* path, std::vector<unsigned char>& out) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) {
+        close(fd);
+        return false;
+    }
+    out.resize(static_cast<size_t>(st.st_size));
+    size_t got = 0;
+    while (got < out.size()) {
+        const ssize_t n = read(fd, out.data() + got, out.size() - got);
+        if (n <= 0) break;
+        got += static_cast<size_t>(n);
+    }
+    close(fd);
+    out.resize(got);
+    return got > 0;
+}
+
+// /dev/__properties__ 目录对 app 没有读权限（0711），不能 readdir。
+// 从 property_contexts 和已映射路径收集属性区文件名，再直接 open/read。
+static void collectAreaPaths(std::set<std::string>& paths) {
+    if (FILE* f = fopen("/proc/self/maps", "r")) {
+        char line[1024];
+        while (fgets(line, sizeof(line), f)) {
+            const char* p = strstr(line, "/dev/__properties__/");
+            if (!p) continue;
+            std::string path(p);
+            while (!path.empty() && (path.back() == '\n' || path.back() == ' ' ||
+                                     path.back() == '\r' || path.back() == '\t')) {
+                path.pop_back();
+            }
+            if (!path.empty()) paths.insert(path);
+        }
+        fclose(f);
+    }
+    static const char* const context_files[] = {
+        "/system/etc/selinux/plat_property_contexts",
+        "/system_ext/etc/selinux/system_ext_property_contexts",
+        "/product/etc/selinux/product_property_contexts",
+        "/vendor/etc/selinux/vendor_property_contexts",
+        "/odm/etc/selinux/odm_property_contexts",
+    };
+    std::vector<unsigned char> text;
+    for (const char* file : context_files) {
+        if (!readWholeFile(file, text)) continue;
+        const std::string content(text.begin(), text.end());
+        size_t pos = 0;
+        while (pos < content.size()) {
+            size_t end = content.find('\n', pos);
+            if (end == std::string::npos) end = content.size();
+            size_t s = pos;
+            while (s < end && (content[s] == ' ' || content[s] == '\t')) s++;
+            pos = end + 1;
+            if (s >= end || content[s] == '#') continue;
+            size_t e = s;
+            while (e < end && content[e] != ' ' && content[e] != '\t' && content[e] != '\r') e++;
+            s = e;
+            while (s < end && (content[s] == ' ' || content[s] == '\t')) s++;
+            e = s;
+            while (e < end && content[e] != ' ' && content[e] != '\t' && content[e] != '\r') e++;
+            if (e - s < 4) continue;
+            const std::string ctx = content.substr(s, e - s);
+            if (ctx.rfind("u:object_r:", 0) != 0) continue;
+            if (ctx.size() < 3 || ctx.compare(ctx.size() - 3, 3, ":s0") != 0) continue;
+            paths.insert("/dev/__properties__/" + ctx);
+        }
+    }
+}
 
 }  // namespace
 
 bool install(const std::map<std::string, std::string>& values,
              const std::map<std::string, std::string>* build_prop) {
+    if (!build_prop || build_prop->empty()) return false;
+
+    std::set<std::string> wanted;
+    for (const auto& kv : *build_prop) {
+        if (shouldInjectProp(kv.first)) wanted.insert(kv.first);
+    }
+    static const char* const mapped_names[] = {
+        "ro.build.fingerprint", "ro.build.id", "ro.build.version.release",
+        "ro.build.version.incremental", "ro.product.model", "ro.product.brand",
+        "ro.product.device", "ro.product.name", "ro.product.manufacturer",
+        "ro.product.first_api_level", "ro.hardware", "ro.boot.hardware",
+    };
+    for (const char* name : mapped_names) wanted.insert(name);
+
+    std::map<std::string, std::string> current;
+    std::vector<unsigned char> buf;
+    std::set<std::string> area_paths;
+    collectAreaPaths(area_paths);
+    for (const auto& path : area_paths) {
+        if (!readWholeFile(path.c_str(), buf)) continue;
+        scanPropertyArea(buf, wanted, current);
+    }
+
     std::vector<Target> targets;
-    Ctx ctx{&values, build_prop, &targets};
-    __system_property_foreach([](const prop_info* pi, void* c) {
-        Inner inner{static_cast<Ctx*>(c), pi};
-        __system_property_read_callback(pi, [](void* cc, const char* name, const char*, uint32_t) {
-            Inner* in = static_cast<Inner*>(cc);
-            const std::string prop_name(name);
-            if (in->ctx->build_prop) {
-                auto it = in->ctx->build_prop->find(prop_name);
-                if (it != in->ctx->build_prop->end()) {
-                    if (it->second.size() < kValueMax) {
-                        in->ctx->targets->push_back({in->pi, it->second});
-                    } else if (isIdentityProperty(prop_name)) {
-                        in->ctx->targets->push_back({in->pi, std::string()});
-                    }
-                    return;
-                }
-            }
-            Override ov = overrideFor(name, *in->ctx->values);
-            if (ov.matched && !ov.value.empty() && ov.value.size() < kValueMax) {
-                in->ctx->targets->push_back({in->pi, std::move(ov.value)});
-            } else if (isIdentityProperty(prop_name)) {
-                in->ctx->targets->push_back({in->pi, std::string()});
-            }
-        }, &inner);
-    }, &ctx);
+    for (const auto& name : wanted) {
+        std::string desired;
+        auto bit = build_prop->find(name);
+        if (bit != build_prop->end()) {
+            if (bit->second.empty()) continue;
+            desired = bit->second;
+        } else {
+            Override ov = overrideFor(name.c_str(), values);
+            if (!ov.matched || ov.value.empty()) continue;
+            desired = std::move(ov.value);
+        }
+        auto cit = current.find(name);
+        if (cit == current.end()) continue;
+        if (cit->second == desired) continue;
+        // 原生为空、模板有默认值的非身份属性不主动补写，避免和运行时状态分叉。
+        if (cit->second.empty() && !desired.empty()) continue;
+        if (desired.size() >= kValueMax) continue;
+        const prop_info* pi = __system_property_find(name.c_str());
+        if (!pi) continue;
+        targets.push_back({pi, std::move(desired)});
+    }
     if (targets.empty()) return false;
 
     std::vector<Region> regions;

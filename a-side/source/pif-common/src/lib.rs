@@ -682,7 +682,7 @@ fn parse_build_prop_source(text: &str) -> Result<SourceProfile, String> {
             None => None,
         };
     let board = first(&["ro.product.board"]);
-    let hardware = first(&["ro.hardware", "ro.boot.hardware"]).or_else(|| board.clone());
+    let hardware = first(&["ro.hardware", "ro.boot.hardware"]);
     let display_id = first(&["ro.build.display.id", "ro.product.build.id", "ro.build.id"]);
     let host = first(&["ro.build.host"]);
     let user = first(&["ro.build.user"]);

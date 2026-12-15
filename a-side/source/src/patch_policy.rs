@@ -355,6 +355,32 @@ pub fn state_source() -> Option<String> {
     })
 }
 
+/// 判断 epoch 是否落在 value（YYYY-MM-DD）的同一个 UTC 年月里。
+///
+/// boot 镜像编译日期属于设备真实值：当它和目标 boot 补丁同月时保留原值，
+/// 只有跨月伪装时才覆盖。
+pub fn boot_epoch_matches_month(value: &str, epoch: i64) -> bool {
+    let text = value.trim();
+    let (y, m) = match text.split_once('-') {
+        Some((y, rest)) => match rest.split_once('-') {
+            Some((m, _)) => (y, m),
+            None => return false,
+        },
+        None if text.len() == 8 => (&text[0..4], &text[4..6]),
+        _ => return false,
+    };
+    let (Ok(y), Ok(m)) = (y.parse::<i64>(), m.parse::<i64>()) else {
+        return false;
+    };
+    if !(1..=12).contains(&m) || !(1970..=9999).contains(&y) {
+        return false;
+    }
+    let start = days_from_civil(y, m, 1) * 86_400;
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    let end = days_from_civil(ny, nm, 1) * 86_400;
+    epoch >= start && epoch < end
+}
+
 /// boot 补丁日期转 epoch 秒：写 `ro.bootimage.build.date.utc` 用（检测器会拿它换算）。
 pub fn boot_epoch(value: &str) -> Option<i64> {
     let text = value.trim();
