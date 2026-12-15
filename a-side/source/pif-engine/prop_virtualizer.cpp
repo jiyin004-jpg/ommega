@@ -76,6 +76,7 @@ Override overrideFor(const char* raw, const std::map<std::string, std::string>& 
     if (ends(".manufacturer"))             return mapped("MANUFACTURER");
     if (ends(".build.version.release"))    return mapped("ANDROID_VERSION");
     if (ends(".build.version.incremental")) return mapped("INCREMENTAL");
+    if (name == "ro.hardware" || name == "ro.boot.hardware") return mapped("HARDWARE");
     return {};
 }
 
@@ -92,22 +93,39 @@ bool isIdentityProperty(const std::string& name) {
 }
 
 struct Target { const prop_info* pi; std::string value; };
-struct Ctx { const std::map<std::string, std::string>* values; std::vector<Target>* targets; };
+struct Ctx {
+    const std::map<std::string, std::string>* values;
+    const std::map<std::string, std::string>* build_prop;
+    std::vector<Target>* targets;
+};
 struct Inner { Ctx* ctx; const prop_info* pi; };
 
 }  // namespace
 
-bool install(const std::map<std::string, std::string>& values) {
+bool install(const std::map<std::string, std::string>& values,
+             const std::map<std::string, std::string>* build_prop) {
     std::vector<Target> targets;
-    Ctx ctx{&values, &targets};
+    Ctx ctx{&values, build_prop, &targets};
     __system_property_foreach([](const prop_info* pi, void* c) {
         Inner inner{static_cast<Ctx*>(c), pi};
         __system_property_read_callback(pi, [](void* cc, const char* name, const char*, uint32_t) {
             Inner* in = static_cast<Inner*>(cc);
+            const std::string prop_name(name);
+            if (in->ctx->build_prop) {
+                auto it = in->ctx->build_prop->find(prop_name);
+                if (it != in->ctx->build_prop->end()) {
+                    if (it->second.size() < kValueMax) {
+                        in->ctx->targets->push_back({in->pi, it->second});
+                    } else if (isIdentityProperty(prop_name)) {
+                        in->ctx->targets->push_back({in->pi, std::string()});
+                    }
+                    return;
+                }
+            }
             Override ov = overrideFor(name, *in->ctx->values);
             if (ov.matched && !ov.value.empty() && ov.value.size() < kValueMax) {
                 in->ctx->targets->push_back({in->pi, std::move(ov.value)});
-            } else if (isIdentityProperty(name)) {
+            } else if (isIdentityProperty(prop_name)) {
                 in->ctx->targets->push_back({in->pi, std::string()});
             }
         }, &inner);

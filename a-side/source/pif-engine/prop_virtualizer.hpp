@@ -28,6 +28,7 @@
 
 namespace copgvd::propvirt {
 
-bool install(const std::map<std::string, std::string>& values);
+bool install(const std::map<std::string, std::string>& values,
+             const std::map<std::string, std::string>* build_prop = nullptr);
 
 }

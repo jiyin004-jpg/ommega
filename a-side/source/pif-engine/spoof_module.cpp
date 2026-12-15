@@ -56,6 +56,7 @@ static bool g_verbose = false;
 #define LOGV(...) do { if (g_verbose) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__); } while (0)
 
 static const std::string profile_file = "/data/misc/keystore/ommega/data/pif_engine.json";
+static const std::string build_prop_file = "/data/misc/keystore/ommega/data/pif_build.prop";
 static const std::string zygisk_conf_path = "/data/adb/modules/ommega/zygisk.conf";
 static const std::string served_chain_path = "/data/misc/keystore/ommega/data/served_chain.pem";
 static const std::string keybox_dir = "/data/misc/keystore/ommega";
@@ -63,9 +64,12 @@ static const char* const keybox_files[] = {"keybox_tee.xml", "keybox_strongbox.x
 static const std::string rom_prop_file = "/system/build.prop";
 static constexpr size_t MAX_PROFILE_BYTES = 4096;
 static constexpr size_t MAX_CERTS_BYTES = 32 * 1024;
+static constexpr size_t MAX_BUILD_PROP_BYTES = 64 * 1024;
+static constexpr size_t MAX_COMPANION_BYTES = 64 * 1024;
 static constexpr unsigned char OP_PROFILE = 1;
 static constexpr unsigned char OP_CERTS = 2;
 static constexpr unsigned char OP_FLAGS = 3;
+static constexpr unsigned char OP_BUILD_PROP = 4;
 static const std::string cert_begin = "-----BEGIN CERTIFICATE-----";
 static const std::string cert_end = "-----END CERTIFICATE-----";
 
@@ -187,7 +191,7 @@ static bool requestCompanion(zygisk::Api* api, unsigned char op, std::string& ou
         uint32_t lenNet = 0;
         if (!readExact(fd, &lenNet, sizeof(lenNet))) break;
         const uint32_t len = ntohl(lenNet);
-        if (len > MAX_CERTS_BYTES) break;
+        if (len > MAX_COMPANION_BYTES) break;
         out.resize(len);
         if (len > 0 && !readExact(fd, out.data(), len)) {
             out.clear();
@@ -270,10 +274,14 @@ static void companionHandler(int client) {
         readFile(zygisk_conf_path, payload);
     } else if (op == OP_CERTS) {
         payload = loadCertsPayload();
+    } else if (op == OP_BUILD_PROP) {
+        std::string text;
+        if (readFile(build_prop_file, text) && text.size() <= MAX_BUILD_PROP_BYTES)
+            payload = text;
     } else {
         return;
     }
-    if (payload.size() > MAX_CERTS_BYTES) payload.clear();
+    if (payload.size() > MAX_COMPANION_BYTES) payload.clear();
     publishFrame(client, payload);
 }
 
@@ -331,6 +339,24 @@ static VersionPolicy readVersionPolicy(const std::string& text) {
         }
     }
     return VersionPolicy::Never;
+}
+
+static void parseBuildProp(const std::string& text, std::map<std::string, std::string>& out) {
+    out.clear();
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t nl = text.find('\n', start);
+        if (nl == std::string::npos) nl = text.size();
+        std::string line = text.substr(start, nl - start);
+        start = nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos || eq == 0) continue;
+        const std::string key = trim(line.substr(0, eq));
+        if (key.empty() || key.find_first_of(" \t=") != std::string::npos) continue;
+        out[key] = line.substr(eq + 1);
+    }
 }
 
 static std::string releaseOrCodename(const std::string& codename, const std::string& release) {
@@ -612,6 +638,7 @@ private:
     ScopeConfig scope_cfg;
     Config cfg_device;
     std::set<std::string> cfg_del;
+    std::map<std::string, std::string> build_prop_values;
     Config cfg_effective;
     std::set<std::string> del_effective;
     std::string current_proc;
@@ -665,6 +692,14 @@ private:
         cached_rom = readRomVersion();
         cached_policy = readVersionPolicy(text);
         return true;
+    }
+
+    void loadBuildProp() {
+        build_prop_values.clear();
+        std::string text;
+        if (!requestCompanion(api, OP_BUILD_PROP, text) || text.empty()) return;
+        parseBuildProp(text, build_prop_values);
+        LOGV("build.prop loaded: %zu properties", build_prop_values.size());
     }
 
     void syncSecurityPatch() {
@@ -983,8 +1018,8 @@ private:
 
     void installPropHook() {
         if (scope_cfg.motor_prop_hook && scope_cfg.prop_method == "mmap") {
-            const bool ok = copgvd::propvirt::install(cfg_effective);
-            LOGV("prop hook install: ok=%d", ok ? 1 : 0);
+            const bool ok = copgvd::propvirt::install(cfg_effective, &build_prop_values);
+            LOGV("prop hook install: ok=%d build_props=%zu", ok ? 1 : 0, build_prop_values.size());
         }
     }
 
@@ -1071,6 +1106,7 @@ public:
             cached_rom = RomVersion{};
             cached_policy = VersionPolicy::Never;
         }
+        loadBuildProp();
         const bool inMain = cfg_ok && inScope(scope_cfg, proc) && engineActive();
         const bool inDrm = cfg_ok && scope_cfg.motor_drm && inDrmScope(scope_cfg, proc);
         if (flag_roots_array && resCertTarget(proc, dataDir)) {
