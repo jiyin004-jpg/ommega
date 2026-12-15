@@ -15,6 +15,8 @@ pub const DEFAULT_INITIAL_SDK_INT: i32 = 32;
 #[serde(deny_unknown_fields)]
 pub struct DeviceEntry {
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
     pub product: String,
 }
 
@@ -122,6 +124,9 @@ struct FingerprintParts<'a> {
 impl DeviceEntry {
     pub fn validate(&self) -> Result<(), String> {
         validate_display_value("model", &self.model)?;
+        if let Some(display) = &self.display {
+            validate_display_value("display", display)?;
+        }
         validate_product(&self.product)
     }
 }
@@ -864,6 +869,7 @@ mod tests {
     fn selected() -> DeviceEntry {
         DeviceEntry {
             model: "Pixel 6".to_string(),
+            display: None,
             product: "oriole_beta".to_string(),
         }
     }
@@ -1163,6 +1169,7 @@ ro.bootimage.build.date.utc=1786343020\n";
     fn source_profile_parses_pixel_11_feed() {
         let selected = DeviceEntry {
             model: "Pixel 11 Pro XL".to_string(),
+            display: None,
             product: "kodiak_beta".to_string(),
         };
         let source = b"FINGERPRINT=google/kodiak_beta/kodiak:CANARY/ZP11.260918.007/16484274:user/release-keys\nMANUFACTURER=Google\nMODEL=Pixel 11 Pro XL\nSECURITY_PATCH=2026-10-05\nDEVICE_INITIAL_SDK_INT=37\n";
@@ -1196,6 +1203,7 @@ ro.bootimage.build.date.utc=1786343020\n";
         assert!(PifProfile::from_source(
             &DeviceEntry {
                 model: "Pixel 6 Pro".to_string(),
+                display: None,
                 product: "oriole_beta".to_string()
             },
             PROP.as_bytes(),
@@ -1204,6 +1212,7 @@ ro.bootimage.build.date.utc=1786343020\n";
         assert!(PifProfile::from_source(
             &DeviceEntry {
                 model: "Pixel 6".to_string(),
+                display: None,
                 product: "raven_beta".to_string()
             },
             PROP.as_bytes(),

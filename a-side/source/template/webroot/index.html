@@ -3707,7 +3707,7 @@ function loadPifDevices(refresh){
     (list || []).forEach(function(dev){
       var opt = document.createElement("option");
       opt.value = dev.product;
-      opt.textContent = dev.model || dev.product;
+      opt.textContent = dev.display || dev.model || dev.product;
       if (dev.model && dev.model !== dev.product) opt.dataset.detail = dev.product;
       options.appendChild(opt);
     });
