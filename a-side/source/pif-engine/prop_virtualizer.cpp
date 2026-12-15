@@ -25,7 +25,6 @@
 
 #include "prop_virtualizer.hpp"
 
-#include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -190,22 +189,15 @@ static bool readWholeFile(const char* path, std::vector<unsigned char>& out) {
 }
 
 // /dev/__properties__ 目录对 app 没有读权限（0711），不能 readdir。
-// 从 property_contexts 和已映射路径收集属性区文件名，再直接 open/read。
-static void collectAreaPaths(std::set<std::string>& paths) {
-    if (FILE* f = fopen("/proc/self/maps", "r")) {
-        char line[1024];
-        while (fgets(line, sizeof(line), f)) {
-            const char* p = strstr(line, "/dev/__properties__/");
-            if (!p) continue;
-            std::string path(p);
-            while (!path.empty() && (path.back() == '\n' || path.back() == ' ' ||
-                                     path.back() == '\r' || path.back() == '\t')) {
-                path.pop_back();
-            }
-            if (!path.empty()) paths.insert(path);
-        }
-        fclose(f);
-    }
+// 从 property_contexts 解析属性名前缀到属性上下文，按需只读相关上下文文件。
+struct PropertyContextRule {
+    std::string prefix;
+    std::string context;
+    bool exact = false;
+};
+
+static void collectPropertyContextRules(std::vector<PropertyContextRule>& rules) {
+    rules.clear();
     static const char* const context_files[] = {
         "/system/etc/selinux/plat_property_contexts",
         "/system_ext/etc/selinux/system_ext_property_contexts",
@@ -221,18 +213,95 @@ static void collectAreaPaths(std::set<std::string>& paths) {
         while (pos < content.size()) {
             size_t end = content.find('\n', pos);
             if (end == std::string::npos) end = content.size();
-            size_t s = pos;
-            while (s < end && (content[s] == ' ' || content[s] == '\t')) s++;
+            const size_t line_start = pos;
             pos = end + 1;
-            if (s >= end || content[s] == '#') continue;
+            std::string line = content.substr(line_start, end - line_start);
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+                line.pop_back();
+            }
+            size_t s = 0;
+            while (s < line.size() && (line[s] == ' ' || line[s] == '\t')) s++;
+            if (s >= line.size() || line[s] == '#') continue;
             size_t e = s;
-            while (e < end && content[e] != ' ' && content[e] != '\t' && content[e] != '\r') e++;
+            while (e < line.size() && line[e] != ' ' && line[e] != '\t') e++;
+            const std::string prefix = line.substr(s, e - s);
             s = e;
-            while (s < end && (content[s] == ' ' || content[s] == '\t')) s++;
+            while (s < line.size() && (line[s] == ' ' || line[s] == '\t')) s++;
             e = s;
-            while (e < end && content[e] != ' ' && content[e] != '\t' && content[e] != '\r') e++;
+            while (e < line.size() && line[e] != ' ' && line[e] != '\t') e++;
             if (e - s < 4) continue;
-            const std::string ctx = content.substr(s, e - s);
+            const std::string ctx = line.substr(s, e - s);
+            if (ctx.rfind("u:object_r:", 0) != 0) continue;
+            if (ctx.size() < 3 || ctx.compare(ctx.size() - 3, 3, ":s0") != 0) continue;
+            s = e;
+            while (s < line.size() && (line[s] == ' ' || line[s] == '\t')) s++;
+            const bool exact = line.compare(s, 5, "exact") == 0;
+            rules.push_back({prefix, ctx, exact});
+        }
+    }
+}
+
+static std::string resolvePropertyContext(const std::string& name,
+                                         const std::vector<PropertyContextRule>& rules) {
+    const std::string* best = nullptr;
+    size_t best_len = 0;
+    for (const auto& rule : rules) {
+        bool match = rule.exact ? name == rule.prefix
+                                : name.rfind(rule.prefix, 0) == 0;
+        if (!match) continue;
+        if (rule.prefix.size() >= best_len) {
+            best_len = rule.prefix.size();
+            best = &rule.context;
+        }
+    }
+    return best ? *best : std::string();
+}
+
+// 没有 property_contexts 可读时的兜底：从已映射路径和 context 文件里收集全部属性区。
+static void collectAreaPathsFallback(std::set<std::string>& paths) {
+    if (FILE* f = fopen("/proc/self/maps", "r")) {
+        char line[1024];
+        while (fgets(line, sizeof(line), f)) {
+            const char* p = strstr(line, "/dev/__properties__/");
+            if (!p) continue;
+            std::string path(p);
+            while (!path.empty() && (path.back() == '\n' || path.back() == ' ' ||
+                                     path.back() == '\r' || path.back() == '\t')) {
+                path.pop_back();
+            }
+            if (!path.empty()) paths.insert(path);
+        }
+        fclose(f);
+    }
+    std::vector<unsigned char> text;
+    for (const char* file : {
+             "/system/etc/selinux/plat_property_contexts",
+             "/system_ext/etc/selinux/system_ext_property_contexts",
+             "/product/etc/selinux/product_property_contexts",
+             "/vendor/etc/selinux/vendor_property_contexts",
+             "/odm/etc/selinux/odm_property_contexts",
+         }) {
+        if (!readWholeFile(file, text)) continue;
+        const std::string content(text.begin(), text.end());
+        size_t pos = 0;
+        while (pos < content.size()) {
+            size_t end = content.find('\n', pos);
+            if (end == std::string::npos) end = content.size();
+            const size_t line_start = pos;
+            pos = end + 1;
+            std::string line = content.substr(line_start, end - line_start);
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+            size_t s = 0;
+            while (s < line.size() && (line[s] == ' ' || line[s] == '\t')) s++;
+            if (s >= line.size() || line[s] == '#') continue;
+            size_t e = line.find_first_of(" \t", s);
+            if (e == std::string::npos) e = line.size();
+            s = e;
+            while (s < line.size() && (line[s] == ' ' || line[s] == '\t')) s++;
+            e = s;
+            while (e < line.size() && line[e] != ' ' && line[e] != '\t') e++;
+            if (e - s < 4) continue;
+            const std::string ctx = line.substr(s, e - s);
             if (ctx.rfind("u:object_r:", 0) != 0) continue;
             if (ctx.size() < 3 || ctx.compare(ctx.size() - 3, 3, ":s0") != 0) continue;
             paths.insert("/dev/__properties__/" + ctx);
@@ -260,11 +329,26 @@ bool install(const std::map<std::string, std::string>& values,
 
     std::map<std::string, std::string> current;
     std::vector<unsigned char> buf;
-    std::set<std::string> area_paths;
-    collectAreaPaths(area_paths);
-    for (const auto& path : area_paths) {
-        if (!readWholeFile(path.c_str(), buf)) continue;
-        scanPropertyArea(buf, wanted, current);
+    std::vector<PropertyContextRule> rules;
+    collectPropertyContextRules(rules);
+    if (!rules.empty()) {
+        std::map<std::string, std::set<std::string>> by_context;
+        for (const auto& name : wanted) {
+            const std::string ctx = resolvePropertyContext(name, rules);
+            if (!ctx.empty()) by_context[ctx].insert(name);
+        }
+        for (const auto& kv : by_context) {
+            const std::string path = "/dev/__properties__/" + kv.first;
+            if (!readWholeFile(path.c_str(), buf)) continue;
+            scanPropertyArea(buf, kv.second, current);
+        }
+    } else {
+        std::set<std::string> area_paths;
+        collectAreaPathsFallback(area_paths);
+        for (const auto& path : area_paths) {
+            if (!readWholeFile(path.c_str(), buf)) continue;
+            scanPropertyArea(buf, wanted, current);
+        }
     }
 
     std::vector<Target> targets;
