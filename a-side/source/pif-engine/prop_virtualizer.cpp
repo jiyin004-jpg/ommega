@@ -47,28 +47,48 @@ struct Region {
     bool remapped = false;
 };
 
-std::string overrideFor(const char* raw, const std::map<std::string, std::string>& v) {
+struct Override {
+    bool matched = false;
+    std::string value;
+};
+
+Override overrideFor(const char* raw, const std::map<std::string, std::string>& v) {
     const std::string name(raw);
     auto get = [&](const char* k) -> std::string {
         auto it = v.find(k);
         return it == v.end() ? std::string() : it->second;
     };
+    auto mapped = [&](const char* k) -> Override {
+        return {true, get(k)};
+    };
     auto ends = [&](const char* s) {
         const size_t n = strlen(s);
         return name.size() >= n && name.compare(name.size() - n, n, s) == 0;
     };
-    if (ends(".build.fingerprint"))        return get("FINGERPRINT");
-    if (ends(".build.id") || name == "ro.build.id") return get("ID");
-    if (ends(".security_patch"))           return get("SECURITY_PATCH");
-    if (name == "ro.product.first_api_level") return get("FIRST_API_LEVEL");
-    if (ends(".brand"))                    return get("BRAND");
-    if (ends(".model"))                    return get("MODEL");
-    if (ends(".device"))                   return get("DEVICE");
-    if (ends(".product.name") || ends(".build.product")) return get("PRODUCT");
-    if (ends(".manufacturer"))             return get("MANUFACTURER");
-    if (ends(".build.version.release"))    return get("ANDROID_VERSION");
-    if (ends(".build.version.incremental")) return get("INCREMENTAL");
-    return std::string();
+    if (ends(".build.fingerprint"))        return mapped("FINGERPRINT");
+    if (ends(".build.id") || name == "ro.build.id") return mapped("ID");
+    if (ends(".security_patch"))           return mapped("SECURITY_PATCH");
+    if (name == "ro.product.first_api_level") return mapped("FIRST_API_LEVEL");
+    if (ends(".brand"))                    return mapped("BRAND");
+    if (ends(".model"))                    return mapped("MODEL");
+    if (ends(".device"))                   return mapped("DEVICE");
+    if (ends(".product.name") || ends(".build.product")) return mapped("PRODUCT");
+    if (ends(".manufacturer"))             return mapped("MANUFACTURER");
+    if (ends(".build.version.release"))    return mapped("ANDROID_VERSION");
+    if (ends(".build.version.incremental")) return mapped("INCREMENTAL");
+    return {};
+}
+
+bool isIdentityProperty(const std::string& name) {
+    if (name == "ro.serialno" || name == "ro.hardware" || name == "ro.board.platform")
+        return true;
+    static const char* const prefixes[] = {
+        "ro.boot.", "ro.soc.", "ro.product.", "ro.build."
+    };
+    for (const char* prefix : prefixes) {
+        if (name.rfind(prefix, 0) == 0) return true;
+    }
+    return false;
 }
 
 struct Target { const prop_info* pi; std::string value; };
@@ -84,9 +104,12 @@ bool install(const std::map<std::string, std::string>& values) {
         Inner inner{static_cast<Ctx*>(c), pi};
         __system_property_read_callback(pi, [](void* cc, const char* name, const char*, uint32_t) {
             Inner* in = static_cast<Inner*>(cc);
-            std::string ov = overrideFor(name, *in->ctx->values);
-            if (!ov.empty() && ov.size() < kValueMax)
-                in->ctx->targets->push_back({in->pi, std::move(ov)});
+            Override ov = overrideFor(name, *in->ctx->values);
+            if (ov.matched && !ov.value.empty() && ov.value.size() < kValueMax) {
+                in->ctx->targets->push_back({in->pi, std::move(ov.value)});
+            } else if (isIdentityProperty(name)) {
+                in->ctx->targets->push_back({in->pi, std::string()});
+            }
         }, &inner);
     }, &ctx);
     if (targets.empty()) return false;
