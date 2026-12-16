@@ -4731,7 +4731,7 @@ if (typeof window !== "undefined" && window && typeof window.addEventListener ==
       };
       document.getElementById("pif-refresh").onclick = function(){
         runBusy("pif-refresh", t("kb.auto.working"), function(){
-          return loadPifDevices(true);
+          return loadPifDevices(true).then(refreshPifState);
         }).then(function(){ toast(t("pif.refreshed")); });
       };
       document.getElementById("pif-apply").onclick = function(){

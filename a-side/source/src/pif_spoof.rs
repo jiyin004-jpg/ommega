@@ -94,21 +94,27 @@ struct EnabledState<'a> {
 pub fn list_devices(refresh: bool) -> Result<String> {
     // 不刷新时优先用缓存：打开面板不该为了一个每天才变的列表去连 GitHub。
     // 缓存太旧（上游每天换指纹，旧的会失效）才联网一次；联网失败继续用旧的。
-    let entries = match (refresh, cached_catalog()) {
-        (false, Some(entries)) => {
-            if !catalog_cache_is_stale() {
-                entries
-            } else {
-                match download_catalog() {
-                    Ok(fresh) => fresh,
-                    Err(error) => {
-                        log::warn!("PIF catalog cache is stale and refresh failed: {error:#}");
-                        entries
-                    }
-                }
-            }
+    let entries = if refresh {
+        // 面板上的「刷新」是全部刷新：设备表、本地 profile 缓存，以及已经
+        // 启用的那份 profile 都要跟着服务器走，不能只换列表、应用时还读到旧缓存。
+        let entries = download_catalog()?;
+        if let Err(error) = clear_profile_caches() {
+            log::warn!("PIF profile cache clear failed: {error:#}");
         }
-        _ => download_catalog()?,
+        refresh_active_profile(&entries)?;
+        entries
+    } else {
+        match cached_catalog() {
+            Some(entries) if !catalog_cache_is_stale() => entries,
+            Some(entries) => match download_catalog() {
+                Ok(fresh) => fresh,
+                Err(error) => {
+                    log::warn!("PIF catalog cache is stale and refresh failed: {error:#}");
+                    entries
+                }
+            },
+            None => download_catalog()?,
+        }
     };
     serde_json::to_string(&entries).context("serialize PIF device catalog")
 }
@@ -223,6 +229,72 @@ fn fresh_cached_profile(product: &str) -> Option<String> {
 fn cached_profile_source(product: &str) -> Option<String> {
     let path = profile_cache_path(product);
     String::from_utf8(fs::read(path).ok()?).ok()
+}
+
+fn is_profile_cache_name(name: &str) -> bool {
+    name.starts_with(PROFILE_CACHE_PREFIX)
+}
+
+/// 「刷新」时把每个机型的源 profile 缓存都清掉，后续应用一定重新联网取最新。
+fn clear_profile_caches() -> Result<()> {
+    let dir = profile_path()
+        .parent()
+        .ok_or_else(|| anyhow!("PIF profile path has no parent"))?
+        .to_path_buf();
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read PIF cache directory {}", dir.display()))
+        }
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read entry in {}", dir.display()))?;
+        if !is_profile_cache_name(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("inspect PIF cache {}", entry.path().display()))?;
+        if file_type.is_file() || file_type.is_symlink() {
+            fs::remove_file(entry.path())
+                .with_context(|| format!("remove PIF cache {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// 刷新设备表后，把已经启用的 profile 也从服务器重新取一份并保留原开关；
+/// 内容没变不动进程，变了就写盘并刷掉 GMS / Play 商店进程。
+fn refresh_active_profile(entries: &[DeviceEntry]) -> Result<()> {
+    let Some(current) = load_profile(&profile_path())? else {
+        return Ok(());
+    };
+    let product = current.product.clone();
+    let Some(selected) = entries.iter().find(|entry| entry.product == product) else {
+        log::warn!("PIF profile product {product} is not in the refreshed catalog; keeping current profile");
+        return Ok(());
+    };
+    let contents = download_feed(&FeedResource::Profile(product.clone()))?;
+    let mut profile = PifProfile::from_source(selected, contents.as_bytes())
+        .map_err(anyhow::Error::msg)
+        .context("refreshed PIF profile failed validation")?;
+    profile.spoof_build = current.spoof_build;
+    profile.spoof_props = current.spoof_props;
+    profile.spoof_vending_build = current.spoof_vending_build;
+    profile.patch_day01 = current.patch_day01;
+    if let Err(error) = write_cache(&profile_cache_path(&product), &contents) {
+        log::warn!("PIF profile cache not written: {error:#}");
+    }
+    if profile == current {
+        return Ok(());
+    }
+    let _lock = ommega_data::lock_data_operation(true)?;
+    persist_profile(&profile)?;
+    ommega_data::kill_package_processes(&TARGET_PACKAGES)
+        .context("refresh processes after PIF refresh")?;
+    Ok(())
 }
 
 /// 缓存放数据根：只给面板自己的命令行读，不参与出证。
@@ -440,6 +512,16 @@ fn remove_profile() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_refresh_clears_only_profile_caches() {
+        assert!(is_profile_cache_name("pif_profile_cache_husky_beta.json"));
+        assert!(is_profile_cache_name(
+            "pif_profile_cache_v3_husky_beta.json"
+        ));
+        assert!(!is_profile_cache_name("pif_fingerprint.json"));
+        assert!(!is_profile_cache_name("pif_catalog_cache.json"));
+    }
 
     #[test]
     fn feed_url_allowlist_rejects_lookalikes() {
