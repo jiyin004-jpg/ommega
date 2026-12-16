@@ -58,6 +58,7 @@ const PROPERTY_READ_LEGACY_SYMBOL: &CStr = c"__system_property_read";
 const PROPERTY_VALUE_MAX: usize = 92;
 // AOSP prop_info's legacy value for read-only properties that exceed PROP_VALUE_MAX.
 const LONG_LEGACY_ERROR: &CStr = c"Must use __system_property_read_callback() to read";
+const BOARD_FIRST_API_LEVEL: &CStr = c"32";
 // The inline property-callback patch decodes and rewrites AArch64 instructions,
 // so its constants and helper state only exist on aarch64.  Other ABIs fall
 // back to PLT hooks (see `install_inline_property_hook`).
@@ -408,8 +409,7 @@ impl PropertyValues {
             return Some(self.fingerprint.as_c_str());
         }
         if name == b"ro.board.first_api_level" {
-            // 跟 product 那一条保持同一个值：写死 32 遇上新机型（profile 报 37）会自相矛盾。
-            return Some(self.api_level.as_c_str());
+            return Some(BOARD_FIRST_API_LEVEL);
         }
         if name == b"ro.product.first_api_level" {
             return Some(self.api_level.as_c_str());
@@ -2479,13 +2479,12 @@ mod tests {
                     .to_bytes(),
                 sdk.to_string().as_bytes()
             );
-            // board 跟 product 走同一个值，写死 32 会和 profile 报的新 sdk 打架。
             assert_eq!(
                 values
                     .value_for(b"ro.board.first_api_level")
                     .unwrap()
                     .to_bytes(),
-                sdk.to_string().as_bytes()
+                b"32"
             );
             assert!(values.value_for(b"ro.vendor.api_level").is_none());
         }
