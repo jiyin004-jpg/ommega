@@ -424,12 +424,12 @@ unsafe fn build_synthetic_br_transaction_reply_inner(
                 ResponseCode::SYSTEM_ERROR.0,
             )?));
         }
-        let allow_ommega_grant = should_allow_ommega_grant_security_level_request_with_probe(
+        let allow_ommega_grant = resolve_ommega_grant_route_for_security_level_request(
             &request,
             &decision,
             &caller,
             probe_ommega_grant,
-        )?;
+        )? == GrantRoute::Ommega;
         if !decision.allowed && !allow_ommega_grant {
             info!(
                 "event=synthetic rejected {} security-level {:?} uid={} pid={} sid='{}' target=ptr:0x{:x}/cookie:0x{:x} packages={:?} reason={:?}",

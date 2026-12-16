@@ -166,27 +166,45 @@ fn security_level_request_key(request: &ParsedSecurityLevelRequest) -> Option<&K
     }
 }
 
-fn should_allow_ommega_grant_descriptor_with_probe(
-    grant: &KeyDescriptor,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GrantRoute {
+    NotGrant,
+    Ommega,
+    System,
+}
+
+fn resolve_grant_route_with_probe(
+    grant: Option<&KeyDescriptor>,
     decision: &filter::FilterDecision,
     caller: &CallerInfo,
     mut probe: impl FnMut(&CallerInfo, &KeyDescriptor) -> anyhow::Result<bool>,
-) -> anyhow::Result<bool> {
-    if decision.allowed
-        || !matches!(
-            decision.reason,
-            FilterReason::RejectedUnknownPackage | FilterReason::RejectedNotInScope
-        )
-    {
-        return Ok(false);
+) -> anyhow::Result<GrantRoute> {
+    let Some(grant) = grant else {
+        return Ok(GrantRoute::NotGrant);
+    };
+    if grant.domain != Domain::GRANT {
+        return Ok(GrantRoute::NotGrant);
     }
 
-    if grant.domain != Domain::GRANT {
-        return Ok(false);
+    // A GRANT descriptor can point at a key owned by either backend. System
+    // components (e.g. locksettings.recoverablekeystore) create keys in System
+    // keystore and grant them to apps such as GMS, so an allowed caller must
+    // still probe ommega ownership instead of always landing in ommega.
+    let may_probe = decision.allowed
+        || matches!(
+            decision.reason,
+            FilterReason::RejectedUnknownPackage | FilterReason::RejectedNotInScope
+        );
+    if !may_probe {
+        return Ok(GrantRoute::System);
     }
 
     ensure_mirror_state_recovered()?;
-    probe(caller, grant)
+    Ok(if probe(caller, grant)? {
+        GrantRoute::Ommega
+    } else {
+        GrantRoute::System
+    })
 }
 
 fn probe_ommega_grant(caller: &CallerInfo, grant: &KeyDescriptor) -> anyhow::Result<bool> {
@@ -204,30 +222,22 @@ fn probe_ommega_grant(caller: &CallerInfo, grant: &KeyDescriptor) -> anyhow::Res
     }
 }
 
-fn should_allow_ommega_grant_service_request_with_probe(
+fn resolve_ommega_grant_route_for_service_request(
     request: &ParsedServiceRequest,
     decision: &filter::FilterDecision,
     caller: &CallerInfo,
-    mut probe: impl FnMut(&CallerInfo, &KeyDescriptor) -> anyhow::Result<bool>,
-) -> anyhow::Result<bool> {
-    let Some(grant) = service_request_key(request) else {
-        return Ok(false);
-    };
-
-    should_allow_ommega_grant_descriptor_with_probe(grant, decision, caller, &mut probe)
+    probe: impl FnMut(&CallerInfo, &KeyDescriptor) -> anyhow::Result<bool>,
+) -> anyhow::Result<GrantRoute> {
+    resolve_grant_route_with_probe(service_request_key(request), decision, caller, probe)
 }
 
-fn should_allow_ommega_grant_security_level_request_with_probe(
+fn resolve_ommega_grant_route_for_security_level_request(
     request: &ParsedSecurityLevelRequest,
     decision: &filter::FilterDecision,
     caller: &CallerInfo,
-    mut probe: impl FnMut(&CallerInfo, &KeyDescriptor) -> anyhow::Result<bool>,
-) -> anyhow::Result<bool> {
-    let Some(grant) = security_level_request_key(request) else {
-        return Ok(false);
-    };
-
-    should_allow_ommega_grant_descriptor_with_probe(grant, decision, caller, &mut probe)
+    probe: impl FnMut(&CallerInfo, &KeyDescriptor) -> anyhow::Result<bool>,
+) -> anyhow::Result<GrantRoute> {
+    resolve_grant_route_with_probe(security_level_request_key(request), decision, caller, probe)
 }
 
 fn precompute_ommega_service_mutator_reply(

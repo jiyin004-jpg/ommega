@@ -157,7 +157,7 @@ fn service_route_uses_ommega_for_key_id() {
 }
 
 #[test]
-fn unconfirmed_grant_readback_stays_rejected() {
+fn unconfirmed_grant_readback_routes_to_system() {
     let _guard = route_state_test_guard();
     let decision = crate::filter::FilterDecision {
         allowed: false,
@@ -176,22 +176,28 @@ fn unconfirmed_grant_readback_stays_rejected() {
         blob: None,
     };
 
-    assert!(!should_allow_ommega_grant_service_request_with_probe(
-        &ParsedServiceRequest::GetKeyEntry { key: grant },
-        &decision,
-        &caller,
-        |_, _| Ok(false),
-    )
-    .expect("unconfirmed grant lookup should succeed"));
-    assert!(!should_allow_ommega_grant_service_request_with_probe(
-        &ParsedServiceRequest::GetKeyEntry {
-            key: sample_key_descriptor(),
-        },
-        &decision,
-        &caller,
-        |_, _| -> anyhow::Result<bool> { panic!("non-GRANT descriptors must not be probed") },
-    )
-    .expect("non-GRANT lookup should succeed"));
+    assert_eq!(
+        resolve_ommega_grant_route_for_service_request(
+            &ParsedServiceRequest::GetKeyEntry { key: grant },
+            &decision,
+            &caller,
+            |_, _| Ok(false),
+        )
+        .expect("unconfirmed grant lookup should succeed"),
+        GrantRoute::System
+    );
+    assert_eq!(
+        resolve_ommega_grant_route_for_service_request(
+            &ParsedServiceRequest::GetKeyEntry {
+                key: sample_key_descriptor(),
+            },
+            &decision,
+            &caller,
+            |_, _| -> anyhow::Result<bool> { panic!("non-GRANT descriptors must not be probed") },
+        )
+        .expect("non-GRANT lookup should succeed"),
+        GrantRoute::NotGrant
+    );
 }
 
 #[test]
@@ -214,7 +220,7 @@ fn soft_rejected_grant_probe_error_is_fail_closed() {
         pid: 2000,
     };
 
-    let error = should_allow_ommega_grant_service_request_with_probe(
+    let error = resolve_ommega_grant_route_for_service_request(
         &ParsedServiceRequest::GetKeyEntry { key: grant },
         &decision,
         &caller,
@@ -245,17 +251,20 @@ fn soft_rejected_grant_positive_probe_works_for_service_and_security_level() {
         pid: 2000,
     };
 
-    assert!(should_allow_ommega_grant_service_request_with_probe(
-        &ParsedServiceRequest::GetKeyEntry { key: grant.clone() },
-        &decision,
-        &caller,
-        |probe_caller, probe_grant| {
-            assert_eq!(probe_caller.uid, caller.uid);
-            assert_eq!(probe_grant, &grant);
-            Ok(true)
-        },
-    )
-    .expect("positive grant probe should succeed"));
+    assert_eq!(
+        resolve_ommega_grant_route_for_service_request(
+            &ParsedServiceRequest::GetKeyEntry { key: grant.clone() },
+            &decision,
+            &caller,
+            |probe_caller, probe_grant| {
+                assert_eq!(probe_caller.uid, caller.uid);
+                assert_eq!(probe_grant, &grant);
+                Ok(true)
+            },
+        )
+        .expect("positive grant probe should succeed"),
+        GrantRoute::Ommega
+    );
 
     let grant = KeyDescriptor {
         domain: Domain::GRANT,
@@ -269,21 +278,82 @@ fn soft_rejected_grant_positive_probe_works_for_service_and_security_level() {
         packages: vec!["com.grantee".to_string()],
     };
 
-    assert!(should_allow_ommega_grant_security_level_request_with_probe(
-        &ParsedSecurityLevelRequest::CreateOperation {
-            key: grant.clone(),
-            operation_parameters: vec![],
-            forced: false,
-        },
-        &decision,
-        &caller,
-        |probe_caller, probe_grant| {
-            assert_eq!(probe_caller.uid, caller.uid);
-            assert_eq!(probe_grant, &grant);
-            Ok(true)
-        },
-    )
-    .expect("positive grant probe should succeed"));
+    assert_eq!(
+        resolve_ommega_grant_route_for_security_level_request(
+            &ParsedSecurityLevelRequest::CreateOperation {
+                key: grant.clone(),
+                operation_parameters: vec![],
+                forced: false,
+            },
+            &decision,
+            &caller,
+            |probe_caller, probe_grant| {
+                assert_eq!(probe_caller.uid, caller.uid);
+                assert_eq!(probe_grant, &grant);
+                Ok(true)
+            },
+        )
+        .expect("positive grant probe should succeed"),
+        GrantRoute::Ommega
+    );
+}
+
+#[test]
+fn allowed_grant_routes_to_its_owning_backend() {
+    let _guard = route_state_test_guard();
+    let grant = KeyDescriptor {
+        domain: Domain::GRANT,
+        nspace: 10134,
+        alias: None,
+        blob: Some(vec![1, 2, 3]),
+    };
+    let decision = crate::filter::FilterDecision {
+        allowed: true,
+        reason: crate::filter::FilterReason::GlobalScope,
+        packages: vec!["com.google.android.gms".to_string()],
+    };
+    let caller = CallerInfo {
+        uid: 10134,
+        sid: String::new(),
+        pid: 2000,
+    };
+
+    assert_eq!(
+        resolve_ommega_grant_route_for_service_request(
+            &ParsedServiceRequest::GetKeyEntry { key: grant.clone() },
+            &decision,
+            &caller,
+            |_, _| Ok(false),
+        )
+        .expect("system-owned grant probe should succeed"),
+        GrantRoute::System
+    );
+    assert_eq!(
+        resolve_ommega_grant_route_for_security_level_request(
+            &ParsedSecurityLevelRequest::CreateOperation {
+                key: grant,
+                operation_parameters: vec![],
+                forced: false,
+            },
+            &decision,
+            &caller,
+            |_, _| Ok(true),
+        )
+        .expect("ommega-owned grant probe should succeed"),
+        GrantRoute::Ommega
+    );
+    assert_eq!(
+        resolve_ommega_grant_route_for_service_request(
+            &ParsedServiceRequest::GetKeyEntry {
+                key: sample_key_descriptor(),
+            },
+            &decision,
+            &caller,
+            |_, _| -> anyhow::Result<bool> { panic!("non-GRANT descriptors must not be probed") },
+        )
+        .expect("non-GRANT lookup should succeed"),
+        GrantRoute::NotGrant
+    );
 }
 
 #[test]
@@ -306,13 +376,16 @@ fn denylisted_grant_readback_does_not_probe_ommega() {
         pid: 2000,
     };
 
-    assert!(!should_allow_ommega_grant_service_request_with_probe(
-        &ParsedServiceRequest::GetKeyEntry { key: grant },
-        &decision,
-        &caller,
-        |_, _| -> anyhow::Result<bool> {
-            panic!("denylisted callers must not probe ommega grants")
-        },
-    )
-    .expect("denylisted grant lookup should succeed"));
+    assert_eq!(
+        resolve_ommega_grant_route_for_service_request(
+            &ParsedServiceRequest::GetKeyEntry { key: grant },
+            &decision,
+            &caller,
+            |_, _| -> anyhow::Result<bool> {
+                panic!("denylisted callers must not probe ommega grants")
+            },
+        )
+        .expect("denylisted grant lookup should succeed"),
+        GrantRoute::System
+    );
 }
