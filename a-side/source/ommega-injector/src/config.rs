@@ -60,8 +60,8 @@ pub struct FilterConfig {
     pub allow_unknown_package: bool,
     /// 全局作用域：接管普通应用和绑定的系统 app 域，来自 A 端 WebUI。
     pub global_scope: bool,
-    /// 永远接管的组件：前缀以 `.` 结尾，其余按精确包名。默认见
-    /// [`crate::filter::DEFAULT_ALWAYS`]（GMS/商店、一加工程模式、小屏互联四套）。
+    /// 兼容旧配置保留；全局模式固定使用内置
+    /// [`crate::filter::DEFAULT_ALWAYS`]，不读配置覆盖。
     pub always: Vec<String>,
     /// 系统 uid 认不出调用方 pid 时的身份兜底：`SELinux 域前缀 -> 包名列表`。
     #[serde(alias = "system_sid_packages")]
@@ -320,10 +320,8 @@ fn apply_clienta_overrides(base: Arc<InjectorConfig>) -> Arc<InjectorConfig> {
         merged.filter.global_scope = value;
     }
     if let Some(list) = overrides.target.as_ref() {
-        // 非全局模式：作用域只看面板勾的那份（`target.txt`），不自动塞内置包。
-        // 全局模式：`always` 表已经覆盖工程模式那类组件，这里不再补包；
-        // 的包名命中 ROM 前缀，只有显式列入才过得了 `RejectedSystemPackage`；
-        // `GLOBAL_SCOPE_ALWAYS` 已让 GMS / 商店不算系统包，无需补。
+        // 非全局模式的作用域只看面板勾的 target.txt；全局模式不读这份名单
+        // （filter 只认内置 always 表与 ROM 系统包前缀），仍保留合并以便切回非全局模式。
         merged.scoop = list.clone();
     }
     Arc::new(merged)

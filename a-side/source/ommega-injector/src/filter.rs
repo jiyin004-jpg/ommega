@@ -1,4 +1,5 @@
 use kmr_common::consts::{AID_APP_START, AID_USER_OFFSET};
+use std::sync::OnceLock;
 
 use crate::config::FilterConfig;
 
@@ -34,15 +35,15 @@ pub enum PackageResolution {
 pub enum FilterReason {
     Disabled,
     Allowed,
-    /// `filter.global_scope` is on: an ordinary app (or an explicitly listed
-    /// component) is handled by ommega even though it is not in `scoop`.
+    /// `filter.global_scope` is on: an ordinary app or a built-in always component
+    /// is handled by ommega.
     GlobalScope,
     RejectedAndroidPackage,
     RejectedByDenylist,
     RejectedNotInScope,
     RejectedUnknownPackage,
-    /// Global scope is on, but the caller is a ROM system package that was not
-    /// listed explicitly, so it keeps using the system backend.
+    /// Global scope is on, but the caller is an unlisted ROM system package, so it
+    /// keeps using the system backend.
     RejectedSystemPackage,
 }
 
@@ -71,9 +72,8 @@ pub fn always_matches(always: &[String], package: &str) -> bool {
 }
 
 /// Package-name prefixes of ROM/vendor system components.  Global scope leaves
-/// these on the system backend (unless listed in `scoop`): they hold keys minted
-/// before ommega ran, and a ROM service losing access to them can restart the
-/// whole system.
+/// these on the system backend: they hold keys minted before ommega ran, and a
+/// ROM service losing access to them can restart the whole system.
 const SYSTEM_PACKAGE_PREFIXES: &[&str] = &[
     // "android" 精确匹配裸系统包；"android." 前缀不能省掉点号，否则
     // androidx.* 这类应用包也会被 starts_with("android") 误判成 ROM 组件。
@@ -104,12 +104,15 @@ const SYSTEM_PACKAGE_PREFIXES: &[&str] = &[
     "org.codeaurora.",
 ];
 
-/// Best-effort classification of a package as a system/ROM component.  Package
-/// names are all the filter has (the caller's ApplicationInfo is not reachable
-/// from inside keystore2), so this is a prefix heuristic; `scoop` overrides it,
-/// and `GLOBAL_SCOPE_ALWAYS` wins over the heuristic.
-fn is_system_package_name(package: &str, always: &[String]) -> bool {
-    if always_matches(always, package) {
+fn builtin_always() -> &'static [String] {
+    static BUILTIN_ALWAYS: OnceLock<Vec<String>> = OnceLock::new();
+    BUILTIN_ALWAYS.get_or_init(|| DEFAULT_ALWAYS.iter().map(|s| s.to_string()).collect())
+}
+
+/// Best-effort classification of a package as a system/ROM component using only
+/// the built-in always table and ROM prefix list.
+fn is_system_package_name(package: &str) -> bool {
+    if always_matches(builtin_always(), package) {
         return false;
     }
     SYSTEM_PACKAGE_PREFIXES.iter().any(|prefix| {
@@ -212,28 +215,19 @@ pub fn evaluate_with_sid(
             },
         };
     }
-    // 全局作用域：接管普通应用、scoop 显式列出的组件、`always` 表里的组件；其余
-    // ROM 系统包留在系统后端。deny_packages 优先以上全部。
+    // 全局作用域：只看内置规则——普通应用和内置 `always` 组件接管，其余 ROM 系统包
+    // 留在系统后端；不读 scoop/target.txt、deny_packages 或 always 覆盖。
     if config.global_scope {
         let packages = match resolution {
             PackageResolution::Known(packages) => packages,
             PackageResolution::Unknown => Vec::new(),
         };
-        let explicitly_in_scope =
-            !scoop.is_empty() && packages.iter().any(|pkg| scoop.iter().any(|s| s == pkg));
-        let denied = packages
-            .iter()
-            .any(|pkg| config.deny_packages.contains(pkg));
-        let system_like = packages
-            .iter()
-            .any(|pkg| is_system_package_name(pkg, &config.always));
-        let allowed = !denied && (explicitly_in_scope || !system_like);
+        let system_like = packages.iter().any(|pkg| is_system_package_name(pkg));
+        let allowed = !system_like;
         return FilterDecision {
             allowed,
             reason: if allowed {
                 FilterReason::GlobalScope
-            } else if denied {
-                FilterReason::RejectedByDenylist
             } else {
                 FilterReason::RejectedSystemPackage
             },

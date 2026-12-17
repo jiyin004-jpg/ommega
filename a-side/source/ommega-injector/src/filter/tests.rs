@@ -390,9 +390,8 @@ fn global_scope_intercepts_google_components_even_when_unlisted() {
 }
 
 #[test]
-fn global_scope_still_intercepts_listed_rom_components() {
-    // An explicit scoop entry also covers ROM components that the heuristic
-    // would otherwise leave alone.
+fn global_scope_ignores_scoop_for_rom_components() {
+    // 全局模式不读用户名单：列进 scoop 的 ROM 系统包也留在系统后端。
     let mut config = base_config();
     config.global_scope = true;
 
@@ -402,13 +401,13 @@ fn global_scope_still_intercepts_listed_rom_components() {
         10_400,
         PackageResolution::Known(vec!["com.zte.somecomponent".to_string()]),
     );
-    assert!(decision.allowed);
-    assert_eq!(decision.reason, FilterReason::GlobalScope);
+    assert!(!decision.allowed);
+    assert_eq!(decision.reason, FilterReason::RejectedSystemPackage);
 }
 
 #[test]
-fn global_scope_still_honours_the_denylist() {
-    // The denylist stays the escape hatch even in global scope.
+fn global_scope_ignores_the_denylist() {
+    // 全局模式不读 deny_packages：普通应用即使在 deny 里也按全局规则接管。
     let mut config = base_config();
     config.global_scope = true;
     config.deny_packages = vec!["com.blocked".to_string()];
@@ -419,8 +418,25 @@ fn global_scope_still_honours_the_denylist() {
         10_000,
         PackageResolution::Known(vec!["com.blocked".to_string()]),
     );
+    assert!(decision.allowed);
+    assert_eq!(decision.reason, FilterReason::GlobalScope);
+}
+
+#[test]
+fn global_scope_ignores_configured_always() {
+    // 全局模式的 always 只认内置默认表，不看配置覆盖。
+    let mut config = base_config();
+    config.global_scope = true;
+    config.always = vec!["com.zte.somecomponent".to_string()];
+
+    let decision = evaluate(
+        &[],
+        &config,
+        10_400,
+        PackageResolution::Known(vec!["com.zte.somecomponent".to_string()]),
+    );
     assert!(!decision.allowed);
-    assert_eq!(decision.reason, FilterReason::RejectedByDenylist);
+    assert_eq!(decision.reason, FilterReason::RejectedSystemPackage);
 }
 
 #[test]
