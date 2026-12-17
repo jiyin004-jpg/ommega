@@ -322,6 +322,16 @@ if ! grep -qiE '^[[:space:]]*debug_logging[[:space:]]*:' "$DATA_ROOT/config" 2>/
 fi
 chmod 0644 "$DATA_ROOT/config" 2>/dev/null
 
+# 数据根里的 injector.toml 缺失或版本号与模块模板不一致时，直接用模块自带模板覆盖。
+# 当前版本结构不兼容旧配置，装包时必须换掉旧文件，否则注入器启动会被判无效而禁用。
+INJECTOR_VERSION=$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$MODPATH/injector.toml" 2>/dev/null | head -n 1)
+if [ -n "$INJECTOR_VERSION" ]; then
+  if [ ! -f "$DATA_ROOT/injector.toml" ] || ! grep -Eq "^[[:space:]]*version[[:space:]]*=[[:space:]]*${INJECTOR_VERSION}[[:space:]]*(#.*)?$" "$DATA_ROOT/injector.toml" 2>/dev/null; then
+    cp -f "$MODPATH/injector.toml" "$DATA_ROOT/injector.toml" || abort "! Failed to update injector.toml"
+    chown 1017:1017 "$DATA_ROOT/injector.toml" 2>/dev/null
+  fi
+fi
+
 # injector.toml 必须 0644：注入到 SOTER 宿主（uid 1000 / system_app）的 payload 要读它。
 # 它是 0600 keystore:keystore 的时候，keystore2 那边读得到、SOTER 宿主读不到，
 # 普通认证就不出链（以前靠 /data/misc/keystore/ommega 那份 fallback 副本搭着，那份副本已经不存在了）。
