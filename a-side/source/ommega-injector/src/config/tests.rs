@@ -1,6 +1,5 @@
 use super::*;
 use std::ops::Deref;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TempConfigPath(PathBuf);
@@ -185,72 +184,38 @@ fn missing_config_is_seeded_but_invalid_startup_config_is_untouched() {
 }
 
 #[test]
-fn v1_config_migrates_to_current_and_drops_removed_fields() {
-    let path = temp_config_path("v1-migration");
-    let v1 = "\u{feff}version = 1\r\n\
-              scoop = [\"com.example.app\"]\r\n\r\n\
-              [scoop.com.example.app]\r\nmode = \"strict\"\r\n\r\n\
-              [main]\r\nenabled = false\r\nlog_level = \"trace\"\r\n\r\n\
-              [filter]\r\nenabled = true\r\nglobal_scope = false\r\n\
-              deny_packages = [\"com.blocked\"]\r\n\
-              block_android_package = false\r\nallow_unknown_package = true\r\n\
-              always = []\r\n\r\n\
-              [filter.sid_fallback]\r\nengineermode = [\"com.oplus.engineermode\"]\r\n\r\n\
-              [intercept]\r\nget_security_level = false\r\n";
-    fs::write(&*path, v1).unwrap();
-    fs::set_permissions(&*path, fs::Permissions::from_mode(0o640)).unwrap();
-
-    let loaded = load_from_path(&path, true).expect("v1 config should migrate");
-    assert_eq!(loaded.version, CURRENT_CONFIG_VERSION);
-    assert!(!loaded.main.enabled);
-    assert_eq!(loaded.main.log_level, "trace");
-    assert!(loaded.filter.enabled);
-    assert!(!loaded.filter.global_scope);
-    assert!(!loaded.intercept.get_security_level);
-
-    let migrated = fs::read_to_string(&*path).unwrap();
-    for removed in [
-        "scoop",
-        "deny_packages",
-        "block_android_package",
-        "allow_unknown_package",
-        "sid_fallback",
-        "always =",
+fn old_config_is_rejected_without_rewriting() {
+    for old in [
+        "version = 1\n[main]\nenabled = true\n",
+        "scoop = [\"com.example.app\"]\n",
+        "version = 1\n[filter]\ndeny_packages = [\"com.blocked\"]\n",
+        "version = 2\n[filter]\ndeny_packages = [\"com.blocked\"]\n",
     ] {
-        assert!(!migrated.contains(removed), "{removed} should be gone");
+        assert!(parse_config(old).is_err(), "{old}");
     }
-    let reparsed = parse_config(&migrated).expect("migrated config should parse");
-    assert_eq!(reparsed.version, CURRENT_CONFIG_VERSION);
-    assert_eq!(fs::metadata(&*path).unwrap().mode() & 0o777, 0o640);
-}
 
-#[test]
-fn v0_config_migrates_to_current() {
-    let (config, migrated) =
-        parse_versioned_config("scoop = [\"com.example.app\"]\n", true).expect("v0 should migrate");
-    assert_eq!(config.version, CURRENT_CONFIG_VERSION);
-    assert!(config.main.enabled);
-    assert!(config.filter.enabled);
-    assert!(config.filter.global_scope);
-    let rendered = migrated.expect("v0 should be rewritten");
-    assert!(rendered.contains("version = 2"));
-    assert!(!rendered.contains("scoop"));
-}
-
-#[test]
-fn reload_rejects_legacy_without_rewriting() {
-    let path = temp_config_path("reload-v1");
-    let v1 = "version = 1\n[filter]\ndeny_packages = [\"com.blocked\"]\n";
-    fs::write(&*path, v1).unwrap();
+    let path = temp_config_path("old-config");
+    let old = "version = 1\n[filter]\ndeny_packages = [\"com.blocked\"]\n";
+    fs::write(&*path, old).unwrap();
+    assert!(load_from_path(&path).is_err());
+    let loaded = load_or_seed(&path, LoadContext::Startup).unwrap();
+    assert!(!loaded.main.enabled);
+    assert_eq!(fs::read_to_string(&*path).unwrap(), old);
 
     assert!(load_or_seed(&path, LoadContext::Reload(WatchTrigger::CloseWrite)).is_none());
-    assert_eq!(fs::read_to_string(&*path).unwrap(), v1);
+    assert_eq!(fs::read_to_string(&*path).unwrap(), old);
 }
 
 #[test]
 fn unsupported_versions_are_rejected_without_rewriting() {
-    for contents in ["version = -1\n", "version = 99\n", "version = \"2\"\n"] {
-        assert!(parse_config(contents).is_err());
+    for contents in [
+        "version = -1\n",
+        "version = 99\n",
+        "version = \"2\"\n",
+        "version = 1\n",
+        "main = {}\n",
+    ] {
+        assert!(parse_config(contents).is_err(), "{contents}");
     }
 
     let path = temp_config_path("future-version");

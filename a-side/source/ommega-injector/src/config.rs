@@ -155,32 +155,6 @@ struct WritableConfig<'a> {
     intercept: &'a InterceptConfig,
 }
 
-#[derive(Deserialize)]
-struct LegacyInjectorConfig {
-    #[serde(default)]
-    main: MainConfig,
-    #[serde(default)]
-    filter: LegacyFilterConfig,
-    #[serde(default)]
-    intercept: InterceptConfig,
-}
-
-#[derive(Deserialize)]
-struct LegacyFilterConfig {
-    enabled: bool,
-    global_scope: bool,
-}
-
-impl Default for LegacyFilterConfig {
-    fn default() -> Self {
-        let defaults = FilterConfig::default();
-        Self {
-            enabled: defaults.enabled,
-            global_scope: defaults.global_scope,
-        }
-    }
-}
-
 static CONFIG: OnceLock<RwLock<Arc<InjectorConfig>>> = OnceLock::new();
 static WATCHER_STARTED: OnceLock<()> = OnceLock::new();
 static CONFIG_FILE_WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -410,7 +384,7 @@ fn config_path() -> PathBuf {
     PathBuf::from(DEFAULT_CONFIG_PATH)
 }
 
-fn load_from_path(path: &Path, allow_migration: bool) -> Result<InjectorConfig, LoadError> {
+fn load_from_path(path: &Path) -> Result<InjectorConfig, LoadError> {
     let _write_guard = CONFIG_FILE_WRITE_LOCK
         .lock()
         .map_err(|_| LoadError::Io(io::Error::other("config file write lock poisoned")))?;
@@ -421,21 +395,7 @@ fn load_from_path(path: &Path, allow_migration: bool) -> Result<InjectorConfig, 
             LoadError::Io(error)
         }
     })?;
-    let (config, migrated_contents) =
-        parse_versioned_config(&contents, allow_migration).map_err(LoadError::Parse)?;
-    if let Some(migrated_contents) = migrated_contents {
-        let (default_uid, default_gid) = default_owner(path);
-        atomic_replace_preserving_metadata(
-            path,
-            migrated_contents.as_bytes(),
-            0o600,
-            default_uid,
-            default_gid,
-        )
-        .map_err(LoadError::Io)?;
-        log::info!("migrated injector.toml to version {CURRENT_CONFIG_VERSION}");
-    }
-    Ok(config)
+    parse_current_config(&contents).map_err(LoadError::Parse)
 }
 
 fn load_with_context(
@@ -443,17 +403,14 @@ fn load_with_context(
     context: LoadContext,
 ) -> Result<RetryOutcome<InjectorConfig>, LoadError> {
     match context {
-        LoadContext::Reload(trigger) if trigger.should_retry_reads() => load_with_read_race_retry(
-            path,
-            context,
-            |path| load_from_path(path, false),
-            std::thread::sleep,
-        ),
+        LoadContext::Reload(trigger) if trigger.should_retry_reads() => {
+            load_with_read_race_retry(path, context, load_from_path, std::thread::sleep)
+        }
         LoadContext::Startup => {
-            load_from_path(path, true).map(|value| RetryOutcome { value, retries: 0 })
+            load_from_path(path).map(|value| RetryOutcome { value, retries: 0 })
         }
         LoadContext::Reload(_) => {
-            load_from_path(path, false).map(|value| RetryOutcome { value, retries: 0 })
+            load_from_path(path).map(|value| RetryOutcome { value, retries: 0 })
         }
     }
 }
@@ -570,69 +527,24 @@ fn render_config(config: &InjectorConfig) -> io::Result<String> {
 
 #[cfg(test)]
 fn parse_config(contents: &str) -> Result<InjectorConfig, String> {
-    parse_versioned_config(contents, true).map(|(config, _)| config)
+    parse_current_config(contents)
 }
 
-/// 旧配置的 `[scoop.<pkg>]` / `[scoop_details.<pkg>]` 段会与 `scoop = [...]` 数组在
-/// TOML 层冲突；迁移时改名为忽略的顶层表名，只保留仍然有效的配置项。
-fn preprocess_legacy_config(contents: &str) -> String {
-    let mut out = String::with_capacity(contents.len());
-    for line in contents.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        let leading = &line[..line.len() - trimmed.len()];
-        if trimmed.starts_with("[scoop_details.") {
-            out.push_str(leading);
-            out.push_str("[legacy");
-            out.push_str(&trimmed[1..]);
-        } else if trimmed.starts_with("[scoop.") {
-            out.push_str(leading);
-            out.push_str("[legacy_");
-            out.push_str(&trimmed[1..]);
-        } else {
-            out.push_str(line);
-        }
-    }
-    out
-}
-
-fn parse_versioned_config(
-    contents: &str,
-    allow_migration: bool,
-) -> Result<(InjectorConfig, Option<String>), String> {
+fn parse_current_config(contents: &str) -> Result<InjectorConfig, String> {
     let body = contents.strip_prefix('\u{feff}').unwrap_or(contents);
-    let legacy_body = preprocess_legacy_config(body);
-    let version: ConfigVersion = toml::from_str(&legacy_body).map_err(|error| error.to_string())?;
+    let version: ConfigVersion = toml::from_str(body).map_err(|error| error.to_string())?;
     match version.version.as_ref().map(|value| *value.get_ref()) {
-        None | Some(0) | Some(1) => {
-            if !allow_migration {
-                return Err(
-                    "legacy injector config requires an injector restart to migrate".into(),
-                );
-            }
-            let legacy: LegacyInjectorConfig =
-                toml::from_str(&legacy_body).map_err(|error| error.to_string())?;
-            let config = InjectorConfig {
-                version: CURRENT_CONFIG_VERSION,
-                main: legacy.main,
-                filter: FilterConfig {
-                    enabled: legacy.filter.enabled,
-                    global_scope: legacy.filter.global_scope,
-                },
-                intercept: legacy.intercept,
-                target_packages: Vec::new(),
-            };
-            let rendered = render_config(&config).map_err(|error| error.to_string())?;
-            Ok((config, Some(rendered)))
-        }
+        None => Err(format!(
+            "config version missing (expected {CURRENT_CONFIG_VERSION})"
+        )),
         Some(version) if version < 0 => {
             Err(format!("config version must not be negative: {version}"))
         }
         Some(version) if version == i64::from(CURRENT_CONFIG_VERSION) => {
-            let parsed: InjectorConfig = toml::from_str(body).map_err(|error| error.to_string())?;
-            Ok((parsed, None))
+            toml::from_str(body).map_err(|error| error.to_string())
         }
         Some(version) => Err(format!(
-            "config version {version} is newer than supported version {CURRENT_CONFIG_VERSION}"
+            "config version {version} is not supported (expected {CURRENT_CONFIG_VERSION})"
         )),
     }
 }
