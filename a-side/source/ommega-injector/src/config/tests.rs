@@ -59,12 +59,12 @@ fn scoped_test_config_is_nested_and_thread_local() {
 #[test]
 fn config_defaults_and_log_levels_match_contract() {
     let config = InjectorConfig::default();
+    assert_eq!(config.version, CURRENT_CONFIG_VERSION);
     assert!(config.main.enabled);
-    assert_eq!(config.scoop, default_scoop());
-    assert!(config.scoop_details.is_empty());
     assert_eq!(config.main.log_level_filter(), LevelFilter::Debug);
-    assert!(config.filter.block_android_package);
-    assert!(!config.filter.allow_unknown_package);
+    assert!(config.filter.enabled);
+    assert!(config.filter.global_scope);
+    assert!(config.target_packages.is_empty());
     assert!(config.intercept.get_security_level);
     assert!(config.intercept.get_key_entry);
     assert!(config.intercept.update_subcomponent);
@@ -83,13 +83,10 @@ fn config_defaults_and_log_levels_match_contract() {
 }
 
 #[test]
-fn parses_new_scoop_format_and_preserves_package_details() {
+fn parses_current_config_schema() {
     let parsed = parse_config(
         r#"
-scoop = ["com.example.app", "com.other.app", "com.example.app"]
-
-[scoop."com.example.app"]
-mode = "strict"
+version = 2
 
 [main]
 enabled = false
@@ -97,9 +94,7 @@ log_level = "trace"
 
 [filter]
 enabled = true
-deny_packages = ["com.blocked"]
-block_android_package = false
-allow_unknown_package = true
+global_scope = false
 
 [intercept]
 get_security_level = false
@@ -116,20 +111,10 @@ get_supplementary_attestation_info = true
     )
     .expect("config should parse");
 
-    assert_eq!(
-        parsed.scoop,
-        vec!["com.example.app".to_string(), "com.other.app".to_string()]
-    );
     assert_eq!(parsed.main.log_level_filter(), LevelFilter::Trace);
     assert!(!parsed.main.enabled);
-    assert_eq!(
-        parsed
-            .scoop_details
-            .get("com.example.app")
-            .and_then(|table| table.get("mode"))
-            .and_then(toml::Value::as_str),
-        Some("strict")
-    );
+    assert!(parsed.filter.enabled);
+    assert!(!parsed.filter.global_scope);
     assert!(!parsed.intercept.get_security_level);
     assert!(parsed.intercept.get_key_entry);
     assert!(!parsed.intercept.update_subcomponent);
@@ -143,46 +128,35 @@ get_supplementary_attestation_info = true
 }
 
 #[test]
-fn legacy_config_syntax_is_rejected() {
-    let error = parse_config(
-        r#"
-[[scope]]
-package = "com.legacy.app"
-"#,
-    )
-    .expect_err("legacy scope syntax should be rejected");
-    assert!(error.contains("unknown field"));
-
-    let error = parse_config(
-        r#"
-scoop = ["com.example.app"]
-
-[filter]
-allow_packages = ["com.legacy.app"]
-"#,
-    )
-    .expect_err("legacy allow_packages should be rejected");
-    assert!(error.contains("unknown field"));
+fn current_schema_rejects_removed_config_fields() {
+    for contents in [
+        "version = 2\n[filter]\ndeny_packages = [\"com.blocked\"]\n",
+        "version = 2\n[filter]\nallow_packages = [\"com.legacy.app\"]\n",
+        "version = 2\n[filter]\nalways = []\n",
+        "version = 2\n[filter.sid_fallback]\nengineermode = []\n",
+        "version = 2\nscoop = [\"com.example.app\"]\n",
+    ] {
+        let error = parse_config(contents).expect_err("removed field should be rejected");
+        assert!(error.contains("unknown field"), "{error}");
+    }
 }
 
 #[test]
-fn rendered_config_uses_new_scoop_format() {
-    let mut config = InjectorConfig {
-        scoop: vec!["com.example.app".to_string()],
-        ..Default::default()
-    };
-    let mut table = toml::Table::new();
-    table.insert("enabled".to_string(), toml::Value::Boolean(true));
-    config
-        .scoop_details
-        .insert("com.example.app".to_string(), table);
+fn rendered_config_round_trips() {
+    let mut config = InjectorConfig::default();
+    config.main.log_level = "trace".to_string();
+    config.filter.global_scope = false;
+    config.intercept.get_security_level = false;
 
     let rendered = render_config(&config).expect("config should render");
-    assert!(rendered.contains("scoop = ["));
-    assert!(rendered.contains("[scoop.com.example.app]"));
-    assert!(!rendered.contains("[[scope]]"));
+    assert!(rendered.contains("version = 2"));
+    assert!(!rendered.contains("scoop"));
+    assert!(!rendered.contains("deny_packages"));
+    assert!(!rendered.contains("sid_fallback"));
     let reparsed = parse_config(&rendered).expect("rendered config should parse");
-    assert_eq!(reparsed.scoop_details, config.scoop_details);
+    assert_eq!(reparsed.main.log_level, "trace");
+    assert!(!reparsed.filter.global_scope);
+    assert!(!reparsed.intercept.get_security_level);
 }
 
 #[test]
@@ -195,7 +169,7 @@ fn missing_config_is_seeded_but_invalid_startup_config_is_untouched() {
 
     let on_disk = fs::read_to_string(&*path).expect("written config should be readable");
     let reparsed = parse_config(&on_disk).expect("written config should parse");
-    assert_eq!(reparsed.scoop, loaded.scoop);
+    assert_eq!(reparsed.version, loaded.version);
 
     let path = temp_config_path("invalid");
     let invalid = "[main\nbroken";
@@ -211,60 +185,76 @@ fn missing_config_is_seeded_but_invalid_startup_config_is_untouched() {
 }
 
 #[test]
-fn v0_config_migrates_through_public_scoop_syntax_and_preserves_mode() {
-    let path = temp_config_path("v0-migration");
-    let v0 = "\u{feff}scoop = [\"com.example.app\"]\r\n\r\n\
-              [scoop.com.example.app]\r\nmode = \"strict\"\r\n";
-    fs::write(&*path, v0).unwrap();
+fn v1_config_migrates_to_current_and_drops_removed_fields() {
+    let path = temp_config_path("v1-migration");
+    let v1 = "\u{feff}version = 1\r\n\
+              scoop = [\"com.example.app\"]\r\n\r\n\
+              [scoop.com.example.app]\r\nmode = \"strict\"\r\n\r\n\
+              [main]\r\nenabled = false\r\nlog_level = \"trace\"\r\n\r\n\
+              [filter]\r\nenabled = true\r\nglobal_scope = false\r\n\
+              deny_packages = [\"com.blocked\"]\r\n\
+              block_android_package = false\r\nallow_unknown_package = true\r\n\
+              always = []\r\n\r\n\
+              [filter.sid_fallback]\r\nengineermode = [\"com.oplus.engineermode\"]\r\n\r\n\
+              [intercept]\r\nget_security_level = false\r\n";
+    fs::write(&*path, v1).unwrap();
     fs::set_permissions(&*path, fs::Permissions::from_mode(0o640)).unwrap();
 
-    let loaded = load_from_path(&path, true).expect("v0 config should migrate");
+    let loaded = load_from_path(&path, true).expect("v1 config should migrate");
     assert_eq!(loaded.version, CURRENT_CONFIG_VERSION);
-    assert_eq!(
-        loaded
-            .scoop_details
-            .get("com.example.app")
-            .and_then(|table| table.get("mode"))
-            .and_then(toml::Value::as_str),
-        Some("strict")
-    );
+    assert!(!loaded.main.enabled);
+    assert_eq!(loaded.main.log_level, "trace");
+    assert!(loaded.filter.enabled);
+    assert!(!loaded.filter.global_scope);
+    assert!(!loaded.intercept.get_security_level);
 
     let migrated = fs::read_to_string(&*path).unwrap();
-    assert_eq!(
-        migrated,
-        v0.replacen('\u{feff}', "\u{feff}version = 1\r\n", 1)
-    );
+    for removed in [
+        "scoop",
+        "deny_packages",
+        "block_android_package",
+        "allow_unknown_package",
+        "sid_fallback",
+        "always =",
+    ] {
+        assert!(!migrated.contains(removed), "{removed} should be gone");
+    }
+    let reparsed = parse_config(&migrated).expect("migrated config should parse");
+    assert_eq!(reparsed.version, CURRENT_CONFIG_VERSION);
     assert_eq!(fs::metadata(&*path).unwrap().mode() & 0o777, 0o640);
 }
 
 #[test]
-fn explicit_v0_migration_only_replaces_the_version_value() {
-    let v0 = "# keep this comment\nversion = 0 # and this one\nscoop = [\"com.example.app\"]\n";
-    let (_, migrated) = parse_versioned_config(v0, true).expect("v0 config should migrate");
-    assert_eq!(
-        migrated.as_deref(),
-        Some("# keep this comment\nversion = 1 # and this one\nscoop = [\"com.example.app\"]\n")
-    );
+fn v0_config_migrates_to_current() {
+    let (config, migrated) =
+        parse_versioned_config("scoop = [\"com.example.app\"]\n", true).expect("v0 should migrate");
+    assert_eq!(config.version, CURRENT_CONFIG_VERSION);
+    assert!(config.main.enabled);
+    assert!(config.filter.enabled);
+    assert!(config.filter.global_scope);
+    let rendered = migrated.expect("v0 should be rewritten");
+    assert!(rendered.contains("version = 2"));
+    assert!(!rendered.contains("scoop"));
 }
 
 #[test]
-fn reload_rejects_v0_without_rewriting() {
-    let path = temp_config_path("reload-v0");
-    let v0 = "scoop = [\"com.example.app\"]\n";
-    fs::write(&*path, v0).unwrap();
+fn reload_rejects_legacy_without_rewriting() {
+    let path = temp_config_path("reload-v1");
+    let v1 = "version = 1\n[filter]\ndeny_packages = [\"com.blocked\"]\n";
+    fs::write(&*path, v1).unwrap();
 
     assert!(load_or_seed(&path, LoadContext::Reload(WatchTrigger::CloseWrite)).is_none());
-    assert_eq!(fs::read_to_string(&*path).unwrap(), v0);
+    assert_eq!(fs::read_to_string(&*path).unwrap(), v1);
 }
 
 #[test]
 fn unsupported_versions_are_rejected_without_rewriting() {
-    for contents in ["version = -1\n", "version = 2\n", "version = \"1\"\n"] {
+    for contents in ["version = -1\n", "version = 99\n", "version = \"2\"\n"] {
         assert!(parse_config(contents).is_err());
     }
 
     let path = temp_config_path("future-version");
-    let future = "version = 2\n";
+    let future = "version = 99\n";
     fs::write(&*path, future).unwrap();
     let loaded = load_or_seed(&path, LoadContext::Startup).unwrap();
     assert!(!loaded.main.enabled);
@@ -272,10 +262,25 @@ fn unsupported_versions_are_rejected_without_rewriting() {
 }
 
 #[test]
-fn template_scope_matches_default_scope() {
+fn template_matches_current_schema() {
     let template = include_str!("../../../template/injector.toml");
     let parsed = parse_config(template).expect("template injector config should parse");
-    assert_eq!(parsed.scoop, default_scoop());
+    assert_eq!(parsed.version, CURRENT_CONFIG_VERSION);
+    assert!(parsed.filter.enabled);
+    assert!(parsed.filter.global_scope);
+    for removed in [
+        "deny_packages",
+        "allow_unknown_package",
+        "block_android_package",
+        "sid_fallback",
+        "always =",
+        "scoop =",
+    ] {
+        assert!(
+            !template.contains(removed),
+            "{removed} should not be in template"
+        );
+    }
 }
 
 #[test]
@@ -372,7 +377,7 @@ fn target_file_tells_unset_from_empty() {
     assert_eq!(
         read_target_file(&path),
         Some(Vec::new()),
-        "面板一个都没勾：空文件也是明确结果，不能当成没配过去回退默认 scoop"
+        "面板一个都没勾：空文件是明确的空名单"
     );
 
     fs::write(
@@ -393,40 +398,6 @@ fn target_file_tells_unset_from_empty() {
     assert_eq!(
         read_target_file(Path::new("/definitely/not/there/target.txt")),
         None,
-        "文件不存在才返回 None，由调用处保留 injector.toml 的默认 scoop"
-    );
-}
-
-/// 面板保存的 target.txt 会整个替掉默认 scoop，但工程模式那类「系统 uid + `_app`
-/// 域」的应用必须始终保留：它们的包名是 `system_like`，不在 scoop 里就会被
-/// `RejectedSystemPackage` 挡回去，工模里的 attestation 就拿不到我们的链。
-#[test]
-fn system_uid_apps_stay_in_scope_when_the_panel_replaces_the_list() {
-    let base = InjectorConfig::default();
-    let kept: Vec<String> = base
-        .filter
-        .sid_fallback
-        .values()
-        .flatten()
-        .cloned()
-        .collect();
-    assert!(
-        kept.iter().any(|pkg| pkg == "com.oplus.engineermode"),
-        "默认配置里应当有工程模式"
-    );
-
-    // 面板只勾了一个普通应用。
-    let mut effective = vec!["com.example.app".to_string()];
-    for packages in base.filter.sid_fallback.values() {
-        for pkg in packages {
-            if !pkg.is_empty() && !effective.iter().any(|existing| existing == pkg) {
-                effective.push(pkg.clone());
-            }
-        }
-    }
-    assert!(effective.contains(&"com.example.app".to_string()));
-    assert!(
-        effective.contains(&"com.oplus.engineermode".to_string()),
-        "工程模式必须跟着留在 scoop 里"
+        "文件不存在返回 None，调用处按空名单处理"
     );
 }

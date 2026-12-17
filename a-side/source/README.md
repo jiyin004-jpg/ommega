@@ -88,10 +88,12 @@ module's own `ommega-inject` one-shot commands:
 ### Global scope (intercept every caller)
 
 `global_scope: true` in that same `config` file — or the checkbox in the
-WebUI's remote-config dialog — makes the injector handle **every** caller: the
-`scoop` list, `target.txt`, `deny_packages`, the android-package rule and the
-unknown-package rule are all skipped. `[filter].enabled = false` remains the
-only way to turn interception off completely.
+WebUI's remote-config dialog — makes the injector use built-in rules only and
+ignore every user-configured package list including `target.txt`: ordinary apps
+and the built-in always components (GMS / Play Store / OnePlus engineering mode
+/ Xiaomi continuity services) are intercepted, while other ROM system packages
+and system processes stay on the system backend. `[filter].enabled = false`
+remains the only way to turn interception off completely.
 
 It is re-read on every event, so toggling it takes effect immediately, with no
 restart of the injector or keystore2. Whether a handled request is served

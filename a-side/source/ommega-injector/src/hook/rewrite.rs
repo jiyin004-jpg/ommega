@@ -99,7 +99,7 @@ fn evaluate_caller(
 ) -> crate::filter::FilterDecision {
     let uid = caller.uid as u32;
     let preflight = filter::evaluate_with_sid(
-        &cfg.scoop,
+        &cfg.target_packages,
         &cfg.filter,
         uid,
         &caller.sid,
@@ -124,7 +124,7 @@ fn evaluate_caller(
         ipc::resolve_packages_for_uid(uid)
     };
     let decision = filter::evaluate_with_sid(
-        &cfg.scoop,
+        &cfg.target_packages,
         &cfg.filter,
         uid,
         &caller.sid,

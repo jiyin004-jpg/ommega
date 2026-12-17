@@ -3017,7 +3017,7 @@ async function refreshCount(){
   if (request !== countRequest) return;
   var lines = r.stdout.split("\n");
   if (Number(r.errno) !== 0){
-    lines = (await targetExists()) ? null : await defaultScopePackages();
+    lines = (await targetExists()) ? null : [];
   }
   if (request === countRequest) paintListedCount(lines);
 }
@@ -3078,8 +3078,8 @@ async function reloadAppFiles(){
     "echo '---S---'; if [ -e " + SYSTEMAPP + " ]; then cat " + SYSTEMAPP + " || exit 1; fi");
   var parts = r.stdout.split("---S---");
   if (Number(r.errno) !== 0 || parts.length !== 2) throw new Error(r.stderr || t("toast.readSettings"));
-  // 仅首次未创建名单时使用默认值；用户保存的空文件表示未勾选任何应用。
-  var lines = parts[0].trim() === "---MISSING---" ? await defaultScopePackages() : parts[0].split("\n");
+  // 名单没有内置默认值：未创建或空文件都表示未勾选任何应用。
+  var lines = parts[0].trim() === "---MISSING---" ? [] : parts[0].split("\n");
   if (request === countRequest) paintListedCount(lines);
   var gen = [], hack = [], norm = [];
   lines.forEach(function(line){
@@ -3097,17 +3097,6 @@ async function reloadAppFiles(){
 async function targetExists(){
   var r = await exec("test -f " + TARGET + " && echo yes");
   return /yes/.test(r.stdout || "");
-}
-/* injector.toml 里的 scoop 默认值（跟模块自带配置同一个源）。 */
-async function defaultScopePackages(){
-  var r = await exec("sed -n '/^scoop/,/^]/p' " + MODDIR + "/injector.toml 2>/dev/null");
-  if (Number(r.errno) !== 0) throw new Error(t("toast.readSettings"));
-  var out = new Set();
-  (r.stdout || "").split("\n").forEach(function(line){
-    var m = line.match(/"([A-Za-z0-9_.]+)"/);
-    if (m) out.add(m[1]);
-  });
-  return Array.from(out);
 }
 async function loadApps(){
   if (appListState === "loading" || appListState === "saving") return;

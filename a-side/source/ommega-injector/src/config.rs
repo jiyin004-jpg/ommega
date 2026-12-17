@@ -6,7 +6,6 @@ use kmr_common::runtime::{
 };
 use log::LevelFilter;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,10 +13,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_CONFIG_PATH: &str = "/data/misc/keystore/ommega/injector.toml";
-/// Legacy A-side per-app interception list.  Each non-comment line is a package
-/// name (optional `!`/`?` suffix) or a `[keybox]` scope header; the listed
-/// packages become the effective scoop.  Single data location, no copy: the
-/// webroot UI writes via `/data/adb/ommega/ommegadata`, uid 1017 payload reads it.
+/// 面板维护的唯一接管包名来源：每行一个包名（可选 `!`/`?` 后缀）。
+/// 数据目录与面板通过 `/data/adb/ommega/ommegadata` 软链写的是同一份。
 const CLIENTA_TARGET_PATH: &str = "/data/misc/keystore/ommega/target.txt";
 /// Legacy A-side flat config (same directory as `target.txt`), written by the
 /// webroot UI and read by the keymint daemon.  The injector reads only its
@@ -27,7 +24,7 @@ const CLIENTA_CONFIG_PATH: &str = "/data/misc/keystore/ommega/config";
 /// 必须落在 `/data/misc` 下：SOTER 宿主是 uid 1000 的 system_app，进不去
 /// `/data/adb`（0700 root）；`/data/misc/keystore/ommega` 是 system_data_file，读得动。
 const CLIENTA_LOG_FLAG_PATH: &str = "/data/misc/keystore/ommega/log_flag";
-const CURRENT_CONFIG_VERSION: u32 = 1;
+const CURRENT_CONFIG_VERSION: u32 = 2;
 const REPLACE_SAVE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const REPLACE_SAVE_RETRY_LIMIT: usize = 10;
 
@@ -35,11 +32,12 @@ const REPLACE_SAVE_RETRY_LIMIT: usize = 10;
 #[serde(default, deny_unknown_fields)]
 pub struct InjectorConfig {
     pub version: u32,
-    pub scoop: Vec<String>,
-    pub scoop_details: BTreeMap<String, toml::Table>,
     pub main: MainConfig,
     pub filter: FilterConfig,
     pub intercept: InterceptConfig,
+    /// 运行时从 `target.txt` 读入的接管名单；不进 `injector.toml`。
+    #[serde(skip)]
+    pub target_packages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -55,25 +53,8 @@ pub struct MainConfig {
 #[serde(deny_unknown_fields)]
 pub struct FilterConfig {
     pub enabled: bool,
-    pub deny_packages: Vec<String>,
-    pub block_android_package: bool,
-    pub allow_unknown_package: bool,
-    /// 全局作用域：接管普通应用和绑定的系统 app 域，来自 A 端 WebUI。
+    /// 全局作用域：按内置规则接管普通应用，忽略 target.txt，来自 A 端 WebUI。
     pub global_scope: bool,
-    /// 兼容旧配置保留；全局模式固定使用内置
-    /// [`crate::filter::DEFAULT_ALWAYS`]，不读配置覆盖。
-    pub always: Vec<String>,
-    /// 系统 uid 认不出调用方 pid 时的身份兜底：`SELinux 域前缀 -> 包名列表`。
-    #[serde(alias = "system_sid_packages")]
-    pub sid_fallback: BTreeMap<String, Vec<String>>,
-    /// 旧的“放行系统 uid 的域前缀”，已被身份解析取代；只为老配置还能读进来。
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub allow_system_sids: Vec<String>,
-    /// 旧的“系统 uid 里按包名放行”，已被 `always` 取代；只为老配置还能读进来。
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub system_uid_scope: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -96,18 +77,12 @@ impl Default for InjectorConfig {
     fn default() -> Self {
         Self {
             version: CURRENT_CONFIG_VERSION,
-            scoop: default_scoop(),
-            scoop_details: BTreeMap::new(),
             main: MainConfig::default(),
             filter: FilterConfig::default(),
             intercept: InterceptConfig::default(),
+            target_packages: Vec::new(),
         }
     }
-}
-
-fn default_scoop() -> Vec<String> {
-    // 出厂作用域为空；作用域只来自面板写的 `target.txt`。
-    Vec::new()
 }
 
 impl Default for MainConfig {
@@ -123,21 +98,7 @@ impl Default for FilterConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            deny_packages: Vec::new(),
-            block_android_package: true,
-            allow_unknown_package: false,
-            // 默认开：接管 app uid 和绑定的系统 app 域。
             global_scope: true,
-            always: crate::filter::DEFAULT_ALWAYS
-                .iter()
-                .map(|entry| entry.to_string())
-                .collect(),
-            sid_fallback: BTreeMap::from([(
-                "engineermode".to_string(),
-                vec!["com.oplus.engineermode".to_string()],
-            )]),
-            allow_system_sids: Vec::new(),
-            system_uid_scope: Vec::new(),
         }
     }
 }
@@ -182,11 +143,6 @@ enum LoadContext {
 }
 
 #[derive(Deserialize)]
-struct ScoopHeaderValue {
-    package: String,
-}
-
-#[derive(Deserialize)]
 struct ConfigVersion {
     version: Option<toml::Spanned<i64>>,
 }
@@ -194,10 +150,35 @@ struct ConfigVersion {
 #[derive(Serialize)]
 struct WritableConfig<'a> {
     version: u32,
-    scoop: &'a [String],
     main: &'a MainConfig,
     filter: &'a FilterConfig,
     intercept: &'a InterceptConfig,
+}
+
+#[derive(Deserialize)]
+struct LegacyInjectorConfig {
+    #[serde(default)]
+    main: MainConfig,
+    #[serde(default)]
+    filter: LegacyFilterConfig,
+    #[serde(default)]
+    intercept: InterceptConfig,
+}
+
+#[derive(Deserialize)]
+struct LegacyFilterConfig {
+    enabled: bool,
+    global_scope: bool,
+}
+
+impl Default for LegacyFilterConfig {
+    fn default() -> Self {
+        let defaults = FilterConfig::default();
+        Self {
+            enabled: defaults.enabled,
+            global_scope: defaults.global_scope,
+        }
+    }
 }
 
 static CONFIG: OnceLock<RwLock<Arc<InjectorConfig>>> = OnceLock::new();
@@ -267,11 +248,8 @@ pub fn get() -> Arc<InjectorConfig> {
 const CLIENTA_OVERRIDE_TTL: Duration = Duration::from_millis(200);
 
 struct ClientaOverrides {
-    /// `target.txt` 里的包名（已去重、已脱掉 `!`/`?` 后缀）。
-    ///
-    /// `None` = 文件不存在或读不出来，沿用 `injector.toml` 的 `scoop`；`Some(vec![])`
-    /// = 面板明确一个都没勾，这时候就不接管任何包。
-    target: Option<Vec<String>>,
+    /// `target.txt` 里的包名（已去重、已脱掉 `!`/`?` 后缀）；文件不存在或读不出来为空。
+    target: Vec<String>,
     scope_override: Option<bool>,
 }
 
@@ -300,36 +278,27 @@ fn clienta_overrides() -> Arc<ClientaOverrides> {
     fresh
 }
 
-/// 把 legacy A-side 文件叠加到有效配置上：`target.txt` 的包名直接替换 `scoop`
-/// （文件在但为空 = 一个都不勾；文件不存在 = 保持原列表），扁平 `config` 的
-/// `global_scope` 键切换「接管所有应用」。读不到文件就保持基础配置不变。
+/// 把面板文件叠加到有效配置上：`target.txt` 是唯一的接管包名来源，扁平 `config`
+/// 的 `global_scope` 键切换全局模式（有该键时覆盖 `injector.toml`）。
 fn apply_clienta_overrides(base: Arc<InjectorConfig>) -> Arc<InjectorConfig> {
     let overrides = clienta_overrides();
-    // Tri-state: a `global_scope` key present in the flat config wins; when it is
-    // absent the `injector.toml` value is kept.  The WebUI always writes the key.
     let scope_changed = overrides
         .scope_override
         .is_some_and(|value| value != base.filter.global_scope);
-    // 作用域的唯一事实源是面板写的 `target.txt`：文件在（哪怕空的）就以它为准，
-    // 只有文件根本不存在时才回退到 `injector.toml` 的默认值。
-    if overrides.target.is_none() && !scope_changed {
+    if overrides.target.is_empty() && !scope_changed {
         return base;
     }
     let mut merged = (*base).clone();
     if let Some(value) = overrides.scope_override {
         merged.filter.global_scope = value;
     }
-    if let Some(list) = overrides.target.as_ref() {
-        // 非全局模式的作用域只看面板勾的 target.txt；全局模式不读这份名单
-        // （filter 只认内置 always 表与 ROM 系统包前缀），仍保留合并以便切回非全局模式。
-        merged.scoop = list.clone();
-    }
+    merged.target_packages = overrides.target.clone();
     Arc::new(merged)
 }
 
-/// `target.txt` 里的包名（只做内部去重并保留顺序）；文件不存在或读不出来 → `None`。
-fn read_clienta_target() -> Option<Vec<String>> {
-    read_target_file(Path::new(CLIENTA_TARGET_PATH))
+/// `target.txt` 里的包名（只做内部去重并保留顺序）；文件不存在或读不出来为空。
+fn read_clienta_target() -> Vec<String> {
+    read_target_file(Path::new(CLIENTA_TARGET_PATH)).unwrap_or_default()
 }
 
 /// 读数据根里的一份配置/开关文件。
@@ -585,32 +554,17 @@ fn default_owner(path: &Path) -> (u32, u32) {
 
 fn render_config(config: &InjectorConfig) -> io::Result<String> {
     let mut contents = String::from(
-        "# With `[filter].enabled = true`, a UID is intercepted when any package\n\
-         # sharing that UID is listed in `scoop`.\n\
-         # Filter deny settings still apply to every package resolved for the UID.\n\n",
+        "# `target.txt` is the only interception package list (written by the panel).\n\
+         # With `[filter].enabled = true`, non-global mode intercepts packages listed there.\n\n",
     );
     let base = toml::to_string_pretty(&WritableConfig {
         version: config.version,
-        scoop: &config.scoop,
         main: &config.main,
         filter: &config.filter,
         intercept: &config.intercept,
     })
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     contents.push_str(&base);
-
-    for (package, table) in &config.scoop_details {
-        contents.push('\n');
-        contents.push_str("[scoop.");
-        contents.push_str(package);
-        contents.push_str("]\n");
-        if !table.is_empty() {
-            let table_body = toml::to_string_pretty(table)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            contents.push_str(&table_body);
-        }
-    }
-
     Ok(contents)
 }
 
@@ -619,149 +573,68 @@ fn parse_config(contents: &str) -> Result<InjectorConfig, String> {
     parse_versioned_config(contents, true).map(|(config, _)| config)
 }
 
+/// 旧配置的 `[scoop.<pkg>]` / `[scoop_details.<pkg>]` 段会与 `scoop = [...]` 数组在
+/// TOML 层冲突；迁移时改名为忽略的顶层表名，只保留仍然有效的配置项。
+fn preprocess_legacy_config(contents: &str) -> String {
+    let mut out = String::with_capacity(contents.len());
+    for line in contents.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let leading = &line[..line.len() - trimmed.len()];
+        if trimmed.starts_with("[scoop_details.") {
+            out.push_str(leading);
+            out.push_str("[legacy");
+            out.push_str(&trimmed[1..]);
+        } else if trimmed.starts_with("[scoop.") {
+            out.push_str(leading);
+            out.push_str("[legacy_");
+            out.push_str(&trimmed[1..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 fn parse_versioned_config(
     contents: &str,
     allow_migration: bool,
 ) -> Result<(InjectorConfig, Option<String>), String> {
-    let without_bom = contents.strip_prefix('\u{feff}').unwrap_or(contents);
-    let bom_len = contents.len() - without_bom.len();
-    let preprocessed = preprocess_config(without_bom)?;
-    let version: ConfigVersion =
-        toml::from_str(&preprocessed).map_err(|error| error.to_string())?;
-    let migrated = match version.version {
-        None => {
+    let body = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    let legacy_body = preprocess_legacy_config(body);
+    let version: ConfigVersion = toml::from_str(&legacy_body).map_err(|error| error.to_string())?;
+    match version.version.as_ref().map(|value| *value.get_ref()) {
+        None | Some(0) | Some(1) => {
             if !allow_migration {
                 return Err(
-                    "injector config version 0 requires an injector restart to migrate".into(),
+                    "legacy injector config requires an injector restart to migrate".into(),
                 );
             }
-            Some(insert_config_version(contents, bom_len))
+            let legacy: LegacyInjectorConfig =
+                toml::from_str(&legacy_body).map_err(|error| error.to_string())?;
+            let config = InjectorConfig {
+                version: CURRENT_CONFIG_VERSION,
+                main: legacy.main,
+                filter: FilterConfig {
+                    enabled: legacy.filter.enabled,
+                    global_scope: legacy.filter.global_scope,
+                },
+                intercept: legacy.intercept,
+                target_packages: Vec::new(),
+            };
+            let rendered = render_config(&config).map_err(|error| error.to_string())?;
+            Ok((config, Some(rendered)))
         }
-        Some(version) => match *version.get_ref() {
-            0 if allow_migration => {
-                let span = version.span();
-                let mut migrated = contents.to_string();
-                migrated.replace_range(span.start + bom_len..span.end + bom_len, "1");
-                Some(migrated)
-            }
-            0 => {
-                return Err(
-                    "injector config version 0 requires an injector restart to migrate".into(),
-                )
-            }
-            version if version == i64::from(CURRENT_CONFIG_VERSION) => None,
-            version if version < 0 => {
-                return Err(format!("config version must not be negative: {version}"))
-            }
-            version => {
-                return Err(format!(
-                "config version {version} is newer than supported version {CURRENT_CONFIG_VERSION}"
-            ))
-            }
-        },
-    };
-    let candidate = migrated.as_deref().unwrap_or(contents);
-    let candidate = candidate.strip_prefix('\u{feff}').unwrap_or(candidate);
-    let preprocessed = preprocess_config(candidate)?;
-    let parsed: InjectorConfig =
-        toml::from_str(&preprocessed).map_err(|error| error.to_string())?;
-    Ok((parsed.normalized(), migrated))
-}
-
-fn insert_config_version(contents: &str, bom_len: usize) -> String {
-    let newline = if contents.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let mut migrated = String::with_capacity(contents.len() + 12);
-    migrated.push_str(&contents[..bom_len]);
-    migrated.push_str("version = 1");
-    migrated.push_str(newline);
-    migrated.push_str(&contents[bom_len..]);
-    migrated
-}
-
-fn preprocess_config(contents: &str) -> Result<String, String> {
-    let mut rewritten = String::with_capacity(contents.len());
-    for (line_no, line) in contents.split_inclusive('\n').enumerate() {
-        let (body, ending) = match line.strip_suffix('\n') {
-            Some(body) => (body, "\n"),
-            None => (line, ""),
-        };
-        rewritten.push_str(&rewrite_scoop_header(body, line_no + 1)?);
-        rewritten.push_str(ending);
-    }
-    Ok(rewritten)
-}
-
-fn rewrite_scoop_header(line: &str, line_no: usize) -> Result<String, String> {
-    let trimmed = line.trim_start();
-    if trimmed.starts_with("[[") || !trimmed.starts_with("[scoop.") {
-        return Ok(line.to_string());
-    }
-
-    let leading = &line[..line.len() - trimmed.len()];
-    let Some(close_idx) = trimmed.find(']') else {
-        return Err(format!(
-            "line {line_no}: unterminated [scoop.<package>] header"
-        ));
-    };
-    let header = &trimmed[..=close_idx];
-    let trailer = &trimmed[close_idx + 1..];
-    let header_body = &header[1..header.len() - 1];
-    let package_fragment = header_body
-        .strip_prefix("scoop.")
-        .ok_or_else(|| format!("line {line_no}: invalid scoop header"))?;
-    let package = decode_scoop_package_header(package_fragment.trim(), line_no)?;
-
-    Ok(format!("{leading}[scoop_details.{package:?}]{trailer}"))
-}
-
-fn decode_scoop_package_header(fragment: &str, line_no: usize) -> Result<String, String> {
-    if fragment.is_empty() {
-        return Err(format!("line {line_no}: empty scoop package name"));
-    }
-
-    if (fragment.starts_with('"') && fragment.ends_with('"'))
-        || (fragment.starts_with('\'') && fragment.ends_with('\''))
-    {
-        let wrapped = format!("package = {fragment}");
-        let decoded: ScoopHeaderValue =
-            toml::from_str(&wrapped).map_err(|error| format!("line {line_no}: {error}"))?;
-        let package = decoded.package.trim();
-        if package.is_empty() {
-            return Err(format!("line {line_no}: empty scoop package name"));
+        Some(version) if version < 0 => {
+            Err(format!("config version must not be negative: {version}"))
         }
-        return Ok(package.to_string());
-    }
-
-    Ok(fragment.to_string())
-}
-
-fn normalize_packages(packages: Vec<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut normalized = Vec::new();
-    for package in packages {
-        let package = package.trim();
-        if !package.is_empty() && seen.insert(package.to_string()) {
-            normalized.push(package.to_string());
+        Some(version) if version == i64::from(CURRENT_CONFIG_VERSION) => {
+            let parsed: InjectorConfig = toml::from_str(body).map_err(|error| error.to_string())?;
+            Ok((parsed, None))
         }
+        Some(version) => Err(format!(
+            "config version {version} is newer than supported version {CURRENT_CONFIG_VERSION}"
+        )),
     }
-    normalized
-}
-
-fn normalize_scoop_details(
-    details: BTreeMap<String, toml::Table>,
-) -> BTreeMap<String, toml::Table> {
-    let mut normalized = BTreeMap::new();
-    for (package, table) in details {
-        let package = package.trim();
-        if !package.is_empty() {
-            normalized.insert(package.to_string(), table);
-        }
-    }
-    normalized
 }
 
 fn start_watcher(path: PathBuf) {
@@ -850,14 +723,6 @@ pub fn parse_level_filter(value: &str) -> Option<LevelFilter> {
 impl MainConfig {
     pub fn log_level_filter(&self) -> LevelFilter {
         parse_level_filter(&self.log_level).unwrap_or(LevelFilter::Debug)
-    }
-}
-
-impl InjectorConfig {
-    fn normalized(mut self) -> Self {
-        self.scoop = normalize_packages(self.scoop);
-        self.scoop_details = normalize_scoop_details(self.scoop_details);
-        self
     }
 }
 

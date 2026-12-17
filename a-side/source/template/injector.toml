@@ -1,7 +1,7 @@
-# `[filter].enabled = true` 时，UID 下任一包在作用域里就接管。
-# 作用域只有一处来源：`/data/misc/keystore/ommega/target.txt`。
+# `target.txt` 是唯一的用户接管名单（面板维护）。
+# 非全局模式下，`[filter].enabled = true` 时名单里的包才接管；全局模式不读名单。
 
-version = 1
+version = 2
 
 [main]
 enabled = true
@@ -9,20 +9,10 @@ log_level = "debug"
 
 [filter]
 enabled = true
-deny_packages = []
-block_android_package = true
-allow_unknown_package = false
-# 全局作用域：接管普通应用和内置 always 组件；其余 ROM 系统包和系统进程
-# 走系统后端。全局模式下不读 target.txt、deny_packages 或 always 配置。
-# 由面板写入。
+# 全局作用域：按内置规则接管普通应用和内置 always 组件（GMS / 谷歌商店 /
+# 一加工程模式 / 小米互传·镜像·互联服务·MiTrustService）；其余 ROM 系统包
+# 和系统进程走系统后端。由面板写入。
 global_scope = true
-
-# 内置 always 组件固定为 GMS / 谷歌商店 / 一加工程模式 / 小米互传·镜像·互联服务·
-# MiTrustService；全局模式不接受配置覆盖。
-
-# 系统 uid 认不出调用方 pid 时的身份兜底：SELinux 域前缀 -> 包名列表。
-[filter.sid_fallback]
-engineermode = ["com.oplus.engineermode"]
 
 [intercept]
 get_security_level = true

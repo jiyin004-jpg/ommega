@@ -39,7 +39,6 @@ pub enum FilterReason {
     /// is handled by ommega.
     GlobalScope,
     RejectedAndroidPackage,
-    RejectedByDenylist,
     RejectedNotInScope,
     RejectedUnknownPackage,
     /// Global scope is on, but the caller is an unlisted ROM system package, so it
@@ -61,7 +60,7 @@ pub const DEFAULT_ALWAYS: &[&str] = &[
 ];
 
 /// `always` 表命中：前缀项以 `.` 结尾，其余精确匹配。
-pub fn always_matches(always: &[String], package: &str) -> bool {
+fn always_matches(always: &[String], package: &str) -> bool {
     always.iter().any(|entry| {
         if entry.ends_with('.') {
             package.starts_with(entry.as_str())
@@ -134,35 +133,36 @@ pub struct FilterDecision {
     pub packages: Vec<String>,
 }
 
-/// 系统 uid 认不出 pid 时的身份兜底（见 [`FilterConfig::sid_fallback`]）。
+/// 系统 uid 认不出 pid 时的内置身份兜底：SELinux 域前缀 -> 包名。
 ///
 /// `getKeyAttestationApplicationId` 对 uid 1000 返回空，包名解析不出来，按包
-/// 判定的 scope 就永远命不中；这里把域映射回包名，后面照常走 scope 判定。
-pub fn sid_mapped_packages(sid: &str, config: &FilterConfig) -> Vec<String> {
+/// 判定的名单就永远命不中；这里把域映射回包名，后面照常走 scope 判定。
+const BUILTIN_SID_PACKAGES: &[(&str, &[&str])] = &[("engineermode", &["com.oplus.engineermode"])];
+
+pub fn sid_mapped_packages(sid: &str) -> Vec<String> {
     let domain = sid.split(':').nth(2).unwrap_or("");
     if domain.is_empty() {
         return Vec::new();
     }
-    config
-        .sid_fallback
+    BUILTIN_SID_PACKAGES
         .iter()
-        .filter(|(prefix, _)| !prefix.is_empty() && domain.contains(prefix.as_str()))
-        .flat_map(|(_, packages)| packages.iter().cloned())
+        .filter(|(prefix, _)| !prefix.is_empty() && domain.contains(*prefix))
+        .flat_map(|(_, packages)| packages.iter().map(|pkg| (*pkg).to_string()))
         .collect()
 }
 
 pub fn evaluate(
-    scoop: &[String],
+    target_packages: &[String],
     config: &FilterConfig,
     uid: u32,
     resolution: PackageResolution,
 ) -> FilterDecision {
-    evaluate_with_sid(scoop, config, uid, "", resolution)
+    evaluate_with_sid(target_packages, config, uid, "", resolution)
 }
 
 /// [`evaluate`] 带调用方 SELinux 上下文：系统 uid 认不出 pid 时用域→包兜底。
 pub fn evaluate_with_sid(
-    scoop: &[String],
+    target_packages: &[String],
     config: &FilterConfig,
     uid: u32,
     sid: &str,
@@ -170,9 +170,9 @@ pub fn evaluate_with_sid(
 ) -> FilterDecision {
     let mut resolution = resolution;
     // 系统 uid 的 ROM app：uid 1000 解析出来的是「所有系统包 + android」，直接按它
-    // 判定两头不占好——`android` 前缀会把每笔调用当平台流量拒掉，scoop 里也永远
+    // 判定两头不占好——`android` 前缀会把每笔调用当平台流量拒掉，target.txt 里也永远
     // 对不上。sid 命中映射时就用映射的包名整个换掉，之后照常走 scope 判定。
-    let mapped = sid_mapped_packages(sid, config);
+    let mapped = sid_mapped_packages(sid);
     if !mapped.is_empty() {
         resolution = PackageResolution::Known(mapped);
     }
@@ -196,16 +196,11 @@ pub fn evaluate_with_sid(
     }
 
     // Non-app callers (uid < AID_APP_START: init, system_server, keystore
-    // itself, root, shell) always stay on the system backend, global scope or
-    // not.  Intercepting system_server's own keystore traffic during boot makes
-    // the system take a reply it cannot use and restart - observed on-device as
-    // "boots and immediately powers off/reboots" with `global_scope: true`.
-    // 系统 uid 的闸门：认不出身份就整片放行到系统后端（system_server、keystore 自己
-    // 的流量接管了会开机重启）。认出来了（比如按 pid 读到 com.xiaomi.mi_connect_service）
-    // 就照下面的 scope 规则统一判，不再有系统 uid 专属的旁路。
+    // itself, root, shell) with an unresolved identity stay on the system
+    // backend; intercepting them during boot makes the system restart.
     let system_uid_unresolved =
         uid % AID_USER_OFFSET < AID_APP_START && matches!(resolution, PackageResolution::Unknown);
-    if config.block_android_package && system_uid_unresolved {
+    if system_uid_unresolved {
         return FilterDecision {
             allowed: false,
             reason: FilterReason::RejectedAndroidPackage,
@@ -215,8 +210,8 @@ pub fn evaluate_with_sid(
             },
         };
     }
-    // 全局作用域：只看内置规则——普通应用和内置 `always` 组件接管，其余 ROM 系统包
-    // 留在系统后端；不读 scoop/target.txt、deny_packages 或 always 覆盖。
+
+    // 全局作用域：不读任何用户配置，只按内置 always 表与 ROM 系统包前缀判定。
     if config.global_scope {
         let packages = match resolution {
             PackageResolution::Known(packages) => packages,
@@ -235,50 +230,23 @@ pub fn evaluate_with_sid(
         };
     }
 
-    // 系统 uid 的闸门：认不出身份就整片放行到系统后端（system_server、keystore 自己
-    // 的流量接管了会开机重启）。认出来了（比如按 pid 读到 com.xiaomi.mi_connect_service）
-    // 就照下面的 scope 规则统一判，不再有系统 uid 专属的旁路。
-    let system_uid_unresolved =
-        uid % AID_USER_OFFSET < AID_APP_START && matches!(resolution, PackageResolution::Unknown);
-    if config.block_android_package && system_uid_unresolved {
-        return FilterDecision {
-            allowed: false,
-            reason: FilterReason::RejectedAndroidPackage,
-            packages: match resolution {
-                PackageResolution::Known(packages) => packages,
-                PackageResolution::Unknown => Vec::new(),
-            },
-        };
-    }
-
     let packages = match resolution {
         PackageResolution::Known(packages) => packages,
         PackageResolution::Unknown => {
-            let allowed = config.allow_unknown_package;
             return FilterDecision {
-                allowed,
-                reason: if allowed {
-                    FilterReason::Allowed
-                } else {
-                    FilterReason::RejectedUnknownPackage
-                },
+                allowed: false,
+                reason: FilterReason::RejectedUnknownPackage,
                 packages: Vec::new(),
             };
         }
     };
 
-    let reason = if config.block_android_package
-        && packages
-            .iter()
-            .any(|pkg| pkg == "android" || pkg.starts_with("android."))
+    let reason = if packages
+        .iter()
+        .any(|pkg| pkg == "android" || pkg.starts_with("android."))
     {
         FilterReason::RejectedAndroidPackage
-    } else if packages
-        .iter()
-        .any(|pkg| config.deny_packages.contains(pkg))
-    {
-        FilterReason::RejectedByDenylist
-    } else if !packages.iter().any(|pkg| scoop.contains(pkg)) {
+    } else if !packages.iter().any(|pkg| target_packages.contains(pkg)) {
         FilterReason::RejectedNotInScope
     } else {
         FilterReason::Allowed

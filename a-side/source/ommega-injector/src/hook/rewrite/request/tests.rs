@@ -357,7 +357,7 @@ fn allowed_grant_routes_to_its_owning_backend() {
 }
 
 #[test]
-fn denylisted_grant_readback_does_not_probe_ommega() {
+fn rejected_caller_grant_readback_does_not_probe_ommega() {
     let _guard = route_state_test_guard();
     let grant = KeyDescriptor {
         domain: Domain::GRANT,
@@ -367,7 +367,7 @@ fn denylisted_grant_readback_does_not_probe_ommega() {
     };
     let decision = crate::filter::FilterDecision {
         allowed: false,
-        reason: crate::filter::FilterReason::RejectedByDenylist,
+        reason: crate::filter::FilterReason::RejectedSystemPackage,
         packages: vec!["com.blocked".to_string()],
     };
     let caller = CallerInfo {
@@ -382,7 +382,7 @@ fn denylisted_grant_readback_does_not_probe_ommega() {
             &decision,
             &caller,
             |_, _| -> anyhow::Result<bool> {
-                panic!("denylisted callers must not probe ommega grants")
+                panic!("rejected callers must not probe ommega grants")
             },
         )
         .expect("denylisted grant lookup should succeed"),

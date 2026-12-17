@@ -71,9 +71,9 @@ WebUI 的「设置」里多了两项（都走模块内的 `ommega-inject` 一次
 ### 全局接管（`global_scope`）
 
 同一个 `config` 里写 `global_scope: true`（或者在 WebUI 的远程配置对话框里勾上），
-注入器就会处理**每一个**调用方：`scoop` 列表、`target.txt`、`deny_packages`、
-安卓包名规则和未知包名规则全部跳过。想彻底关掉接管，只剩
-`[filter].enabled = false` 这一条路。
+注入器就只按内置规则判定，忽略包括 `target.txt` 在内的所有用户配置包名：普通应用和
+内置 always 组件（GMS / 谷歌商店 / 一加工程模式 / 小米互联等）接管，其余 ROM 系统包
+和系统进程走系统后端。想彻底关掉接管，只剩 `[filter].enabled = false` 这一条路。
 
 它是每条事件现读的，所以开关立即生效，不用重启注入器或 keystore2。一笔被接管的请求
 最后由本地还是远程中继来答复，是别处决定的，**不**随这个开关变。
