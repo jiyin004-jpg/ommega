@@ -406,6 +406,10 @@
       border-top:4px solid currentColor;opacity:.6}
   .row button.btn{flex:0 0 28%;max-width:100px;min-height:40px;padding:5px;text-align:center}
   .hint{color:var(--dim);font-size:12px;line-height:1.5;margin:6px 0 0}
+  #apps-dirty:not([hidden]){padding:10px 12px;border:1px solid var(--warn);border-radius:var(--radius-input);background:var(--warn);color:var(--bg);font-weight:750;margin:0 0 12px}
+  #save-apps.has-unsaved{border-color:var(--warn);box-shadow:0 0 0 2px color-mix(in srgb,var(--warn) 30%,transparent)}
+  #remote-dirty:not([hidden]){padding:10px 12px;border:1px solid var(--warn);border-radius:var(--radius-input);background:color-mix(in srgb,var(--warn) 12%,var(--card));color:var(--fg);font-weight:700}
+  #save-remote.has-unsaved{border-color:var(--warn);box-shadow:0 0 0 2px color-mix(in srgb,var(--warn) 30%,transparent)}
   /* 应用列表 */
   .toolbar{display:flex;gap:8px;flex-wrap:wrap;margin:4px 0 12px}
   .search{width:100%;min-height:46px;padding:9px 13px;border:1px solid var(--btn-line);border-radius:var(--radius-input);
@@ -718,6 +722,7 @@
     <div class="apps-scroll" id="apps-scroll">
       <div class="page-content">
         <div class="card">
+          <p id="apps-dirty" class="hint" role="status" aria-live="polite" hidden>有未保存的应用更改，请保存后离开此页。</p>
           <div class="apps-list-count"><span data-i18n="overview.listed"></span><strong id="app-count">—</strong></div>
           <input type="search" id="app-search" class="search" autocomplete="off" spellcheck="false" data-i18n-ph="apps.search" data-i18n-label="apps.search">
           <div class="toolbar">
@@ -748,9 +753,12 @@
         <button type="button" data-open-settings="patch" aria-pressed="false" aria-controls="settings-patch" data-i18n="tab.patch"></button>
         <button type="button" data-open-settings="pif" aria-pressed="false" aria-controls="settings-pif" data-i18n="tab.pif"></button>
       </div>
+      <p class="hint settings-guidance">配置按运行、密钥、补丁与完整性分组。切换选项前查看卡片内的生效时机；涉及系统声明或密钥材料的操作会在操作处提示影响。</p>
 
       <div id="settings-remote" data-settings-pane>
         <div class="card">
+          <p id="remote-dirty" class="hint" role="status" aria-live="polite" hidden>有未保存的更改，请保存后离开此页。</p>
+          <p class="hint" role="note">运行配置会影响设备间的转发行为。保存成功表示配置已写入，若页面提示重启后生效，请按提示重启相关服务。</p>
           <div id="grp-remote"></div>
           <div class="acts">
             <button class="btn primary" id="save-remote" data-i18n="remote.save"></button>
@@ -763,6 +771,7 @@
       <div id="settings-keys" data-settings-pane hidden>
         <div class="card">
           <h2 data-i18n="kb.title"></h2>
+          <p class="hint" role="note">密钥箱与 SOTER 材料会影响依赖硬件密钥的应用。替换前确认来源可信，并保留可恢复的备份。</p>
           <div class="row"><div class="name"><b data-i18n="kb.auto"></b><small data-i18n="kb.auto.hint"></small></div>
             <button class="btn sm" id="kb-auto" data-i18n="act.use"></button></div>
           <div class="row"><div class="name"><b data-i18n="kb.fromFile"></b><small data-i18n="kb.fromFile.hint"></small></div>
@@ -839,6 +848,8 @@
       <div id="settings-patch" data-settings-pane hidden>
         <div class="card patch-card">
           <h2 data-i18n="patch.title"></h2>
+          <p id="patch-dirty" class="hint" role="status" aria-live="polite" hidden>有未保存的更改，请保存后离开此页。</p>
+          <p class="hint" role="note">补丁与设备身份参数会改变应用读取到的系统信息。建议一次只调整相关字段，保存后检查当前状态与应用兼容性。</p>
           <div id="grp-patch"></div>
           <p class="hint" data-i18n="patch.current"></p>
           <div id="patch-summary"></div>
@@ -887,7 +898,7 @@
       </div>
 
       <div id="settings-pif" data-settings-pane hidden>
-        <div id="zygisk-off-overlay" aria-hidden="true"><span data-i18n="zygisk.off.overlay"></span></div>
+        <div id="zygisk-off-overlay" role="status" aria-live="polite"><span>未安装或未运行 Zygisk</span></div>
         <div class="card" id="zygisk-card">
           <h2 data-i18n="zygisk.title"></h2>
           <div class="kv"><span data-i18n="zygisk.state"></span><span id="zygisk-state">-</span></div>
@@ -901,6 +912,7 @@
         </div>
         <div class="card">
           <h2 data-i18n="pif.title"></h2>
+          <p class="hint" role="note">完整性配置会影响应用看到的设备与补丁信息。更改后使用“应用”提交，观察下方当前状态；出现异常可取消未提交更改或关闭功能。</p>
           <div class="row"><div class="name"><b id="pif-enable-label" data-i18n="pif.enable"></b><small data-i18n="pif.zygisk"></small></div>
             <button type="button" class="sw" id="pif-enable" data-key="pif_enable" role="switch" aria-labelledby="pif-enable-label" aria-checked="false" disabled></button></div>
           <fieldset class="tool-fieldset" id="pif-options" hidden>
@@ -2721,6 +2733,7 @@ function renderRemote(conf){
   });
   savedConfig = conf;
   paintOverviewConfig(conf);
+  updateRemoteDirty();
 }
 function collectRemote(){
   var vals = {};
@@ -2734,6 +2747,20 @@ function collectRemote(){
   });
   return vals;
 }
+function updateRemoteDirty(){
+  var notice = document.getElementById("remote-dirty");
+  if (!notice || !savedConfig) return;
+  var vals = collectRemote();
+  var dirty = REMOTE_FIELDS.some(function(f){ return vals[f.key] !== savedConfig[f.key]; });
+  notice.hidden = !dirty;
+  document.getElementById("save-remote").classList.toggle("has-unsaved", dirty);
+  document.getElementById("save-remote").setAttribute("aria-label", dirty ? "保存，有未保存的更改" : "保存");
+}
+document.addEventListener("input", function(e){ if (e.target && e.target.closest("#grp-remote")) updateRemoteDirty(); });
+document.addEventListener("click", function(e){ if (e.target && e.target.closest("#grp-remote .sw")) setTimeout(updateRemoteDirty, 0); });
+document.addEventListener("input", function(e){
+  if (e.target && e.target.closest("#patch-manual")) document.getElementById("patch-dirty").hidden = false;
+});
 
 /* --------------------------------- 应用 --------------------------------- */
 /* 列表只在完整读取成功后可写。加载、保存互斥，失败时保留上次的列表供查看。 */
@@ -2748,8 +2775,18 @@ function setAppListState(state){
   var list = document.getElementById("applist");
   list.toggleAttribute("inert", state === "saving" || state === "failed");
   list.setAttribute("aria-busy", String(busy));
+  updateAppsDirty();
 }
 function appSelection(a){ return a.checked ? a.mode : "off"; }
+function updateAppsDirty(){
+  var notice = document.getElementById("apps-dirty");
+  var save = document.getElementById("save-apps");
+  if (!notice || !save) return;
+  var dirty = appRows.some(function(a){ return appSelection(a) !== a.savedPick; });
+  notice.hidden = !dirty;
+  save.classList.toggle("has-unsaved", dirty);
+  save.setAttribute("aria-label", dirty ? "保存应用，有未保存的更改" : "保存应用");
+}
 function selectVisibleApps(checked){
   if (appListState !== "ready") return;
   visibleApps().forEach(function(a){ a.checked = checked; });
@@ -2871,6 +2908,7 @@ function openPick(a, btn){
     if (btn.parentNode) btn.parentNode.className = "app" + (a.checked ? " on" : " off");
     paintPick(btn, v);
     updateCount();
+    updateAppsDirty();
   });
 }
 /* 关于里的语言选择：按钮只写当前语言名，菜单列出全部；选中后 setLang 会整套重绘。 */
@@ -3001,6 +3039,7 @@ function renderApps(){
   appWinStart = appWinEnd = -1;
   paintAppsWindow(true);
   updateCount();
+  updateAppsDirty();
 }
 function updateCount(){
   var n = appRows.filter(function(a){ return a.checked; }).length;
@@ -4095,6 +4134,7 @@ async function saveSettings(action){
     }
     refreshPatchSummary();
     toast(t("toast.saved") + note);
+    if (!remote) document.getElementById("patch-dirty").hidden = true;
     if (sync) refreshSoter().catch(function(){});
     if (remote) setTimeout(function(){ refreshStatus().catch(function(){}); }, 2000);
   } catch (e){
