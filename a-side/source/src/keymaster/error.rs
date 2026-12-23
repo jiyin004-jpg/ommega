@@ -199,8 +199,18 @@ pub fn into_logged_binder(e: anyhow::Error) -> BinderStatus {
 /// `system/security/keystore2/src/security_level.rs` 判 AOSP）。写回 AOSP 的相对路径：
 /// 跟真机一致，也不把自己的推导链摆给调用方看。
 fn normalize_source_path(text: &str) -> String {
-    text.replace("src\\keymaster\\", "system/security/keystore2/src/")
-        .replace("src/keymaster/", "system/security/keystore2/src/")
+    // 影子里的 `db.rs` 在 AOSP 叫 `database.rs`，直接改前缀会漏出
+    // `keystore2/src/db.rs` 这个 OhMyKeymint 指纹（A9）。
+    text.replace(
+        "src\\keymaster\\db.rs",
+        "system/security/keystore2/src/database.rs",
+    )
+    .replace(
+        "src/keymaster/db.rs",
+        "system/security/keystore2/src/database.rs",
+    )
+    .replace("src\\keymaster\\", "system/security/keystore2/src/")
+    .replace("src/keymaster/", "system/security/keystore2/src/")
 }
 
 /// This function turns an anyhow error into an optional CString.
