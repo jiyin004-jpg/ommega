@@ -1233,15 +1233,16 @@ impl crate::KeyMintTa {
             ));
         }
 
+        let wrapping_key_chars =
+            tag::characteristics_at(&characteristics, self.hw_info.security_level)?;
+
         // Decrypt the masked transport key, using an RSA key. (Only RSA wrapping keys are supported
         // by the spec, as RSA is the only algorithm supporting asymmetric decryption.)
         let masked_transport_key = match key_material {
             KeyMaterial::Rsa(key) => {
                 // Check the requirements on the wrapping key characterisitcs
-                let decrypt_mode = tag::check_rsa_wrapping_key_params(
-                    tag::characteristics_at(&characteristics, self.hw_info.security_level)?,
-                    unwrapping_params,
-                )?;
+                let decrypt_mode =
+                    tag::check_rsa_wrapping_key_params(wrapping_key_chars, unwrapping_params)?;
 
                 // Decrypt the masked and encrypted transport key
                 let mut crypto_op = self.imp.rsa.begin_decrypt(key, decrypt_mode)?;
@@ -1249,6 +1250,37 @@ impl crate::KeyMintTa {
                     .as_mut()
                     .update(secure_key_wrapper.encrypted_transport_key)?;
                 crypto_op.finish()?
+            }
+            KeyMaterial::Remote(remote_key) => {
+                // The wrapping key's private half lives on the B-side TEE (it was minted
+                // remotely because it carries an attestation challenge / attestation key).
+                // B authorizes DECRYPT on RSA-OAEP keys, so forward the OAEP transport-key
+                // decryption there and run the rest of the unwrap/import locally.
+                let algorithm =
+                    remote_wrapping_key_algorithm(wrapping_key_chars, unwrapping_params)?;
+                let backend = self.dev.remote.as_ref().ok_or_else(|| {
+                    km_err!(
+                        UnknownError,
+                        "remote key used but no remote backend configured"
+                    )
+                })?;
+                if !backend.enabled() {
+                    return Err(km_err!(UnknownError, "remote backend disabled"));
+                }
+                let decrypted = backend.decrypt(
+                    &remote_key.alias,
+                    secure_key_wrapper.encrypted_transport_key,
+                    &algorithm,
+                    remote_key.device_id.as_deref(),
+                );
+                if let Err(error) = &decrypted {
+                    error!(
+                        "remote import_wrapped_key decrypt failed alias={} algorithm={algorithm}: {error:?}",
+                        remote_key.alias
+                    );
+                }
+                decrypted?
+                    .ok_or_else(|| km_err!(UnknownError, "remote wrapped-key decrypt failed"))?
             }
             _ => {
                 return Err(km_err!(
@@ -1539,6 +1571,14 @@ fn needs_attestation_ids(params: &[KeyParam]) -> bool {
                 | KeyParam::AttestationIdModel(_)
         )
     })
+}
+
+/// Validate a remote wrapping key's characteristics/params and build the
+/// algorithm string the B-side `decrypt` task understands (e.g.
+/// `RSA/OAEP/SHA-256/MGF1-SHA1`).
+fn remote_wrapping_key_algorithm(chars: &[KeyParam], params: &[KeyParam]) -> Result<String, Error> {
+    tag::check_rsa_wrapping_key_params(chars, params)?;
+    crate::operation::remote_decrypt_algorithm(chars, params)
 }
 
 /// Allocate an independent 128-bit random identity for a remote key.
@@ -1937,5 +1977,36 @@ mod remote_alias_tests {
         let serial = derive_remote_serial(&first, b"same challenge");
         assert_eq!(serial, derive_remote_serial(&first, b"same challenge"));
         assert_ne!(serial, derive_remote_serial(&second, b"same challenge"));
+    }
+
+    #[test]
+    fn remote_wrapping_key_algorithm_matches_b_side_oaep_default() {
+        use kmr_wire::keymint::{Algorithm, PaddingMode};
+
+        let chars = vec![
+            KeyParam::Algorithm(Algorithm::Rsa),
+            KeyParam::KeySize(KeySizeInBits(2048)),
+            KeyParam::Purpose(KeyPurpose::WrapKey),
+            KeyParam::Padding(PaddingMode::RsaOaep),
+            KeyParam::Digest(Digest::Sha256),
+            KeyParam::RsaOaepMgfDigest(Digest::Sha1),
+        ];
+        let params = vec![
+            KeyParam::Padding(PaddingMode::RsaOaep),
+            KeyParam::Digest(Digest::Sha256),
+        ];
+        assert_eq!(
+            remote_wrapping_key_algorithm(&chars, &params).unwrap(),
+            "RSA/OAEP/SHA-256/MGF1-SHA1"
+        );
+
+        let mut ec = chars.clone();
+        ec[0] = KeyParam::Algorithm(Algorithm::Ec);
+        assert!(remote_wrapping_key_algorithm(&ec, &params).is_err());
+
+        let mut no_wrap = chars.clone();
+        no_wrap.retain(|p| !matches!(p, KeyParam::Purpose(KeyPurpose::WrapKey)));
+        no_wrap.push(KeyParam::Purpose(KeyPurpose::Sign));
+        assert!(remote_wrapping_key_algorithm(&no_wrap, &params).is_err());
     }
 }

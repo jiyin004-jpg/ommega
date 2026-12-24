@@ -26,6 +26,7 @@ use log::{error, warn};
 use std::{boxed::Box, vec::Vec};
 
 mod begin;
+pub(crate) use begin::remote_decrypt_algorithm;
 
 /// A trusted confirmation token should be the size of HMAC-SHA256 output.
 const CONFIRMATION_TOKEN_SIZE: usize = 32;
