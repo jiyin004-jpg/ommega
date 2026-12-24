@@ -47,6 +47,47 @@ pub enum PreparedKeyGeneration {
     Remote(Box<RemoteKeyGeneration>),
 }
 
+/// Wrapped-key import either completed locally or needs a relay decrypt before the
+/// transport key can be unwrapped.
+pub enum PreparedWrappedImport {
+    Complete(KeyCreationResult),
+    Remote(Box<RemoteWrappedImport>),
+}
+
+/// Owns the inputs to the relay decrypt call so KeyMint can release its TA lock while waiting.
+pub struct RemoteWrappedImport {
+    alias: String,
+    algorithm: String,
+    wrapped_key_data: Vec<u8>,
+    encrypted_transport_key: Vec<u8>,
+    masking_key: Vec<u8>,
+    device_id: Option<String>,
+    password_sid: i64,
+    biometric_sid: i64,
+}
+
+impl RemoteWrappedImport {
+    /// Execute the relay decrypt without accessing the TA.
+    pub fn request(&self, remote: &dyn device::RemoteBackend) -> Result<Vec<u8>, Error> {
+        if !remote.enabled() {
+            return Err(km_err!(UnknownError, "remote backend disabled"));
+        }
+        let decrypted = remote.decrypt(
+            &self.alias,
+            &self.encrypted_transport_key,
+            &self.algorithm,
+            self.device_id.as_deref(),
+        );
+        if let Err(error) = &decrypted {
+            error!(
+                "remote import_wrapped_key decrypt failed alias={} algorithm={}: {error:?}",
+                self.alias, self.algorithm
+            );
+        }
+        decrypted?.ok_or_else(|| km_err!(UnknownError, "remote wrapped-key decrypt failed"))
+    }
+}
+
 /// Owns the inputs to the relay call so KeyMint can release its TA lock while waiting.
 pub struct RemoteKeyGeneration {
     key_params: Vec<KeyParam>,
@@ -1215,6 +1256,37 @@ impl crate::KeyMintTa {
         password_sid: i64,
         biometric_sid: i64,
     ) -> Result<KeyCreationResult, Error> {
+        match self.prepare_import_wrapped_key(
+            wrapped_key_data,
+            wrapping_key_blob,
+            masking_key,
+            unwrapping_params,
+            password_sid,
+            biometric_sid,
+        )? {
+            PreparedWrappedImport::Complete(result) => Ok(result),
+            PreparedWrappedImport::Remote(pending) => {
+                let remote = self.dev.remote.as_deref().ok_or_else(|| {
+                    km_err!(
+                        UnknownError,
+                        "remote key used but no remote backend configured"
+                    )
+                })?;
+                let decrypted = pending.request(remote)?;
+                self.complete_remote_wrapped_import(*pending, decrypted)
+            }
+        }
+    }
+
+    pub fn prepare_import_wrapped_key(
+        &mut self,
+        wrapped_key_data: &[u8],
+        wrapping_key_blob: &[u8],
+        masking_key: &[u8],
+        unwrapping_params: &[KeyParam],
+        password_sid: i64,
+        biometric_sid: i64,
+    ) -> Result<PreparedWrappedImport, Error> {
         // Decrypt the wrapping key blob
         let (wrapping_key, _) = self.keyblob_parse_decrypt(wrapping_key_blob, unwrapping_params)?;
         let keyblob::PlaintextKeyBlob {
@@ -1223,7 +1295,7 @@ impl crate::KeyMintTa {
         } = wrapping_key;
 
         // Decode the ASN.1 DER encoded `SecureKeyWrapper`.
-        let mut secure_key_wrapper = SecureKeyWrapper::from_der(wrapped_key_data)
+        let secure_key_wrapper = SecureKeyWrapper::from_der(wrapped_key_data)
             .map_err(|e| der_err!(e, "failed to parse SecureKeyWrapper"))?;
 
         if secure_key_wrapper.version != SECURE_KEY_WRAPPER_VERSION {
@@ -1236,9 +1308,9 @@ impl crate::KeyMintTa {
         let wrapping_key_chars =
             tag::characteristics_at(&characteristics, self.hw_info.security_level)?;
 
-        // Decrypt the masked transport key, using an RSA key. (Only RSA wrapping keys are supported
-        // by the spec, as RSA is the only algorithm supporting asymmetric decryption.)
-        let masked_transport_key = match key_material {
+        // Only RSA wrapping keys are supported by the spec, as RSA is the only
+        // algorithm supporting asymmetric decryption.
+        match key_material {
             KeyMaterial::Rsa(key) => {
                 // Check the requirements on the wrapping key characterisitcs
                 let decrypt_mode =
@@ -1249,13 +1321,20 @@ impl crate::KeyMintTa {
                 crypto_op
                     .as_mut()
                     .update(secure_key_wrapper.encrypted_transport_key)?;
-                crypto_op.finish()?
+                let masked_transport_key = crypto_op.finish()?;
+                self.finish_import_wrapped_key(
+                    wrapped_key_data,
+                    &masked_transport_key,
+                    masking_key,
+                    password_sid,
+                    biometric_sid,
+                )
+                .map(PreparedWrappedImport::Complete)
             }
             KeyMaterial::Remote(remote_key) => {
-                // The wrapping key's private half lives on the B-side TEE (it was minted
-                // remotely because it carries an attestation challenge / attestation key).
-                // B authorizes DECRYPT on RSA-OAEP keys, so forward the OAEP transport-key
-                // decryption there and run the rest of the unwrap/import locally.
+                // The wrapping key's private half lives on the B-side TEE. B authorizes
+                // DECRYPT on RSA-OAEP keys, so the transport-key decryption is forwarded
+                // there and the rest of the unwrap/import runs locally after it returns.
                 let algorithm =
                     remote_wrapping_key_algorithm(wrapping_key_chars, unwrapping_params)?;
                 let backend = self.dev.remote.as_ref().ok_or_else(|| {
@@ -1267,28 +1346,67 @@ impl crate::KeyMintTa {
                 if !backend.enabled() {
                     return Err(km_err!(UnknownError, "remote backend disabled"));
                 }
-                let decrypted = backend.decrypt(
-                    &remote_key.alias,
-                    secure_key_wrapper.encrypted_transport_key,
-                    &algorithm,
-                    remote_key.device_id.as_deref(),
-                );
-                if let Err(error) = &decrypted {
-                    error!(
-                        "remote import_wrapped_key decrypt failed alias={} algorithm={algorithm}: {error:?}",
-                        remote_key.alias
-                    );
-                }
-                decrypted?
-                    .ok_or_else(|| km_err!(UnknownError, "remote wrapped-key decrypt failed"))?
+                Ok(PreparedWrappedImport::Remote(Box::new(
+                    RemoteWrappedImport {
+                        alias: remote_key.alias,
+                        algorithm,
+                        wrapped_key_data: wrapped_key_data.to_vec(),
+                        encrypted_transport_key: secure_key_wrapper
+                            .encrypted_transport_key
+                            .to_vec(),
+                        masking_key: masking_key.to_vec(),
+                        device_id: remote_key.device_id,
+                        password_sid,
+                        biometric_sid,
+                    },
+                )))
             }
-            _ => {
-                return Err(km_err!(
-                    InvalidArgument,
-                    "invalid key algorithm for transport key"
-                ));
-            }
-        };
+            _ => Err(km_err!(
+                InvalidArgument,
+                "invalid key algorithm for transport key"
+            )),
+        }
+    }
+
+    pub fn complete_remote_wrapped_import(
+        &mut self,
+        pending: RemoteWrappedImport,
+        masked_transport_key: Vec<u8>,
+    ) -> Result<KeyCreationResult, Error> {
+        let RemoteWrappedImport {
+            wrapped_key_data,
+            masking_key,
+            password_sid,
+            biometric_sid,
+            ..
+        } = pending;
+        self.finish_import_wrapped_key(
+            &wrapped_key_data,
+            &masked_transport_key,
+            &masking_key,
+            password_sid,
+            biometric_sid,
+        )
+    }
+
+    fn finish_import_wrapped_key(
+        &mut self,
+        wrapped_key_data: &[u8],
+        masked_transport_key: &[u8],
+        masking_key: &[u8],
+        password_sid: i64,
+        biometric_sid: i64,
+    ) -> Result<KeyCreationResult, Error> {
+        // Decode the ASN.1 DER encoded `SecureKeyWrapper`.
+        let mut secure_key_wrapper = SecureKeyWrapper::from_der(wrapped_key_data)
+            .map_err(|e| der_err!(e, "failed to parse SecureKeyWrapper"))?;
+
+        if secure_key_wrapper.version != SECURE_KEY_WRAPPER_VERSION {
+            return Err(km_err!(
+                InvalidArgument,
+                "invalid version in Secure Key Wrapper."
+            ));
+        }
 
         if masked_transport_key.len() != masking_key.len() {
             return Err(km_err!(
