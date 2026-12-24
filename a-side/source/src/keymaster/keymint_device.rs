@@ -788,27 +788,33 @@ impl IKeyMintDevice for KeyMintWrapper {
         let unwrapping_params = key_parameters_to_km(unwrapping_params, version_number)
             .map_err(key_parameter_conversion_status)?;
 
-        let req = PerformOpReq::DeviceImportWrappedKey(ImportWrappedKeyRequest {
-            wrapped_key_data: wrapped_key_data.to_vec(),
-            wrapping_key_blob: wrapping_key_blob.to_vec(),
-            masking_key: masking_key.to_vec(),
-            unwrapping_params,
-            password_sid,
-            biometric_sid,
-        });
-
-        let mut ta = self.inner.keymint.lock().unwrap();
-        self.ensure_module_hash(&mut ta, version_number);
-        let result = ta.process_req(req);
-        let result = match result.rsp {
-            Some(PerformOpRsp::DeviceImportWrappedKey(rsp)) => rsp.ret,
-            Some(_) => {
-                return Err(Status::new_service_specific_error(
-                    ErrorCode::UNKNOWN_ERROR.0,
-                    None,
-                ))
+        use kmr_ta::keys::PreparedWrappedImport;
+        let prepared = {
+            let mut ta = self.inner.keymint.lock().unwrap();
+            self.ensure_module_hash(&mut ta, version_number);
+            ta.prepare_import_wrapped_key(
+                wrapped_key_data,
+                wrapping_key_blob,
+                masking_key,
+                &unwrapping_params,
+                password_sid,
+                biometric_sid,
+            )
+            .map_err(|error| map_ks_error(kmerr_to_keystore(error)))?
+        };
+        let result = match prepared {
+            PreparedWrappedImport::Complete(result) => result,
+            PreparedWrappedImport::Remote(pending) => {
+                let decrypted = pending
+                    .request(&crate::remote::RemoteRelayBackend)
+                    .map_err(|error| map_ks_error(kmerr_to_keystore(error)))?;
+                self.inner
+                    .keymint
+                    .lock()
+                    .unwrap()
+                    .complete_remote_wrapped_import(*pending, decrypted)
+                    .map_err(|error| map_ks_error(kmerr_to_keystore(error)))?
             }
-            None => return Err(Status::new_service_specific_error(result.error_code, None)),
         };
 
         key_creation_result_to_aidl(result, version_number)

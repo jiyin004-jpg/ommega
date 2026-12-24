@@ -1355,7 +1355,16 @@ pub(crate) const SESSION_NOT_FOUND: i32 = -1000;
 
 /// 不是本进程开的那批会话号（TA 腿透传后由 TA 落号）。finishSign 遇到它们要放行，
 /// 不能因为本进程不认识就断言「不存在」。60 秒过期，跟签名会话的寿命一致。
-static REMOTE_SESSIONS: Mutex<Option<std::collections::HashMap<i64, std::time::Instant>>> =
+///
+/// `rejected` 是作废标记：太早 finishSign 被拒后保留表项，后续再拿同一个号来
+/// 仍然回 -26，不会因为查不到记录而被转发去签。
+#[derive(Clone, Copy)]
+struct RemoteSession {
+    created: std::time::Instant,
+    rejected: bool,
+}
+
+static REMOTE_SESSIONS: Mutex<Option<std::collections::HashMap<i64, RemoteSession>>> =
     Mutex::new(None);
 const REMOTE_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -1364,11 +1373,17 @@ fn note_remote_session(session: i64) {
         return;
     };
     let map = guard.get_or_insert_with(std::collections::HashMap::new);
-    map.retain(|_, at| at.elapsed() <= REMOTE_SESSION_TTL);
+    map.retain(|_, s| s.created.elapsed() <= REMOTE_SESSION_TTL);
     if map.len() > 256 {
         map.clear();
     }
-    map.insert(session, std::time::Instant::now());
+    map.insert(
+        session,
+        RemoteSession {
+            created: std::time::Instant::now(),
+            rejected: false,
+        },
+    );
 }
 
 fn is_remote_session(session: i64) -> bool {
@@ -1378,7 +1393,46 @@ fn is_remote_session(session: i64) -> bool {
     guard
         .as_ref()
         .and_then(|map| map.get(&session))
-        .is_some_and(|at| at.elapsed() <= REMOTE_SESSION_TTL)
+        .is_some_and(|s| s.created.elapsed() <= REMOTE_SESSION_TTL)
+}
+
+/// 这笔远端签名会话是否应当按「没有走过生物认证」拒绝，并把会话标记作废。
+/// 已作废的会话再被拿来也继续拒绝。
+fn reject_early_remote_finish(session: i64) -> bool {
+    if !soter_local::sign_requires_biometric() {
+        return false;
+    }
+    let Ok(mut guard) = REMOTE_SESSIONS.lock() else {
+        return false;
+    };
+    let Some(map) = guard.as_mut() else {
+        return false;
+    };
+    let Some(entry) = map.get_mut(&session) else {
+        return false;
+    };
+    if entry.created.elapsed() > REMOTE_SESSION_TTL {
+        return false;
+    }
+    if entry.rejected {
+        return true;
+    }
+    if entry.created.elapsed()
+        < std::time::Duration::from_millis(soter_local::BIOMETRIC_PROMPT_MIN_MS)
+    {
+        entry.rejected = true;
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+fn forget_remote_session(session: i64) {
+    if let Ok(mut guard) = REMOTE_SESSIONS.lock() {
+        if let Some(map) = guard.as_mut() {
+            map.remove(&session);
+        }
+    }
 }
 
 /// 算出一笔 App 面向调用的答复。`caller_uid` 是拿谁的 uid 去建/查料：
@@ -1451,6 +1505,14 @@ pub(crate) fn answer_app_call(call: &SoterCall, caller_uid: i32) -> Option<AppAn
     // finishSign 的会话要是本进程开的（init 那笔本地答的），这一笔也必须本地答：
     // 问远程就是 B 端不认识这个句柄，直接 -204。
     let local_session = hal_code == 4 && hal_call.session.is_some_and(soter_local::has_session);
+    // 高通真机：initSign 之后立刻 finishSign（没走过指纹）回 -26，会话作废。
+    // 只拦远端会话；本地会话由 soter_local 自己拦并删掉自己的那份记录。
+    if call.code == 10 && !local_session && call.session.is_some_and(reject_early_remote_finish) {
+        return Some(AppAnswer::Export {
+            code: soter_local::QCOM_VERIFICATION_FAILED,
+            data: None,
+        });
+    }
     let verdict = if local_session {
         match soter_local::answer(&hal_call) {
             Some(answer) => Verdict::Answered(answer),
@@ -2456,6 +2518,44 @@ mod tests {
                 assert!(data.is_none(), "拒绝不该带导出数据");
             }
             other => panic!("未知会话：期望 {SESSION_NOT_FOUND}，拿到 {other:?}"),
+        }
+    }
+
+    /// 高通平台上，initSign 刚答复完就来的 finishSign（没走过指纹）在 App 面向这层
+    /// 也要回 -26，且会话作废——不能落到远端/本地的成功签名上。
+    #[test]
+    fn a_finish_right_after_init_is_rejected_before_signing_on_qcom() {
+        let session = 515_151;
+        note_remote_session(session);
+        let call = SoterCall {
+            hal: false,
+            hidl: false,
+            has_return_code: true,
+            code: 10,
+            wire_code: 10,
+            op: "finishSign",
+            uid: Some(10373),
+            alias: None,
+            challenge: None,
+            session: Some(session),
+            key: None,
+            caller_uid: Some(10373),
+            data_size: 0,
+        };
+        let first = answer_app_call(&call, 10373);
+        let second = answer_app_call(&call, 10373);
+        let gated = soter_local::sign_requires_biometric();
+        forget_remote_session(session);
+        if gated {
+            for (round, reply) in [("first", first), ("second", second)] {
+                match reply {
+                    Some(AppAnswer::Export { code, data }) => {
+                        assert_eq!(code, -26, "{round} finishSign");
+                        assert!(data.is_none(), "{round} finishSign 不该带签名");
+                    }
+                    other => panic!("{round} 高通过早 finishSign 期望 -26，拿到 {other:?}"),
+                }
+            }
         }
     }
 

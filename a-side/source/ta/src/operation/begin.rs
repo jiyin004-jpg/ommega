@@ -679,7 +679,10 @@ fn ec_field_len(chars: &[KeyParam]) -> Result<usize, Error> {
 /// RSA-OAEP carries its digest so the B-side real-TEE proxy can supply the
 /// required DIGEST/MGF_DIGEST at begin(DECRYPT) — without them the TEE fails,
 /// which surfaced on the A-side as UNKNOWN_ERROR (-1000) / empty plaintext.
-fn remote_decrypt_algorithm(chars: &[KeyParam], params: &[KeyParam]) -> Result<String, Error> {
+pub(crate) fn remote_decrypt_algorithm(
+    chars: &[KeyParam],
+    params: &[KeyParam],
+) -> Result<String, Error> {
     let algo = get_algorithm(chars)?;
     if algo != Algorithm::Rsa {
         return Err(km_err!(UnsupportedAlgorithm, "remote decrypt for {algo:?}"));
