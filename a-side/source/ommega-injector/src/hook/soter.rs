@@ -1381,6 +1381,21 @@ fn is_remote_session(session: i64) -> bool {
         .is_some_and(|at| at.elapsed() <= REMOTE_SESSION_TTL)
 }
 
+/// 这笔会话从 initSign 答复到现在开了多久；没记过就是 `None`。
+fn session_init_age(session: i64) -> Option<std::time::Duration> {
+    let guard = REMOTE_SESSIONS.lock().ok()?;
+    let map = guard.as_ref()?;
+    map.get(&session).map(|at| at.elapsed())
+}
+
+fn forget_remote_session(session: i64) {
+    if let Ok(mut guard) = REMOTE_SESSIONS.lock() {
+        if let Some(map) = guard.as_mut() {
+            map.remove(&session);
+        }
+    }
+}
+
 /// 算出一笔 App 面向调用的答复。`caller_uid` 是拿谁的 uid 去建/查料：
 /// 宿主里是内核填的 `sender_euid`，自测端点里是命令行给的 uid。
 pub(crate) fn answer_app_call(call: &SoterCall, caller_uid: i32) -> Option<AppAnswer> {
@@ -1423,6 +1438,22 @@ pub(crate) fn answer_app_call(call: &SoterCall, caller_uid: i32) -> Option<AppAn
         }
         8 if alias_empty => return Some(AppAnswer::Int(0)),
         _ => {}
+    }
+    // 高通真机：initSign 之后立刻 finishSign（没走过指纹）回 -26，会话作废。
+    // 真人指纹流程在两步之间会阻塞几百毫秒以上；直连探测是毫秒级紧跟。
+    if call.code == 10 && soter_local::sign_requires_biometric() {
+        if let Some(session) = call.session {
+            if session_init_age(session).is_some_and(|age| {
+                age < std::time::Duration::from_millis(soter_local::BIOMETRIC_PROMPT_MIN_MS)
+            }) {
+                forget_remote_session(session);
+                soter_local::forget_session(session);
+                return Some(AppAnswer::Export {
+                    code: -26,
+                    data: None,
+                });
+            }
+        }
     }
     let hal_code = app_code_to_hal(call.code)?;
     let (op, _) = describe(true, hal_code)?;
@@ -2456,6 +2487,41 @@ mod tests {
                 assert!(data.is_none(), "拒绝不该带导出数据");
             }
             other => panic!("未知会话：期望 {SESSION_NOT_FOUND}，拿到 {other:?}"),
+        }
+    }
+
+    /// 高通平台上，initSign 刚答复完就来的 finishSign（没走过指纹）在 App 面向这层
+    /// 也要回 -26，且会话作废——不能落到远端/本地的成功签名上。
+    #[test]
+    fn a_finish_right_after_init_is_rejected_before_signing_on_qcom() {
+        let session = 515_151;
+        note_remote_session(session);
+        let call = SoterCall {
+            hal: false,
+            hidl: false,
+            has_return_code: true,
+            code: 10,
+            wire_code: 10,
+            op: "finishSign",
+            uid: Some(10373),
+            alias: None,
+            challenge: None,
+            session: Some(session),
+            key: None,
+            caller_uid: Some(10373),
+            data_size: 0,
+        };
+        let reply = answer_app_call(&call, 10373);
+        let gated = soter_local::sign_requires_biometric();
+        forget_remote_session(session);
+        if gated {
+            match reply {
+                Some(AppAnswer::Export { code, data }) => {
+                    assert_eq!(code, -26);
+                    assert!(data.is_none(), "-26 不该带签名");
+                }
+                other => panic!("高通过早 finishSign 期望 -26，拿到 {other:?}"),
+            }
         }
     }
 

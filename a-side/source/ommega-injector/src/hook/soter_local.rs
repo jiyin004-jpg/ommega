@@ -32,6 +32,11 @@ const OK: i32 = 0;
 const NOT_FOUND: i32 = -5;
 /// AuthKey 还没建（AUTH_KEY_NOT_READY）；答 -5 会被当成 ASK 没就绪。
 const AUTH_KEY_NOT_READY: i32 = -6;
+/// 高通那边「没经过生物认证不许签」的码（真机无指纹 finishSign 就回它）。
+const QCOM_VERIFICATION_FAILED: i32 = -26;
+/// initSign 到 finishSign 至少隔这么久，才当成中间走过生物认证：真应用是
+/// initSign → 弹指纹（阻塞到用户按）→ finishSign，普通直连探测是毫秒级紧跟。
+pub(crate) const BIOMETRIC_PROMPT_MIN_MS: u64 = 200;
 /// ASK 里写死的盐长，腾讯按 JSON 里的 `rsa_pss_saltlen` 验签；声明与签名用同一个值。
 const SALT_LEN: i32 = 32;
 /// 换本地兜底 ATTK 用的文件（PKCS#8 或 PKCS#1 PEM）：存在且解析得过就用它。
@@ -882,6 +887,20 @@ fn answer_inner(call: &soter::SoterCall) -> Option<Answer> {
             match found {
                 Some((s, key)) => {
                     state.sessions.lock().ok()?.remove(&session);
+                    // 真机 QSEE 只在刚做过指纹后给签；initSign 后紧跟着的 finishSign
+                    // 没有指纹，真机回 -26（会话同时作废）。
+                    if platform().sign_requires_biometric
+                        && s.created.elapsed() < Duration::from_millis(BIOMETRIC_PROMPT_MIN_MS)
+                    {
+                        log::info!(
+                            "event=soter local finishSign too early ({} ms); answering -26",
+                            s.created.elapsed().as_millis()
+                        );
+                        return Some(Answer::Buffer {
+                            code: QCOM_VERIFICATION_FAILED,
+                            data: None,
+                        });
+                    }
                     let counter = bump_counter(state, s.uid);
                     let document = sign_json(s.uid, &s.raw, counter);
                     let signature = key.sign(&document)?;
@@ -1179,6 +1198,8 @@ struct Platform {
     tee_v: &'static str,
     fp_n: &'static str,
     fp_v: &'static str,
+    /// 真机签名前要现场走过生物认证：initSign 之后立刻 finishSign 会回 -26。
+    sign_requires_biometric: bool,
 }
 
 fn platform() -> &'static Platform {
@@ -1199,6 +1220,7 @@ fn platform() -> &'static Platform {
                 tee_v: "10018",
                 fp_n: "FPC",
                 fp_v: "1",
+                sign_requires_biometric: false,
             }
         } else {
             Platform {
@@ -1210,9 +1232,24 @@ fn platform() -> &'static Platform {
                 tee_v: "5",
                 fp_n: "fingerprint",
                 fp_v: "1",
+                sign_requires_biometric: true,
             }
         }
     })
+}
+
+/// 这台机器上「签名前要走过生物认证」吗（高通真机语义）。
+pub(crate) fn sign_requires_biometric() -> bool {
+    platform().sign_requires_biometric
+}
+
+/// 丢掉一笔签名会话（finishSign 太早被拒时按单次使用处理）。
+pub(crate) fn forget_session(session: i64) {
+    if let Some(state) = state() {
+        if let Ok(mut sessions) = state.sessions.lock() {
+            sessions.remove(&session);
+        }
+    }
 }
 
 /// 一份自描述文档的尾巴：盐长字段（高通那套不放，验签方按默认的摘要长度算）。
@@ -1597,6 +1634,9 @@ mod tests {
 
         let mut finish = call(4, None, None);
         finish.session = Some(session);
+        if sign_requires_biometric() {
+            backdate_session(session);
+        }
         let envelope = as_buffer(answer(&finish));
         let (document, signature) = split_envelope(&envelope);
         assert_eq!(signature.len(), 256, "RSA-2048 signature is 256 bytes");
@@ -1628,6 +1668,58 @@ mod tests {
             matches!(answer(&c), Some(Answer::Init { status, .. }) if status == AUTH_KEY_NOT_READY),
             "a missing auth key must come back as a -6 status"
         );
+    }
+
+    /// 高通平台上 initSign 之后立刻 finishSign（中间没走过指纹）必须回 -26 且不带数据，
+    /// 会话也不能留着给第二次用；天玑那套不设门槛。
+    #[test]
+    fn finish_sign_immediately_after_init_follows_the_platform_semantics() {
+        let uid = 6101;
+        let alias = "TooFast";
+        assert_eq!(as_code(answer(&call(7, Some(uid), Some(alias)))), OK);
+
+        let mut init = call(11, Some(uid), Some(alias));
+        init.challenge = Some("cafebabe".to_string());
+        let session = match answer(&init) {
+            Some(Answer::Init { status, session }) => {
+                assert_eq!(status, OK);
+                session
+            }
+            _ => panic!("initSign must answer with a session"),
+        };
+
+        let mut finish = call(4, None, None);
+        finish.session = Some(session);
+        let reply = answer(&finish);
+        if sign_requires_biometric() {
+            match reply {
+                Some(Answer::Buffer { code, data }) => {
+                    assert_eq!(code, QCOM_VERIFICATION_FAILED);
+                    assert!(data.is_none(), "-26 不该带签名");
+                }
+                other => panic!("高通过早 finishSign 期望 -26，拿到 {other:?}"),
+            }
+            assert!(
+                !has_session(session),
+                "被拒的会话必须作废，不能给第二次 finishSign 再用"
+            );
+        } else {
+            match reply {
+                Some(Answer::Buffer { code, data }) if code == OK && data.is_some() => {}
+                other => panic!("天玑过早 finishSign 期望正常签名，拿到 {other:?}"),
+            }
+        }
+    }
+
+    /// 把测试会话的开场时刻往前拨，跳过生物认证间隔门槛。
+    fn backdate_session(session: i64) {
+        if let Some(state) = state() {
+            if let Ok(mut sessions) = state.sessions.lock() {
+                if let Some(sign) = sessions.get_mut(&session) {
+                    sign.created = Instant::now() - Duration::from_secs(1);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1784,6 +1876,9 @@ mod tests {
         };
         let mut finish = call(4, None, None);
         finish.session = Some(session);
+        if sign_requires_biometric() {
+            backdate_session(session);
+        }
         let (document, _) = split_envelope(&as_buffer(answer(&finish)));
         let text = String::from_utf8(document).unwrap();
 
