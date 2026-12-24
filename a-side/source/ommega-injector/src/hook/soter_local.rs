@@ -33,7 +33,7 @@ const NOT_FOUND: i32 = -5;
 /// AuthKey 还没建（AUTH_KEY_NOT_READY）；答 -5 会被当成 ASK 没就绪。
 const AUTH_KEY_NOT_READY: i32 = -6;
 /// 高通那边「没经过生物认证不许签」的码（真机无指纹 finishSign 就回它）。
-const QCOM_VERIFICATION_FAILED: i32 = -26;
+pub(crate) const QCOM_VERIFICATION_FAILED: i32 = -26;
 /// initSign 到 finishSign 至少隔这么久，才当成中间走过生物认证：真应用是
 /// initSign → 弹指纹（阻塞到用户按）→ finishSign，普通直连探测是毫秒级紧跟。
 pub(crate) const BIOMETRIC_PROMPT_MIN_MS: u64 = 200;
@@ -1243,15 +1243,6 @@ pub(crate) fn sign_requires_biometric() -> bool {
     platform().sign_requires_biometric
 }
 
-/// 丢掉一笔签名会话（finishSign 太早被拒时按单次使用处理）。
-pub(crate) fn forget_session(session: i64) {
-    if let Some(state) = state() {
-        if let Ok(mut sessions) = state.sessions.lock() {
-            sessions.remove(&session);
-        }
-    }
-}
-
 /// 一份自描述文档的尾巴：盐长字段（高通那套不放，验签方按默认的摘要长度算）。
 fn salt_field() -> String {
     if platform().declares_salt {
@@ -1697,7 +1688,7 @@ mod tests {
                     assert_eq!(code, QCOM_VERIFICATION_FAILED);
                     assert!(data.is_none(), "-26 不该带签名");
                 }
-                other => panic!("高通过早 finishSign 期望 -26，拿到 {other:?}"),
+                _ => panic!("高通过早 finishSign 期望 -26"),
             }
             assert!(
                 !has_session(session),
@@ -1706,7 +1697,7 @@ mod tests {
         } else {
             match reply {
                 Some(Answer::Buffer { code, data }) if code == OK && data.is_some() => {}
-                other => panic!("天玑过早 finishSign 期望正常签名，拿到 {other:?}"),
+                _ => panic!("天玑过早 finishSign 期望正常签名"),
             }
         }
     }
