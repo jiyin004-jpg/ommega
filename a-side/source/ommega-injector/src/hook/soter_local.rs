@@ -1697,7 +1697,7 @@ mod tests {
                     assert_eq!(code, QCOM_VERIFICATION_FAILED);
                     assert!(data.is_none(), "-26 不该带签名");
                 }
-                other => panic!("高通过早 finishSign 期望 -26，拿到 {other:?}"),
+                _ => panic!("高通过早 finishSign 期望 -26"),
             }
             assert!(
                 !has_session(session),
@@ -1706,7 +1706,7 @@ mod tests {
         } else {
             match reply {
                 Some(Answer::Buffer { code, data }) if code == OK && data.is_some() => {}
-                other => panic!("天玑过早 finishSign 期望正常签名，拿到 {other:?}"),
+                _ => panic!("天玑过早 finishSign 期望正常签名"),
             }
         }
     }
