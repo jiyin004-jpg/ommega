@@ -2934,7 +2934,7 @@ mod result_watch_tests {
         let count = Arc::new(WakeCount::default());
         let waker = Waker::from(count.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut wait = Box::pin(store.wait_for_result(&a, Duration::from_secs(5)));
+        let mut wait = std::pin::pin!(store.wait_for_result(&a, Duration::from_secs(5)));
         assert!(wait.as_mut().poll(&mut cx).is_pending());
         store
             .complete_task(&b, serde_json::json!({"ok": "b"}), "")
