@@ -408,6 +408,9 @@
       border-top:4px solid currentColor;opacity:.6}
   .row button.btn{flex:0 0 28%;max-width:100px;min-height:40px;padding:5px;text-align:center}
   .hint{color:var(--dim);font-size:12px;line-height:1.5;margin:6px 0 0}
+  .dirty-notice:not([hidden]){padding:10px 12px;border:1px solid var(--warn);border-radius:var(--radius-input);
+      background:var(--warn);color:var(--bg);font-weight:750;margin:0 0 12px}
+  button.btn.has-unsaved{border-color:var(--warn);box-shadow:0 0 0 2px var(--warn)}
   /* 应用列表 */
   .toolbar{display:flex;gap:8px;flex-wrap:wrap;margin:4px 0 12px}
   .search{width:100%;min-height:46px;padding:9px 13px;border:1px solid var(--btn-line);border-radius:var(--radius-input);
@@ -720,6 +723,7 @@
     <div class="apps-scroll" id="apps-scroll">
       <div class="page-content">
         <div class="card">
+          <p id="apps-dirty" class="hint dirty-notice" data-i18n="unsaved.apps" role="status" aria-live="polite" hidden></p>
           <div class="apps-list-count"><span data-i18n="overview.listed"></span><strong id="app-count">—</strong></div>
           <input type="search" id="app-search" class="search" autocomplete="off" spellcheck="false" data-i18n-ph="apps.search" data-i18n-label="apps.search">
           <div class="toolbar">
@@ -750,9 +754,12 @@
         <button type="button" data-open-settings="patch" aria-pressed="false" aria-controls="settings-patch" data-i18n="tab.patch"></button>
         <button type="button" data-open-settings="pif" aria-pressed="false" aria-controls="settings-pif" data-i18n="tab.pif"></button>
       </div>
+      <p class="hint settings-guidance" data-i18n="settings.guidance"></p>
 
       <div id="settings-remote" data-settings-pane>
         <div class="card">
+          <p id="remote-dirty" class="hint dirty-notice" data-i18n="unsaved.remote" role="status" aria-live="polite" hidden></p>
+          <p class="hint" data-i18n="settings.remote.note" role="note"></p>
           <div id="grp-remote"></div>
           <div class="acts">
             <button class="btn primary" id="save-remote" data-i18n="remote.save"></button>
@@ -765,6 +772,7 @@
       <div id="settings-keys" data-settings-pane hidden>
         <div class="card">
           <h2 data-i18n="kb.title"></h2>
+          <p class="hint" data-i18n="settings.keys.note" role="note"></p>
           <div class="row"><div class="name"><b data-i18n="kb.auto"></b><small data-i18n="kb.auto.hint"></small></div>
             <button class="btn sm" id="kb-auto" data-i18n="act.use"></button></div>
           <div class="row"><div class="name"><b data-i18n="kb.fromFile"></b><small data-i18n="kb.fromFile.hint"></small></div>
@@ -841,6 +849,8 @@
       <div id="settings-patch" data-settings-pane hidden>
         <div class="card patch-card">
           <h2 data-i18n="patch.title"></h2>
+          <p id="patch-dirty" class="hint dirty-notice" data-i18n="unsaved.patch" role="status" aria-live="polite" hidden></p>
+          <p class="hint" data-i18n="settings.patch.note" role="note"></p>
           <div id="grp-patch"></div>
           <p class="hint" data-i18n="patch.current"></p>
           <div id="patch-summary"></div>
@@ -889,7 +899,7 @@
       </div>
 
       <div id="settings-pif" data-settings-pane hidden>
-        <div id="zygisk-off-overlay" aria-hidden="true"><span data-i18n="zygisk.off.overlay"></span></div>
+        <div id="zygisk-off-overlay" role="status" aria-live="polite"><span data-i18n="zygisk.off.overlay"></span></div>
         <div class="card" id="zygisk-card">
           <h2 data-i18n="zygisk.title"></h2>
           <div class="kv"><span data-i18n="zygisk.state"></span><span id="zygisk-state">-</span></div>
@@ -903,6 +913,7 @@
         </div>
         <div class="card">
           <h2 data-i18n="pif.title"></h2>
+          <p class="hint" data-i18n="settings.pif.note" role="note"></p>
           <div class="row"><div class="name"><b id="pif-enable-label" data-i18n="pif.enable"></b><small data-i18n="pif.zygisk"></small></div>
             <button type="button" class="sw" id="pif-enable" data-key="pif_enable" role="switch" aria-labelledby="pif-enable-label" aria-checked="false" disabled></button></div>
           <fieldset class="tool-fieldset" id="pif-options" hidden>
@@ -1317,6 +1328,69 @@ var SHELL_TEXT = {
   }
 };
 Object.keys(SHELL_TEXT).forEach(function(code){ Object.assign(I18N[code], SHELL_TEXT[code]); });
+var UI_FEEDBACK_TEXT = {
+  "zh-CN": {
+    "unsaved.apps": "有未保存的应用更改，请保存后离开此页。", "unsaved.remote": "有未保存的更改，请保存后离开此页。", "unsaved.patch": "有未保存的更改，请保存后离开此页。",
+    "a11y.save.unsaved": "{action}（有未保存的更改）",
+    "zygisk.off.overlay": "未安装或未运行 Zygisk",
+    "settings.guidance": "配置按运行、密钥、补丁与完整性分组。切换选项前查看卡片内的生效时机；涉及系统声明或密钥材料的操作会在操作处提示影响。",
+    "settings.remote.note": "运行配置会影响设备间的转发行为。保存成功表示配置已写入，若页面提示重启后生效，请按提示重启相关服务。",
+    "settings.keys.note": "密钥箱与 SOTER 材料会影响依赖硬件密钥的应用。替换前确认来源可信，并保留可恢复的备份。",
+    "settings.patch.note": "补丁与设备身份参数会改变应用读取到的系统信息。建议一次只调整相关字段，保存后检查当前状态与应用兼容性。",
+    "settings.pif.note": "完整性配置会影响应用看到的设备与补丁信息。更改后使用“应用”提交，观察下方当前状态；出现异常可取消未提交更改或关闭功能。"
+  },
+  "zh-TW": {
+    "unsaved.apps": "有尚未儲存的應用程式變更，離開此頁前請先儲存。", "unsaved.remote": "有尚未儲存的變更，離開此頁前請先儲存。", "unsaved.patch": "有尚未儲存的變更，離開此頁前請先儲存。",
+    "a11y.save.unsaved": "{action}（有尚未儲存的變更）",
+    "zygisk.off.overlay": "未安裝或未執行 Zygisk",
+    "settings.guidance": "設定分為執行、金鑰、修補程式與完整性。變更前請查看卡片中的生效時機；涉及系統宣告或金鑰資料的操作會在操作處說明影響。",
+    "settings.remote.note": "執行設定會影響裝置間的轉送行為。儲存成功表示設定已寫入；若頁面提示重新啟動後生效，請依提示重新啟動相關服務。",
+    "settings.keys.note": "Keybox 與 SOTER 資料會影響依賴硬體金鑰的應用程式。替換前請確認來源可信，並保留可復原的備份。",
+    "settings.patch.note": "修補程式與裝置身分參數會改變應用程式讀取到的系統資訊。建議一次只調整相關欄位，儲存後檢查目前狀態與應用程式相容性。",
+    "settings.pif.note": "完整性設定會影響應用程式看到的裝置與修補程式資訊。變更後請按「套用」提交，並查看下方狀態；若發生異常，可取消尚未提交的變更或關閉功能。"
+  },
+  "en": {
+    "unsaved.apps": "You have unsaved app changes. Save before leaving this page.", "unsaved.remote": "You have unsaved changes. Save before leaving this page.", "unsaved.patch": "You have unsaved changes. Save before leaving this page.",
+    "a11y.save.unsaved": "{action} (unsaved changes)",
+    "zygisk.off.overlay": "Zygisk is not installed or not running",
+    "settings.guidance": "Settings are grouped into runtime, keys, patches, and integrity. Check when each setting takes effect before changing it. Actions affecting system declarations or key material explain their impact nearby.",
+    "settings.remote.note": "Runtime settings affect forwarding between devices. A successful save means the configuration was written. If the page says a restart is needed, restart the related service as instructed.",
+    "settings.keys.note": "Keybox and SOTER material can affect apps that rely on hardware-backed keys. Verify the source and keep a recoverable backup before replacing them.",
+    "settings.patch.note": "Patch and device identity values change the system information apps can read. Change related fields together, then check the current state and app compatibility after saving.",
+    "settings.pif.note": "Integrity settings affect the device and patch information apps see. Select Apply after editing and check the current state below. If problems occur, discard unsubmitted changes or turn the feature off."
+  },
+  "ja": {
+    "unsaved.apps": "アプリの未保存の変更があります。このページを離れる前に保存してください。", "unsaved.remote": "未保存の変更があります。このページを離れる前に保存してください。", "unsaved.patch": "未保存の変更があります。このページを離れる前に保存してください。",
+    "a11y.save.unsaved": "{action}（未保存の変更があります）",
+    "zygisk.off.overlay": "Zygisk がインストールされていないか、実行されていません",
+    "settings.guidance": "設定は実行、鍵、パッチ、整合性に分かれています。変更前に各設定の反映時期を確認してください。システム宣言や鍵素材に影響する操作は、近くに説明があります。",
+    "settings.remote.note": "実行設定は端末間の転送に影響します。保存成功は設定が書き込まれたことを示します。再起動後に反映されると表示された場合は、案内に従って関連サービスを再起動してください。",
+    "settings.keys.note": "Keybox と SOTER 素材は、ハードウェア鍵に依存するアプリに影響する場合があります。置き換える前に入手元を確認し、復元可能なバックアップを残してください。",
+    "settings.patch.note": "パッチと端末 ID の値は、アプリが読み取るシステム情報を変更します。関連する項目をまとめて変更し、保存後に状態とアプリの互換性を確認してください。",
+    "settings.pif.note": "整合性設定は、アプリに表示される端末情報とパッチ情報に影響します。変更後に「適用」を選び、下の状態を確認してください。問題があれば未送信の変更を破棄するか、機能をオフにしてください。"
+  },
+  "ko": {
+    "unsaved.apps": "저장하지 않은 앱 변경 사항이 있습니다. 이 페이지를 나가기 전에 저장하세요.", "unsaved.remote": "저장하지 않은 변경 사항이 있습니다. 이 페이지를 나가기 전에 저장하세요.", "unsaved.patch": "저장하지 않은 변경 사항이 있습니다. 이 페이지를 나가기 전에 저장하세요.",
+    "a11y.save.unsaved": "{action} (저장하지 않은 변경 사항 있음)",
+    "zygisk.off.overlay": "Zygisk가 설치되지 않았거나 실행 중이 아닙니다",
+    "settings.guidance": "설정은 실행, 키, 패치, 무결성으로 나뉩니다. 변경하기 전에 각 설정의 적용 시점을 확인하세요. 시스템 선언이나 키 자료에 영향을 주는 작업은 가까운 곳에 설명이 표시됩니다.",
+    "settings.remote.note": "실행 설정은 기기 간 전달 동작에 영향을 줍니다. 저장 성공은 설정이 기록되었음을 뜻합니다. 재시작 후 적용된다는 안내가 나오면 관련 서비스를 재시작하세요.",
+    "settings.keys.note": "Keybox와 SOTER 자료는 하드웨어 키에 의존하는 앱에 영향을 줄 수 있습니다. 교체 전에 출처를 확인하고 복구 가능한 백업을 보관하세요.",
+    "settings.patch.note": "패치 및 기기 ID 값은 앱이 읽는 시스템 정보를 바꿉니다. 관련 항목을 함께 변경한 뒤 저장하고 현재 상태와 앱 호환성을 확인하세요.",
+    "settings.pif.note": "무결성 설정은 앱에 표시되는 기기 및 패치 정보에 영향을 줍니다. 변경 후 적용을 누르고 아래 상태를 확인하세요. 문제가 있으면 제출하지 않은 변경을 취소하거나 기능을 끄세요."
+  },
+  "ru": {
+    "unsaved.apps": "Есть несохранённые изменения приложений. Сохраните их перед уходом со страницы.", "unsaved.remote": "Есть несохранённые изменения. Сохраните их перед уходом со страницы.", "unsaved.patch": "Есть несохранённые изменения. Сохраните их перед уходом со страницы.",
+    "a11y.save.unsaved": "{action} (есть несохранённые изменения)",
+    "zygisk.off.overlay": "Zygisk не установлен или не запущен",
+    "settings.guidance": "Настройки сгруппированы по разделам: работа, ключи, патчи и целостность. Перед изменением проверьте, когда оно вступит в силу. Воздействие операций с системными объявлениями или ключами описано рядом.",
+    "settings.remote.note": "Настройки работы влияют на пересылку между устройствами. Успешное сохранение означает, что конфигурация записана. Если указано, что нужен перезапуск, перезапустите соответствующую службу.",
+    "settings.keys.note": "Keybox и материалы SOTER могут влиять на приложения, использующие аппаратные ключи. Перед заменой проверьте источник и сохраните резервную копию для восстановления.",
+    "settings.patch.note": "Патчи и параметры идентификации устройства меняют системные сведения, доступные приложениям. Меняйте связанные поля вместе, затем проверьте состояние и совместимость после сохранения.",
+    "settings.pif.note": "Настройки целостности влияют на сведения об устройстве и патчах, видимые приложениям. После изменений нажмите «Применить» и проверьте состояние ниже. При проблемах отмените несохранённые изменения или отключите функцию."
+  }
+};
+Object.keys(UI_FEEDBACK_TEXT).forEach(function(code){ Object.assign(I18N[code], UI_FEEDBACK_TEXT[code]); });
 
 function t(key, vars){
   var table = I18N[LANG] || I18N["zh-CN"];
@@ -1857,6 +1931,24 @@ function patchInputs(){
   return [["boot-hash", "ro.boot.vbmeta.digest"], ["patch-boot", ""]].concat(IDENT_FIELDS);
 }
 var patchValues = {};
+function updatePatchDirty(){
+  var notice = document.getElementById("patch-dirty");
+  if (!notice || !savedConfig) return;
+  var dirty = false;
+  patchInputs().forEach(function(pair){
+    var input = document.getElementById(pair[0]);
+    if (input && input.value !== (patchValues[pair[0]] || "")) dirty = true;
+  });
+  var remoteValues = collectRemote();
+  if (remoteValues.device_id !== savedConfig.device_id) dirty = true;
+  notice.hidden = !dirty;
+  var save = document.getElementById("save-patch");
+  if (save){
+    save.classList.toggle("has-unsaved", dirty);
+    save.setAttribute("aria-label", dirty
+      ? t("a11y.save.unsaved", {action:t("patch.save")}) : t("patch.save"));
+  }
+}
 var fpTarget = "";           // 选文件的目标：keybox / ask
 var fpDir = "/sdcard/Download";
 
@@ -2723,6 +2815,8 @@ function renderRemote(conf){
   });
   savedConfig = conf;
   paintOverviewConfig(conf);
+  updateRemoteDirty();
+  updatePatchDirty();
 }
 function collectRemote(){
   var vals = {};
@@ -2736,6 +2830,23 @@ function collectRemote(){
   });
   return vals;
 }
+function updateRemoteDirty(){
+  var notice = document.getElementById("remote-dirty");
+  if (!notice || !savedConfig) return;
+  var vals = collectRemote();
+  var dirty = REMOTE_FIELDS.some(function(f){
+    return (f.group || "remote") === "remote" && vals[f.key] !== savedConfig[f.key];
+  });
+  notice.hidden = !dirty;
+  document.getElementById("save-remote").classList.toggle("has-unsaved", dirty);
+  document.getElementById("save-remote").setAttribute("aria-label", dirty
+    ? t("a11y.save.unsaved", {action:t("remote.save")}) : t("remote.save"));
+}
+document.addEventListener("input", function(e){ if (e.target && e.target.closest("#grp-remote")) updateRemoteDirty(); });
+document.addEventListener("click", function(e){ if (e.target && e.target.closest("#grp-remote .sw")) setTimeout(updateRemoteDirty, 0); });
+document.addEventListener("input", function(e){
+  if (e.target && e.target.closest("#patch-manual, #grp-patch")) updatePatchDirty();
+});
 
 /* --------------------------------- 应用 --------------------------------- */
 /* 列表只在完整读取成功后可写。加载、保存互斥，失败时保留上次的列表供查看。 */
@@ -2750,8 +2861,19 @@ function setAppListState(state){
   var list = document.getElementById("applist");
   list.toggleAttribute("inert", state === "saving" || state === "failed");
   list.setAttribute("aria-busy", String(busy));
+  updateAppsDirty();
 }
 function appSelection(a){ return a.checked ? a.mode : "off"; }
+function updateAppsDirty(){
+  var notice = document.getElementById("apps-dirty");
+  var save = document.getElementById("save-apps");
+  if (!notice || !save) return;
+  var dirty = appRows.some(function(a){ return appSelection(a) !== a.savedPick; });
+  notice.hidden = !dirty;
+  save.classList.toggle("has-unsaved", dirty);
+  save.setAttribute("aria-label", dirty
+    ? t("a11y.save.unsaved", {action:t("apps.save")}) : t("apps.save"));
+}
 function selectVisibleApps(checked){
   if (appListState !== "ready") return;
   visibleApps().forEach(function(a){ a.checked = checked; });
@@ -2873,6 +2995,7 @@ function openPick(a, btn){
     if (btn.parentNode) btn.parentNode.className = "app" + (a.checked ? " on" : " off");
     paintPick(btn, v);
     updateCount();
+    updateAppsDirty();
   });
 }
 /* 关于里的语言选择：按钮只写当前语言名，菜单列出全部；选中后 setLang 会整套重绘。 */
@@ -3003,6 +3126,7 @@ function renderApps(){
   appWinStart = appWinEnd = -1;
   paintAppsWindow(true);
   updateCount();
+  updateAppsDirty();
 }
 function updateCount(){
   var n = appRows.filter(function(a){ return a.checked; }).length;
@@ -4097,6 +4221,7 @@ async function saveSettings(action){
     }
     refreshPatchSummary();
     toast(t("toast.saved") + note);
+    if (!remote) updatePatchDirty();
     if (sync) refreshSoter().catch(function(){});
     if (remote) setTimeout(function(){ refreshStatus().catch(function(){}); }, 2000);
   } catch (e){
@@ -4314,11 +4439,13 @@ async function fetchDeviceBoot(){
     auto = true;
     if (!hit){ toast(t("toast.noCandidate", {n: list.length}), true); return false; }
     document.querySelector('input[data-key="device_id"]').value = hit.device_id;
+    updatePatchDirty();
   }
-  if (!hit.boot){ toast(t("toast.noBoot"), true); return false; }
+  if (!hit.boot){ updatePatchDirty(); toast(t("toast.noBoot"), true); return false; }
   var b = hit.boot;
   document.getElementById("boot-hash").value = b.boot_hash || "";
   document.getElementById("patch-boot").value = patchDate(b.patch_boot);
+  updatePatchDirty();
   var major = androidMajor(b.os_version);
   var name = (hit.machine_id || hit.device_id) + (major ? " (Android " + major + ")" : "") + (hit.version ? " · v" + hit.version : "");
   LAST_PICK = {boot: b, identity: hit.identity || {}, name: name};
@@ -4452,6 +4579,9 @@ function langPassNow(){
   langPassPending = false;
   /* 任何一块出错都不该把后面的重绘一起带走。 */
   try { applyI18n(); } catch (e){}
+  try { updateRemoteDirty(); } catch (e){}
+  try { updateAppsDirty(); } catch (e){}
+  try { updatePatchDirty(); } catch (e){}
   try { paintSoterRecord(); } catch (e){}
   try { refreshPatchSummary(); } catch (e){}
   try { setT(document.getElementById("toggle-system"), showSystem ? "apps.hideSys" : "apps.showSys"); } catch (e){}
@@ -4504,6 +4634,7 @@ function propsToPatchFields(){
   });
   patchValues = next;
   refreshPatchSummary();
+  updatePatchDirty();
 }
 /* 两个事件通常一起到达，合并同一轮读取；不影响应用名单和 PIF 各自的草稿。 */
 var refreshPending = false;
@@ -4767,6 +4898,7 @@ if (typeof window !== "undefined" && window && typeof window.addEventListener ==
         if (!e) return;
         e.value = "";
       });
+      updatePatchDirty();
       toast(t("toast.cleared"));
     };
     document.getElementById("save-patch").onclick = function(){ saveSettings("patch"); };
