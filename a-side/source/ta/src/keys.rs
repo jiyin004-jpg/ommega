@@ -488,7 +488,7 @@ impl crate::KeyMintTa {
     /// Prepare an eligible remote request, or complete key generation in the TA.
     pub fn prepare_key_generation(
         &mut self,
-        params: Vec<KeyParam>,
+        mut params: Vec<KeyParam>,
         attestation_key: Option<AttestationKey>,
     ) -> Result<PreparedKeyGeneration, Error> {
         let wants_attest_challenge = get_opt_tag_value!(&params, AttestationChallenge)?.is_some();
@@ -500,7 +500,15 @@ impl crate::KeyMintTa {
                 "attestation key given without a challenge"
             ));
         }
+        // 证明密钥（`PURPOSE_ATTEST_KEY`）生成时通常不带 challenge，而远程出证必须有：
+        // 远程开启时补一个 32 字节随机 challenge 一并送出，本地模式仍用本地对应级别的
+        // keybox 出证。
+        let is_attest_key_keygen = params
+            .iter()
+            .any(|p| matches!(p, KeyParam::Purpose(KeyPurpose::AttestKey)));
         let remote_on = self.dev.remote.as_ref().is_some_and(|r| r.enabled());
+        let has_app_id = get_opt_tag_value!(&params, AttestationApplicationId)?.is_some();
+        let auto_challenge = is_attest_key_keygen && !wants_attest_challenge && remote_on;
         let remote_issuer = match attestation_key.as_ref() {
             Some(info) if wants_attest_challenge && remote_on => {
                 let (blob, _) =
@@ -577,7 +585,7 @@ impl crate::KeyMintTa {
         // 认证绑定的 key 本来恒本地生成（B 拿不到 A 的 auth token，远端签必然 -26），
         // 现在只有策略显式选 `device` 时才放行。
         let auth_remote_allowed = auth_bound && auth_route == AuthBoundRoute::Device;
-        let remote_attest = wants_attest_challenge
+        let remote_attest = (wants_attest_challenge || auto_challenge)
             && (auth_remote_allowed || !requests_user_auth(&params))
             && !agrees_only(&params)
             && remote_on
@@ -588,23 +596,21 @@ impl crate::KeyMintTa {
                 .map(PreparedKeyGeneration::Complete);
         }
 
-        if !auth_bound && attestation_key.is_none() {
-            if let Some(result) = self.generate_key_with_server_chain(&params, None)? {
-                return Ok(PreparedKeyGeneration::Complete(result));
-            }
-            log::warn!("remote attest unavailable; minting locally with the local keybox");
-            return self
-                .generate_key_locally(&params, None)
-                .map(PreparedKeyGeneration::Complete);
-        }
-
         let original_param_count = params.len();
+        if auto_challenge {
+            if !has_app_id {
+                params.push(KeyParam::AttestationApplicationId(vec![0x30, 0x00]));
+            }
+            let mut challenge = vec![0u8; 32];
+            self.imp.rng.fill_bytes(&mut challenge);
+            params.push(KeyParam::AttestationChallenge(challenge));
+        }
         let pending = self.prepare_remote_key_generation(
             params,
             original_param_count,
             attestation_key,
             remote_issuer,
-            false,
+            auto_challenge,
         )?;
         Ok(PreparedKeyGeneration::Remote(Box::new(pending)))
     }
