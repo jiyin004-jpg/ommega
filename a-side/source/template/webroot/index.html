@@ -2838,8 +2838,11 @@ function updateRemoteDirty(){
     return (f.group || "remote") === "remote" && vals[f.key] !== savedConfig[f.key];
   });
   notice.hidden = !dirty;
-  document.getElementById("save-remote").classList.toggle("has-unsaved", dirty);
-  document.getElementById("save-remote").setAttribute("aria-label", dirty
+  /* 与 updateAppsDirty/updatePatchDirty 一致的空值保护。 */
+  var save = document.getElementById("save-remote");
+  if (!save) return;
+  save.classList.toggle("has-unsaved", dirty);
+  save.setAttribute("aria-label", dirty
     ? t("a11y.save.unsaved", {action:t("remote.save")}) : t("remote.save"));
 }
 document.addEventListener("input", function(e){ if (e.target && e.target.closest("#grp-remote")) updateRemoteDirty(); });
