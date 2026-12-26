@@ -1935,7 +1935,7 @@ async function uploadFile(file) {
     st.className = 'upload-status ok';
     const imported = (data.imported || []).map(k =>
       `${String(k.algorithm).toUpperCase()}（${k.cert_count} 张证书）`).join('、');
-    st.innerHTML = `✅ ${data.message}<br>
+    st.innerHTML = `✅ ${esc(data.message)}<br>
       设备: <b>${esc(data.device_id)}</b> · 已导入: <b>${imported || '—'}</b>`;
     loadAll();
   } catch (e) {

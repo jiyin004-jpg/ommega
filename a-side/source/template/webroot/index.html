@@ -7,7 +7,9 @@
 <title>Ommega</title>
 <script id="theme-init">
   try {
-    if (localStorage.getItem("ommega.theme") === "dark") document.documentElement.dataset.theme = "dark";
+    var themePref = localStorage.getItem("ommega.theme");
+    /* 首访无显式偏好时跟随系统深色；手动切换过则以 localStorage 的值优先。 */
+    if (themePref === "dark" || (!themePref && window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches)) document.documentElement.dataset.theme = "dark";
     if (localStorage.getItem("ommega.skin") === "flat") document.documentElement.dataset.skin = "flat";
     /* 早先的草稿存过 legacy 这个值，映射到现在的 flat，别让人莫名其妙停在旧皮上。 */
     if (localStorage.getItem("ommega.skin") === "legacy") localStorage.setItem("ommega.skin", "flat");
