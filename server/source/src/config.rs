@@ -208,12 +208,6 @@ fn env_u64(name: &str, dflt: u64) -> u64 {
         .unwrap_or(dflt)
 }
 
-fn env_u16(name: &str, dflt: u16) -> u16 {
-    env_str(name)
-        .and_then(|v| v.parse::<u16>().ok())
-        .unwrap_or(dflt)
-}
-
 fn env_bool(name: &str, dflt: bool) -> bool {
     match env_str(name).as_deref() {
         Some("1" | "true" | "yes" | "on" | "True" | "TRUE") => true,
@@ -261,19 +255,16 @@ impl Config {
         if let Some(v) = env_or_dotenv(&dotenv, "RELAY_BIND") {
             cfg.bind_addr = v;
         }
-        cfg.http_port = env_u16("RELAY_HTTP_PORT", 10886);
         if let Some(v) = env_or_dotenv(&dotenv, "RELAY_HTTP_PORT") {
             if let Ok(p) = v.parse() {
                 cfg.http_port = p;
             }
         }
-        cfg.https_port = env_u16("RELAY_HTTPS_PORT", 8443);
         if let Some(v) = env_or_dotenv(&dotenv, "RELAY_HTTPS_PORT") {
             if let Ok(p) = v.parse() {
                 cfg.https_port = p;
             }
         }
-        cfg.use_tls = env_bool("RELAY_USE_TLS", true);
         if let Some(v) = env_or_dotenv(&dotenv, "RELAY_USE_TLS") {
             cfg.use_tls = matches!(v.as_str(), "1" | "true" | "True" | "TRUE" | "yes" | "on");
         }
@@ -410,30 +401,21 @@ impl Config {
                 *dst = v;
             }
         }
-        cfg.auth_required = env_bool("RELAY_AUTH_REQUIRED", cfg.auth_required);
         if let Some(v) = env_or_dotenv(&dotenv, "RELAY_AUTH_REQUIRED") {
             cfg.auth_required = matches!(v.as_str(), "1" | "true" | "True" | "TRUE" | "yes" | "on");
         }
-        cfg.pending_ttl_secs = env_u64("RELAY_PENDING_TTL", cfg.pending_ttl_secs);
         if let Some(v) = env_or_dotenv(&dotenv, "RELAY_PENDING_TTL") {
             if let Ok(n) = v.parse::<u64>() {
                 cfg.pending_ttl_secs = n;
             }
         }
-        cfg.completed_ttl_secs = env_u64("RELAY_COMPLETED_TTL", cfg.completed_ttl_secs);
         if let Some(v) = env_or_dotenv(&dotenv, "RELAY_COMPLETED_TTL") {
             if let Ok(n) = v.parse::<u64>() {
                 cfg.completed_ttl_secs = n;
             }
         }
-        cfg.b_selfcheck = env_bool("RELAY_B_SELFCHECK", cfg.b_selfcheck);
         if let Some(v) = env_or_dotenv(&dotenv, "RELAY_B_SELFCHECK") {
             cfg.b_selfcheck = matches!(v.as_str(), "1" | "true" | "True" | "TRUE" | "yes" | "on");
-        }
-        if let Ok(v) = std::env::var("RELAY_COMPLETED_MAX") {
-            if let Ok(n) = v.parse::<usize>() {
-                cfg.completed_max = n;
-            }
         }
         if let Some(v) = env_or_dotenv(&dotenv, "RELAY_COMPLETED_MAX") {
             if let Ok(n) = v.parse::<usize>() {

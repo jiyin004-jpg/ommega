@@ -39,7 +39,12 @@ pub fn init_fernet(secret_key: &str) {
 /// Encrypt a private key PEM. Falls back to plaintext if no key is configured.
 pub fn encrypt_private_pem(raw: &str) -> String {
     match FERNET_KEY.get() {
-        Some(key) => encrypt_with_key(key, raw.as_bytes()).unwrap_or_else(|_| raw.to_string()),
+        Some(key) => encrypt_with_key(key, raw.as_bytes()).unwrap_or_else(|e| {
+            // 明文兜底是刻意保底（加密失败不该把存私钥的整个流程打断），
+            // 但这次降级必须喊出来，别让运营者误以为私钥一直在加密落盘。
+            tracing::warn!("private key encryption failed ({e}); storing plaintext PEM");
+            raw.to_string()
+        }),
         None => raw.to_string(),
     }
 }

@@ -574,7 +574,7 @@ impl AsCborValue for i32 {
             cbor::value::Value::Integer(i) => i
                 .try_into()
                 .map_err(|_| crate::CborError::OutOfRangeIntegerValue),
-            v => crate::cbor_type_error(&v, "i64"),
+            v => crate::cbor_type_error(&v, "i32"),
         }
     }
 
