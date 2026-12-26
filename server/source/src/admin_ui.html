@@ -184,6 +184,25 @@ tr:hover td { background: rgba(79,124,255,.05); }
 .toast.show { opacity: 1; transform: translateY(0); }
 .toast.ok { border-color: rgba(46,204,113,.5); }
 .toast.err { border-color: rgba(231,76,94,.5); }
+/* Page tabs */
+.tabs {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 20px;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 12px; padding: 6px;
+}
+.tabs button {
+  border: none; background: transparent; color: var(--muted);
+  font-size: 13.5px; font-weight: 600; padding: 9px 20px;
+  border-radius: 8px; cursor: pointer; transition: .15s;
+}
+.tabs button:hover { color: var(--text); background: rgba(79,124,255,.08); }
+.tabs button.active {
+  background: linear-gradient(135deg, var(--accent), var(--accent2));
+  color: #fff; box-shadow: 0 2px 12px rgba(79,124,255,.35);
+}
+.page { display: none; }
+.page.active { display: block; }
+
 section { margin-bottom: 24px; }
 h3.sec-title { font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .8px; margin-bottom: 12px; }
 .tip {
@@ -241,6 +260,8 @@ h3.sec-title { font-size: 13px; color: var(--muted); text-transform: uppercase; 
 
 @media (max-width: 640px) {
   body { padding: 12px; }
+  .tabs { padding: 4px; gap: 4px; margin-bottom: 14px; }
+  .tabs button { padding: 8px 14px; font-size: 12.5px; }
   .logo h1 { font-size: 17px; }
   .logo small { font-size: 11px; }
   .grid { grid-template-columns: 1fr 1fr; gap: 10px; }
@@ -292,15 +313,27 @@ h3.sec-title { font-size: 13px; color: var(--muted); text-transform: uppercase; 
   <span class="hint">已登录：<b id="sessionUser"></b> · 本后台使用独立管理员会话（与 A/B 端 token 隔离）</span>
 </div>
 
+<!-- 页面导航 -->
+<nav class="tabs" id="pageTabs">
+  <button type="button" class="active" data-page="overview" onclick="showPage('overview')">总览</button>
+  <button type="button" data-page="devices" onclick="showPage('devices')">设备</button>
+  <button type="button" data-page="tasks" onclick="showPage('tasks')">任务</button>
+  <button type="button" data-page="tokens" onclick="showPage('tokens')">令牌</button>
+  <button type="button" data-page="policy" onclick="showPage('policy')">策略</button>
+  <button type="button" data-page="soter" onclick="showPage('soter')">SOTER</button>
+</nav>
+
+<div class="page active" id="page-overview">
+
 <!-- 操作指引 -->
 <div class="panel">
   <h2>使用说明</h2>
   <div class="body">
     <div class="tip">
-      <b>1. 上传证书</b>：把 keybox.xml 拖到下方上传区（只需这一个文件，私钥和证书链会自动解析）。<br>
+      <b>1. 上传证书</b>：切到「设备」页，把 keybox.xml 拖进上传区（只需这一个文件，私钥和证书链会自动解析）。<br>
       <b>2. 打开本地出证</b>：右上角开关打开后，服务器就用自己的 keybox 直接签发证书（server_keybox 模式）；关闭则走 A/B 端转发真实 TEE（physical 模式）。<br>
-      <b>3. 管理 Token</b>：下方「API Token 管理」板块可生成 A/B 端接入令牌。<br>
-      <b>4. 看结果</b>：下方表格实时显示已存身份、在线 B 端、任务和报告。
+      <b>3. 管理 Token</b>：「令牌」页可生成 A/B 端接入令牌。<br>
+      <b>4. 看结果</b>：「总览」看在线 B 端与统计，「任务」页看任务和报告，「设备」页管理已存身份。
     </div>
   </div>
 </div>
@@ -312,6 +345,24 @@ h3.sec-title { font-size: 13px; color: var(--muted); text-transform: uppercase; 
   <div class="card"><div class="label">在线 B 端</div><div class="value green" id="statBDev">—</div><div class="sub">通过 b/poll 长连接上报</div></div>
   <div class="card"><div class="label">任务</div><div class="value amber" id="statPending">—</div><div class="sub">已完成: <span id="statDone">—</span> · 失败: <span id="statFail">—</span></div></div>
 </div>
+
+<!-- Connected B devices -->
+<div class="panel">
+  <h2>在线 B 端设备 <span class="hint">正在连接本服务器的转发端（按负载升序）</span></h2>
+  <div class="body" style="padding:0">
+    <div class="table-wrap">
+    <table>
+      <thead><tr><th>设备 ID</th><th>机器 ID</th><th>负载</th><th>最后在线时间</th></tr></thead>
+      <tbody id="bdevBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody>
+    </table>
+    </div>
+    <div class="collapse-bar" id="bdevCollapse" style="display:none" onclick="toggleCollapse('bdev')">显示全部</div>
+  </div>
+</div>
+
+</div>
+
+<div class="page" id="page-devices">
 
 <!-- Keybox upload -->
 <div class="panel">
@@ -345,19 +396,43 @@ h3.sec-title { font-size: 13px; color: var(--muted); text-transform: uppercase; 
   </div>
 </div>
 
-<!-- Connected B devices -->
+<!-- Auto Keybox -->
 <div class="panel">
-  <h2>在线 B 端设备 <span class="hint">正在连接本服务器的转发端（按负载升序）</span></h2>
-  <div class="body" style="padding:0">
+  <h2>Auto Keybox <span class="hint">定时从上游拉取 keybox 存到指定设备 ID</span></h2>
+  <div class="body">
+    <div class="token-gen" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:14px;">
+      <div class="switch" style="margin:0;">
+        <span>自动刷新</span>
+        <input type="checkbox" id="akbSwitch" onchange="toggleAutoKeybox(this.checked)">
+        <label for="akbSwitch" class="track"></label>
+      </div>
+      <span class="hint" id="akbStatus" style="flex:1;">加载中…</span>
+      <button class="btn primary" onclick="refreshAutoKeybox()">立即刷新</button>
+    </div>
+    <div class="token-gen" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">
+      <div class="switch" style="margin:0;">
+        <span>自动覆盖（serverbox：覆盖在线 B 端设备）</span>
+        <input type="checkbox" id="coverSwitch" onchange="toggleAutoCover(this.checked)">
+        <label for="coverSwitch" class="track"></label>
+      </div>
+      <span class="hint" id="coverStatus" style="flex:1;min-width:150px;">加载中…</span>
+      <span class="hint" style="white-space:nowrap;">覆盖源</span>
+      <select id="coverSource" onchange="setCoverSource(this.value)" style="background:var(--panel2);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:6px 10px;font-size:13px;"></select>
+      <button class="btn" onclick="clearAutoCover()">清除在线覆盖密钥</button>
+    </div>
+    <p class="hint" id="coverDesc" style="margin:0 0 14px;line-height:1.6;">加载中…</p>
     <div class="table-wrap">
     <table>
-      <thead><tr><th>设备 ID</th><th>机器 ID</th><th>负载</th><th>最后在线时间</th></tr></thead>
-      <tbody id="bdevBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody>
+      <thead><tr><th>源</th><th>目标设备 ID</th><th>主 URL</th><th>镜像 URL</th><th>HEX 解码</th></tr></thead>
+      <tbody id="akbBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
     </table>
     </div>
-    <div class="collapse-bar" id="bdevCollapse" style="display:none" onclick="toggleCollapse('bdev')">显示全部</div>
   </div>
 </div>
+
+</div>
+
+<div class="page" id="page-tasks">
 
 <!-- Tasks -->
 <div class="panel">
@@ -394,6 +469,10 @@ h3.sec-title { font-size: 13px; color: var(--muted); text-transform: uppercase; 
     <div class="collapse-bar" id="reportCollapse" style="display:none" onclick="toggleCollapse('report')">显示全部</div>
   </div>
 </div>
+
+</div>
+
+<div class="page" id="page-tokens">
 
 <!-- API Tokens -->
 <div class="panel">
@@ -435,77 +514,9 @@ h3.sec-title { font-size: 13px; color: var(--muted); text-transform: uppercase; 
   </div>
 </div>
 
-<!-- Auto Keybox -->
-<div class="panel">
-  <h2>Auto Keybox <span class="hint">定时从上游拉取 keybox 存到指定设备 ID</span></h2>
-  <div class="body">
-    <div class="token-gen" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:14px;">
-      <div class="switch" style="margin:0;">
-        <span>自动刷新</span>
-        <input type="checkbox" id="akbSwitch" onchange="toggleAutoKeybox(this.checked)">
-        <label for="akbSwitch" class="track"></label>
-      </div>
-      <span class="hint" id="akbStatus" style="flex:1;">加载中…</span>
-      <button class="btn primary" onclick="refreshAutoKeybox()">立即刷新</button>
-    </div>
-    <div class="token-gen" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">
-      <div class="switch" style="margin:0;">
-        <span>自动覆盖（serverbox：覆盖在线 B 端设备）</span>
-        <input type="checkbox" id="coverSwitch" onchange="toggleAutoCover(this.checked)">
-        <label for="coverSwitch" class="track"></label>
-      </div>
-      <span class="hint" id="coverStatus" style="flex:1;min-width:150px;">加载中…</span>
-      <span class="hint" style="white-space:nowrap;">覆盖源</span>
-      <select id="coverSource" onchange="setCoverSource(this.value)" style="background:var(--panel2);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:6px 10px;font-size:13px;"></select>
-      <button class="btn" onclick="clearAutoCover()">清除在线覆盖密钥</button>
-    </div>
-    <p class="hint" id="coverDesc" style="margin:0 0 14px;line-height:1.6;">加载中…</p>
-    <div class="table-wrap">
-    <table>
-      <thead><tr><th>源</th><th>目标设备 ID</th><th>主 URL</th><th>镜像 URL</th><th>HEX 解码</th></tr></thead>
-      <tbody id="akbBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
-    </table>
-    </div>
-  </div>
 </div>
 
-<!-- A/B IP allow/deny list -->
-<div class="panel">
-  <h2>A/B 端 IP 黑白名单 <span class="hint">仅对 A/B 端接口生效，admin 不受影响</span></h2>
-  <div class="body">
-    <div class="token-gen" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:14px;">
-      <div class="switch" style="margin:0;">
-        <span>启用过滤</span>
-        <input type="checkbox" id="ipfSwitch" onchange="toggleIpFilter(this.checked)">
-        <label for="ipfSwitch" class="track"></label>
-      </div>
-      <select id="ipfMode" onchange="setIpFilterMode(this.value)" style="background:var(--panel2);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:8px 12px;font-size:13px;">
-        <option value="black">黑名单（拦截列表内 IP）</option>
-        <option value="white">白名单（仅允许列表内 IP）</option>
-      </select>
-      <input type="text" id="ipfIp" placeholder="输入 IP（如 1.2.3.4）" style="flex:1;min-width:140px;background:var(--panel2);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:8px 12px;font-size:13px;">
-      <button class="btn primary" onclick="addIpFilter()">添加</button>
-    </div>
-    <div id="ipfList" style="display:flex;flex-wrap:wrap;gap:8px;"></div>
-  </div>
-</div>
-
-<!-- StrongBox mode (four-state: off | smart | robust | refuse) -->
-<div class="panel">
-  <h2>StrongBox 强健模式 <span class="hint">四段可选：关闭（原生语义）· 智能（按 B 端真实 StrongBox 能力择优）· 强健（降级 B 端 TEE 出证）· 拒绝（只用真 StrongBox，出不来就如实报错）</span></h2>
-  <div class="body">
-    <div class="token-gen" style="display:flex; gap:14px; flex-wrap:wrap; align-items:center; margin-bottom:12px;">
-      <div class="seg" id="sbrSeg" style="margin:0;">
-        <button type="button" class="seg-btn" data-mode="off" onclick="setStrongboxMode('off')">关闭</button>
-        <button type="button" class="seg-btn" data-mode="smart" onclick="setStrongboxMode('smart')">智能</button>
-        <button type="button" class="seg-btn" data-mode="robust" onclick="setStrongboxMode('robust')">强健</button>
-        <button type="button" class="seg-btn" data-mode="refuse" onclick="setStrongboxMode('refuse')">拒绝</button>
-      </div>
-      <span class="hint" id="sbrStatus" style="flex:1;min-width:220px;">加载中…</span>
-    </div>
-    <p class="hint" id="sbrDesc" style="margin:0;line-height:1.7;">—</p>
-  </div>
-</div>
+<div class="page" id="page-policy">
 
 <!-- 认证层序（排障用：默认「自动」跟随上面那个模式） -->
 <div class="panel">
@@ -609,6 +620,48 @@ h3.sec-title { font-size: 13px; color: var(--muted); text-transform: uppercase; 
   </div>
 </div>
 
+<!-- StrongBox mode (four-state: off | smart | robust | refuse) -->
+<div class="panel">
+  <h2>StrongBox 强健模式 <span class="hint">四段可选：关闭（原生语义）· 智能（按 B 端真实 StrongBox 能力择优）· 强健（降级 B 端 TEE 出证）· 拒绝（只用真 StrongBox，出不来就如实报错）</span></h2>
+  <div class="body">
+    <div class="token-gen" style="display:flex; gap:14px; flex-wrap:wrap; align-items:center; margin-bottom:12px;">
+      <div class="seg" id="sbrSeg" style="margin:0;">
+        <button type="button" class="seg-btn" data-mode="off" onclick="setStrongboxMode('off')">关闭</button>
+        <button type="button" class="seg-btn" data-mode="smart" onclick="setStrongboxMode('smart')">智能</button>
+        <button type="button" class="seg-btn" data-mode="robust" onclick="setStrongboxMode('robust')">强健</button>
+        <button type="button" class="seg-btn" data-mode="refuse" onclick="setStrongboxMode('refuse')">拒绝</button>
+      </div>
+      <span class="hint" id="sbrStatus" style="flex:1;min-width:220px;">加载中…</span>
+    </div>
+    <p class="hint" id="sbrDesc" style="margin:0;line-height:1.7;">—</p>
+  </div>
+</div>
+
+<!-- A/B IP allow/deny list -->
+<div class="panel">
+  <h2>A/B 端 IP 黑白名单 <span class="hint">仅对 A/B 端接口生效，admin 不受影响</span></h2>
+  <div class="body">
+    <div class="token-gen" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:14px;">
+      <div class="switch" style="margin:0;">
+        <span>启用过滤</span>
+        <input type="checkbox" id="ipfSwitch" onchange="toggleIpFilter(this.checked)">
+        <label for="ipfSwitch" class="track"></label>
+      </div>
+      <select id="ipfMode" onchange="setIpFilterMode(this.value)" style="background:var(--panel2);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:8px 12px;font-size:13px;">
+        <option value="black">黑名单（拦截列表内 IP）</option>
+        <option value="white">白名单（仅允许列表内 IP）</option>
+      </select>
+      <input type="text" id="ipfIp" placeholder="输入 IP（如 1.2.3.4）" style="flex:1;min-width:140px;background:var(--panel2);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:8px 12px;font-size:13px;">
+      <button class="btn primary" onclick="addIpFilter()">添加</button>
+    </div>
+    <div id="ipfList" style="display:flex;flex-wrap:wrap;gap:8px;"></div>
+  </div>
+</div>
+
+</div>
+
+<div class="page" id="page-soter">
+
 <!-- SOTER 策略：真机模式 / 服务端密钥模式 + 白名单 + 多身份选路 -->
 <div class="panel">
   <h2>SOTER 策略 <span class="hint">两种模式共用一份白名单：不在名单里的调用一律打回 A 端本地作答。真机模式按设备 id 找 B 端处理（处理不了才落服务端 → 自签）；服务端密钥模式用「请求那台设备的 ATTK」铸料（设备没绑就落兜底 / 默认那把），一次都不碰 B</span></h2>
@@ -708,6 +761,8 @@ h3.sec-title { font-size: 13px; color: var(--muted); text-transform: uppercase; 
       </table>
     </div>
   </div>
+</div>
+
 </div>
 
 <div class="toast" id="toast"></div>
@@ -1834,6 +1889,20 @@ async function loadSoterSlots() {
   } catch (e) { $('#spSlotStatus').textContent = '读取失败: ' + e.message; }
 }
 
+/* ---------------- 页面导航 ---------------- */
+const PAGES = ['overview', 'devices', 'tasks', 'tokens', 'policy', 'soter'];
+function showPage(name) {
+  if (!PAGES.includes(name)) name = 'overview';
+  document.querySelectorAll('#pageTabs button').forEach(b =>
+    b.classList.toggle('active', b.dataset.page === name));
+  PAGES.forEach(p => {
+    const el = document.getElementById('page-' + p);
+    if (el) el.classList.toggle('active', p === name);
+  });
+  try { localStorage.setItem('relayAdminPage', name); } catch (e) {}
+  window.scrollTo({ top: 0 });
+}
+
 function loadAll() {
   loadOverview(); loadDevices(); loadTasks(); loadReports(); loadTokens(); loadAutoKeybox(); loadIpFilter(); loadStrongbox(); loadAttestPolicy(); loadIdentityPolicy(); loadDefaultDevice(); loadBLimit(); loadSoterPolicy();
 }
@@ -1897,6 +1966,7 @@ async function uploadFile(file) {
   $('#sessionUser').textContent = sessionUser || 'admin';
   $('#userBadge').textContent = sessionUser || 'admin';
   $('#logoutBtn').style.display = '';
+  showPage(localStorage.getItem('relayAdminPage') || 'overview');
   loadAll();
   setInterval(loadOverview, 10000);
   setInterval(loadDevices, 15000);
