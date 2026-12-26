@@ -104,7 +104,7 @@ ommega/
 1. 从 [Releases](https://github.com/jiyin004-jpg/ommega/releases) 下载对应二进制：
    - Linux x86_64：`relay_rs-linux-x86_64-musl`（musl 静态编译，无 libc 依赖，`chmod +x` 后直接运行）
    - Windows x86_64：`relay_rs-windows-x86_64-msvc.exe`
-2. 参考 `server/source/.env.pay.example` 的格式创建并配置 `.env`：RELAY_TOKEN、MySQL 连接、TLS 证书、HTTP/HTTPS 端口（默认 10886 / 8443）
+2. 参考 `server/source/.env.example`（全量键位、分组注释）创建并配置 `.env`，最小只需 RELAY_TOKEN、管理后台密码、MySQL 连接、TLS 证书；支付/卡店字段见 `.env.pay.example`。HTTP/HTTPS 端口默认 10886 / 8443
 3. 运行二进制即完成部署，管理后台与设备状态页自动可用
 
 ### 模块与 App 构建

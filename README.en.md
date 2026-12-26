@@ -103,7 +103,7 @@ The repository holds sources and documentation only; build products (module zips
 1. Download the matching binary from [Releases](https://github.com/jiyin004-jpg/ommega/releases):
    - Linux x86_64: `relay_rs-linux-x86_64-musl` (static musl build, no libc dependency; `chmod +x` and run)
    - Windows x86_64: `relay_rs-windows-x86_64-msvc.exe`
-2. Create and fill in `.env` following the format of `server/source/.env.pay.example`: RELAY_TOKEN, MySQL connection, TLS certificates, HTTP/HTTPS ports (default 10886 / 8443)
+2. Create and fill in `.env` following `server/source/.env.example` (all keys, grouped comments). Minimum: RELAY_TOKEN, admin password, MySQL connection, TLS certificates; payment/card-shop fields live in `.env.pay.example`. HTTP/HTTPS ports default to 10886 / 8443
 3. Run the binary and the deployment is done — the admin backend and the device status page are available immediately
 
 ### Building the modules and the app
