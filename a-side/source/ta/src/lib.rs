@@ -722,6 +722,12 @@ impl KeyMintTa {
             .boot_info
             .as_mut()
             .ok_or_else(|| km_err!(HardwareNotYetAvailable, "no boot info available"))?;
+        if hal_info.os_patchlevel == os_patchlevel
+            && hal_info.vendor_patchlevel == vendor_patchlevel
+            && boot_info.boot_patchlevel == boot_patchlevel
+        {
+            return Ok(());
+        }
         info!(
             "Updating patch levels: OS {} -> {}, vendor {} -> {}, boot {} -> {}",
             hal_info.os_patchlevel,

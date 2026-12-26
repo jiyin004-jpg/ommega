@@ -797,6 +797,7 @@ impl Fulfill {
         p.active_datetime_ms = ctx.get("active_datetime_ms").and_then(Value::as_i64);
         p.origination_expire_ms = ctx.get("origination_expire_ms").and_then(Value::as_i64);
         p.usage_expire_ms = ctx.get("usage_expire_ms").and_then(Value::as_i64);
+        p.usage_count_limit = ctx.get("usage_count_limit").and_then(Value::as_i64);
         // A 端补的 challenge 不算「调用方要证明」，证书不挂证明扩展。
         p.synthetic_challenge = ctx
             .get("synthetic_challenge")

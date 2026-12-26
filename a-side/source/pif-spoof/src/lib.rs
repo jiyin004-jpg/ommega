@@ -43,8 +43,6 @@ const RES_CERT_PACKAGES: [&str; 3] = [GMS_PACKAGE, VENDING_PACKAGE, "dev.ommega.
 /// root 身份读它；模块目录里那两个只是随包的模板。
 const KEYBOX_DIR: &str = "/data/misc/keystore/ommega";
 const KEYBOX_FILES: [&str; 2] = ["keybox_tee.xml", "keybox_strongbox.xml"];
-/// 面板写的开关文件（载荷通过 companion 读它）。
-const ZYGISK_CONF_PATH: &str = "/data/adb/modules/ommega/zygisk.conf";
 /// 守护进程每发一条链就会覆盖这份文件。
 const SERVED_CHAIN_PATH: &str = "/data/misc/keystore/ommega/data/served_chain.pem";
 const MAX_CERTS_BYTES: usize = 32 * 1024;
@@ -1717,23 +1715,6 @@ fn read_profile_from_companion(
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
-/// op 3：取 panel 写的开关文件（zygisk.conf），原样返回。
-fn read_flags_from_companion(
-    stream: &mut std::os::unix::net::UnixStream,
-) -> std::io::Result<String> {
-    stream.write_all(&[3])?;
-    stream.set_read_timeout(Some(IPC_TIMEOUT))?;
-    let mut length = [0u8; 4];
-    stream.read_exact(&mut length)?;
-    let length = u32::from_be_bytes(length) as usize;
-    if length == 0 || length > MAX_CERTS_BYTES {
-        return Ok(String::new());
-    }
-    let mut contents = vec![0u8; length];
-    stream.read_exact(&mut contents)?;
-    Ok(String::from_utf8_lossy(&contents).into_owned())
-}
-
 /// op 2：取要追加到 framework 资源数组里的证书，一行一份 PEM。
 fn read_certs_from_companion(
     stream: &mut std::os::unix::net::UnixStream,
@@ -1781,15 +1762,6 @@ fn companion(stream: &mut std::os::unix::net::UnixStream) {
             log_android(&format!("PIF companion rejected profile: {error}"));
             Vec::new()
         }),
-        [3] => match fs::read_to_string(ZYGISK_CONF_PATH) {
-            Ok(text) => text.into_bytes(),
-            Err(error) => {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    log_android(&format!("zygisk flags read failed: {error}"));
-                }
-                Vec::new()
-            }
-        },
         [2] => load_certs_for_companion().unwrap_or_else(|error| {
             log_android(&format!(
                 "attestation companion rejected certificates: {error}"
@@ -2037,7 +2009,7 @@ impl Default for ZygiskFlags {
 
 fn parse_flags(text: &str) -> ZygiskFlags {
     let mut flags = ZygiskFlags::default();
-    for line in text.lines() {
+    for line in text.split(['\n', ',']) {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
@@ -2051,13 +2023,11 @@ fn parse_flags(text: &str) -> ZygiskFlags {
     flags
 }
 
-/// 开关由 companion（root）读出来给 app 进程：app 域自己既没法遍历 /data/adb，
-/// 也不该为了读一个开关在 /proc/pid/fd 里留下指向模块目录的句柄。
-fn read_flags(api: &mut ZygiskApi<'_, V4>) -> ZygiskFlags {
-    match api.with_companion(read_flags_from_companion) {
-        Ok(Ok(text)) => parse_flags(&text),
-        _ => ZygiskFlags::default(),
-    }
+/// 开关由 daemon 同步到属性里，app 进程直接读属性，不走 companion IPC。
+fn read_flags(_api: &mut ZygiskApi<'_, V4>) -> ZygiskFlags {
+    live_property(c"persist.sys.compat_flags")
+        .map(|text| parse_flags(&text))
+        .unwrap_or_default()
 }
 
 /// 是不是普通 app 进程：appid 落在 10000..19999。isolated（90000+，WebView 渲染

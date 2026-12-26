@@ -938,6 +938,11 @@ impl RemoteRelay {
             params.origination_expire_ms,
         );
         put(&mut ctx, "usage_expire_ms", params.usage_expire_ms);
+        put(
+            &mut ctx,
+            "usage_count_limit",
+            params.usage_count_limit.map(i64::from),
+        );
         // challenge 是本端替调用方补的：中继不能拿它去写证明扩展。
         if params.synthetic_challenge {
             ctx.insert("synthetic_challenge".to_string(), Value::Bool(true));

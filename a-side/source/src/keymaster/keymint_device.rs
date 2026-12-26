@@ -1477,9 +1477,7 @@ fn init_keymint_ta(security_level: SecurityLevel, config: &Config) -> Result<Key
         dev,
         allowed_aidl_versions,
     );
-    // PIF only rewrites the certificate extension; the TA's real HAL/boot
-    // patch levels stay untouched for key characteristics and upgrade checks.
-    ta.set_attestation_patchlevels(pif_attestation_patchlevels());
+    ta.set_attestation_patchlevels(attestation_patchlevels_from_state());
     bootstrap_auth_token_hmac(&mut ta, &config.crypto)?;
 
     let hal_info = populate_hal_info_from(
@@ -1546,62 +1544,38 @@ pub fn localize_auth_token_for_ommega(auth_token: &HardwareAuthToken) -> Result<
     get_keymint_wrapper(SecurityLevel::TRUSTED_ENVIRONMENT)?.localize_auth_token(auth_token)
 }
 
-/// PIF patch levels used only inside generated attestation certificates.
-///
-/// Returns `None` when PIF is disabled so the TA keeps the device's real
-/// `hal_info`/`boot_info` levels. The date is expanded by the same helper the
-/// remote relay path uses (`remote::pif_patch_levels`), so local and remote
-/// certificates agree on the PIF date.
-fn pif_attestation_patchlevels_from(
-    snapshot: &crate::pif_state::PifSnapshot,
-) -> Option<(u32, u32, u32)> {
-    if !snapshot.enabled {
-        return None;
+fn apply_patch_levels_to_ta(ta: &mut KeyMintTa, levels: Option<(u32, u32, u32)>) -> Result<()> {
+    if let Some((os_patchlevel, vendor_patchlevel, boot_patchlevel)) = levels {
+        ta.update_patchlevels(os_patchlevel, vendor_patchlevel, boot_patchlevel)
+            .map_err(|error| anyhow!("{error:?}"))?;
     }
-    snapshot
-        .security_patch
-        .as_deref()
-        .and_then(crate::remote::pif_patch_levels)
+    ta.set_attestation_patchlevels(levels);
+    Ok(())
 }
 
-fn pif_attestation_patchlevels() -> Option<(u32, u32, u32)> {
-    pif_attestation_patchlevels_from(&crate::pif_state::snapshot())
-}
-
-/// Apply/clear the certificate-only PIF patch override on live TA instances.
-///
-/// This deliberately leaves `hal_info`/`boot_info` alone: key characteristics,
-/// upgrade checks and RKP keep the device's real patch levels.  `None` on
-/// disable guarantees no PIF values survive in later certificates.
+/// 将三处补丁级别同步到运行中的 TA：证书声明与 KeyCharacteristics 使用同一组值。
 pub(crate) fn apply_attestation_patch_levels(levels: Option<(u32, u32, u32)>) -> Result<()> {
     let _lifecycle = KM_WRAPPER_LIFECYCLE
         .lock()
         .map_err(|_| anyhow!("keymint wrapper lifecycle lock poisoned"))?;
     if let Some(wrapper) = KM_WRAPPER_TEE.get() {
-        wrapper
+        let mut keymint = wrapper
             .keymint
             .lock()
-            .map_err(|_| anyhow!("TEE keymint lock poisoned"))?
-            .set_attestation_patchlevels(levels);
+            .map_err(|_| anyhow!("TEE keymint lock poisoned"))?;
+        apply_patch_levels_to_ta(&mut keymint, levels)?;
     }
     if let Some(wrapper) = KM_WRAPPER_STRONGBOX.get() {
-        wrapper
+        let mut keymint = wrapper
             .keymint
             .lock()
-            .map_err(|_| anyhow!("StrongBox keymint lock poisoned"))?
-            .set_attestation_patchlevels(levels);
+            .map_err(|_| anyhow!("StrongBox keymint lock poisoned"))?;
+        apply_patch_levels_to_ta(&mut keymint, levels)?;
     }
     Ok(())
 }
 
-/// 按当前 PIF 快照更新证书里的补丁级别（PIF 关闭时回到 HAL 启动时的值）。
-///
-/// 注意：现在证书的补丁级别统一跟 `patch.state`（见 `pif_state::refresh_and_apply`），
-/// 这个函数只留给"PIF 开关变化、但 patch.state 还没来得及重算"的瞬间兜底。
-/// 证书里的三处补丁级别：只认 `patch.state`（唯一真相），出证前现读。
-///
-/// 以前这条覆盖值是 PIF 快照算出来的，进程内缓存着；daemon 改了 patch.state 之后
-/// 证书还写着上一份 PIF 的日期（zygisk 关掉也照样写），跟属性和链对不上。
+/// 从 `patch.state` 解析出证使用的三处补丁级别。
 fn attestation_patchlevels_from_state() -> Option<(u32, u32, u32)> {
     let levels = crate::patch_policy::read_state()?;
     fn yyyymm(date: &str) -> Option<u32> {
@@ -1626,11 +1600,11 @@ fn attestation_patchlevels_from_state() -> Option<(u32, u32, u32)> {
     ))
 }
 
-pub(crate) fn reapply_pif_attestation_patchlevels() -> Result<()> {
+pub(crate) fn reapply_attestation_patch_levels() -> Result<()> {
     apply_attestation_patch_levels(attestation_patchlevels_from_state())
 }
 
-/// 每次出证前把覆盖值刷成当前 `patch.state`：daemon 可能在任意时刻改过它。
+/// 出证前把运行中的 TA 同步为当前 `patch.state`。
 pub(crate) fn refresh_attestation_patchlevels() {
     if let Err(error) = apply_attestation_patch_levels(attestation_patchlevels_from_state()) {
         log::warn!("refresh attestation patch levels failed: {error:#}");
@@ -1829,42 +1803,41 @@ mod tests {
     }
 
     #[test]
-    fn pif_attestation_patchlevels_only_apply_when_enabled() {
-        let snapshot = |enabled: bool, patch: Option<&str>| crate::pif_state::PifSnapshot {
-            enabled,
-            security_patch: patch.map(str::to_string),
-            patch_levels: crate::pif_state::PatchLevels::default(),
-            generation: 0,
-        };
-        assert_eq!(
-            pif_attestation_patchlevels_from(&snapshot(false, Some("2026-08-05"))),
-            None
-        );
-        assert_eq!(
-            pif_attestation_patchlevels_from(&snapshot(true, Some("2026-08-05"))),
-            Some((202608, 20260805, 20260805))
-        );
-        assert_eq!(
-            pif_attestation_patchlevels_from(&snapshot(true, None)),
-            None
-        );
-    }
+    fn patch_levels_update_reflected_in_key_characteristics() {
+        let mut ta = configured_test_ta();
+        apply_patch_levels_to_ta(&mut ta, Some((202612, 20261201, 20261201))).unwrap();
 
-    /// The local TA and the remote relay must report the same three patch levels
-    /// for the same PIF date, otherwise one certificate would contradict the
-    /// other for the same device. Both now share `remote::pif_patch_levels`.
-    #[test]
-    fn pif_patch_levels_match_the_remote_relay_expansion() {
-        let snapshot = crate::pif_state::PifSnapshot {
-            enabled: true,
-            security_patch: Some("2026-08-05".to_string()),
-            patch_levels: crate::pif_state::PatchLevels::default(),
-            generation: 0,
+        let generated = ta.process_req(PerformOpReq::DeviceGenerateKey(GenerateKeyRequest {
+            key_params: vec![
+                KeyParam::Purpose(kmr_wire::keymint::KeyPurpose::Sign),
+                KeyParam::Algorithm(kmr_wire::keymint::Algorithm::Hmac),
+                KeyParam::KeySize(KeySizeInBits(256)),
+                KeyParam::Digest(kmr_wire::keymint::Digest::Sha256),
+                KeyParam::MinMacLength(128),
+                KeyParam::NoAuthRequired,
+            ],
+            attestation_key: None,
+        }));
+        assert_eq!(generated.error_code, 0);
+        let response = match generated.rsp {
+            Some(PerformOpRsp::DeviceGenerateKey(response)) => response,
+            response => panic!("unexpected generate response: {response:?}"),
         };
-        assert_eq!(
-            pif_attestation_patchlevels_from(&snapshot),
-            crate::remote::pif_patch_levels("2026-08-05")
-        );
+        let chars = response
+            .ret
+            .key_characteristics
+            .iter()
+            .find(|c| c.security_level == kmr_wire::keymint::SecurityLevel::TrustedEnvironment)
+            .expect("tee characteristics");
+        assert!(chars
+            .authorizations
+            .contains(&KeyParam::OsPatchlevel(202612)));
+        assert!(chars
+            .authorizations
+            .contains(&KeyParam::VendorPatchlevel(20261201)));
+        assert!(chars
+            .authorizations
+            .contains(&KeyParam::BootPatchlevel(20261201)));
     }
 
     #[test]

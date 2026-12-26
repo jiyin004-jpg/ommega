@@ -488,7 +488,7 @@ impl crate::KeyMintTa {
     /// Prepare an eligible remote request, or complete key generation in the TA.
     pub fn prepare_key_generation(
         &mut self,
-        mut params: Vec<KeyParam>,
+        params: Vec<KeyParam>,
         attestation_key: Option<AttestationKey>,
     ) -> Result<PreparedKeyGeneration, Error> {
         let wants_attest_challenge = get_opt_tag_value!(&params, AttestationChallenge)?.is_some();
@@ -500,15 +500,7 @@ impl crate::KeyMintTa {
                 "attestation key given without a challenge"
             ));
         }
-        // 证明密钥（`PURPOSE_ATTEST_KEY`）生成时通常不带 challenge，而远程出证必须有：
-        // 远程开启时补一个 32 字节随机 challenge 一并送出，本地模式仍用本地对应级别的
-        // keybox 出证。
-        let is_attest_key_keygen = params
-            .iter()
-            .any(|p| matches!(p, KeyParam::Purpose(KeyPurpose::AttestKey)));
         let remote_on = self.dev.remote.as_ref().is_some_and(|r| r.enabled());
-        let has_app_id = get_opt_tag_value!(&params, AttestationApplicationId)?.is_some();
-        let auto_challenge = is_attest_key_keygen && !wants_attest_challenge && remote_on;
         let remote_issuer = match attestation_key.as_ref() {
             Some(info) if wants_attest_challenge && remote_on => {
                 let (blob, _) =
@@ -585,7 +577,7 @@ impl crate::KeyMintTa {
         // 认证绑定的 key 本来恒本地生成（B 拿不到 A 的 auth token，远端签必然 -26），
         // 现在只有策略显式选 `device` 时才放行。
         let auth_remote_allowed = auth_bound && auth_route == AuthBoundRoute::Device;
-        let remote_attest = (wants_attest_challenge || auto_challenge)
+        let remote_attest = wants_attest_challenge
             && (auth_remote_allowed || !requests_user_auth(&params))
             && !agrees_only(&params)
             && remote_on
@@ -596,21 +588,23 @@ impl crate::KeyMintTa {
                 .map(PreparedKeyGeneration::Complete);
         }
 
-        let original_param_count = params.len();
-        if auto_challenge {
-            if !has_app_id {
-                params.push(KeyParam::AttestationApplicationId(vec![0x30, 0x00]));
+        if !auth_bound && attestation_key.is_none() {
+            if let Some(result) = self.generate_key_with_server_chain(&params, None)? {
+                return Ok(PreparedKeyGeneration::Complete(result));
             }
-            let mut challenge = vec![0u8; 32];
-            self.imp.rng.fill_bytes(&mut challenge);
-            params.push(KeyParam::AttestationChallenge(challenge));
+            log::warn!("remote attest unavailable; minting locally with the local keybox");
+            return self
+                .generate_key_locally(&params, None)
+                .map(PreparedKeyGeneration::Complete);
         }
+
+        let original_param_count = params.len();
         let pending = self.prepare_remote_key_generation(
             params,
             original_param_count,
             attestation_key,
             remote_issuer,
-            auto_challenge,
+            false,
         )?;
         Ok(PreparedKeyGeneration::Remote(Box::new(pending)))
     }
@@ -655,9 +649,8 @@ impl crate::KeyMintTa {
         Ok(result)
     }
 
-    /// 认证绑定的 key 走「只铸证」：本机生成密钥，叶子证书由服务端用对应安全级别的
-    /// 身份 keybox 签发。私钥、auth 校验、签名都在本机，所以叶子上的 504/505 既真
-    /// 写进证书，也确实被执行。
+    /// 本机生成密钥，只向服务端要叶子证书（"只铸证"）：私钥留在本机，证书由服务端
+    /// 对应安全级别的身份 keybox 签发；签名、auth 校验都在本机。
     ///
     /// 返回 `Ok(None)` 表示这次不适用 / 远端给不出链（策略变了、没钉身份、网络不通），
     /// 调用方按本地路径出证。
@@ -703,12 +696,23 @@ impl crate::KeyMintTa {
         // 委派签发的语义与这条路无关：认证绑定的 key 不是 App 自带的证明密钥。
         request.attestation_key = None;
         let alias = new_remote_alias(&mut *self.imp.rng);
+        let serial = get_opt_tag_value!(params, CertificateSerial)?;
+        let effective_serial = match serial {
+            Some(s) if !s.is_empty() => Some(s.clone()),
+            _ => derive_remote_serial(&alias, challenge),
+        };
         // 远端借用在发送期间才成立：`finish_keyblob_creation_with_chain` 要独占 &mut self。
         let response = {
             let Some(remote) = self.dev.remote.as_deref() else {
                 return Ok(None);
             };
-            match remote.attest(challenge, app_id, &alias, None, &request) {
+            match remote.attest(
+                challenge,
+                app_id,
+                &alias,
+                effective_serial.as_deref(),
+                &request,
+            ) {
                 Ok(v) => v,
                 Err(e) => {
                     // 远端明确拒绝不是错误：本地就是合法落点，别把建钥打死。
@@ -1960,6 +1964,7 @@ fn extract_remote_attest_params(params: &[KeyParam]) -> device::RemoteAttestPara
                 out.origination_expire_ms = Some(date.ms_since_epoch)
             }
             KeyParam::UsageExpireDatetime(date) => out.usage_expire_ms = Some(date.ms_since_epoch),
+            KeyParam::UsageCountLimit(limit) => out.usage_count_limit = Some(*limit),
             // User-authentication / authorization-list tags. These are copy-only
             // in the leaf: the local software path enforces the policy from the
             // key blob and derives the AuthorizationList from the *key params*

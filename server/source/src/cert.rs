@@ -96,6 +96,8 @@ pub struct AttestationParams {
     pub active_datetime_ms: Option<i64>,
     pub origination_expire_ms: Option<i64>,
     pub usage_expire_ms: Option<i64>,
+    /// KM_TAG_USAGE_COUNT_LIMIT (ASN.1 [405])，setMaxUsageCount 请求的上限。
+    pub usage_count_limit: Option<i64>,
     /// challenge 是 A 端替调用方补的：不挂证明扩展（没 challenge 就没证明）。
     pub synthetic_challenge: bool,
     /// Leaf certificate subject (DER Name) requested by the caller; defaults to
@@ -176,6 +178,7 @@ impl Default for AttestationParams {
             active_datetime_ms: None,
             origination_expire_ms: None,
             usage_expire_ms: None,
+            usage_count_limit: None,
             synthetic_challenge: false,
             subject_name: None,
             attestation_ids: Vec::new(),
@@ -392,6 +395,9 @@ fn write_auth_list(w: yasna::DERWriter<'_>, p: &AttestationParams) {
     if p.os_patch_level.is_some() {
         tags.push(706);
     }
+    if p.usage_count_limit.is_some() {
+        tags.push(405);
+    }
     // VENDOR_PATCHLEVEL = 718, BOOT_PATCHLEVEL = 719 (KeyAttestation 1.7's tag
     // table); 707/708 are UNIQUE_ID/ATTESTATION_CHALLENGE, not patch levels.
     if p.vendor_patch_level.is_some() {
@@ -469,6 +475,12 @@ fn write_auth_list(w: yasna::DERWriter<'_>, p: &AttestationParams) {
                             }
                         })
                     });
+                }
+                405 => {
+                    if let Some(limit) = p.usage_count_limit {
+                        w.next()
+                            .write_tagged(yasna::Tag::context(405), |w| w.write_i64(limit));
+                    }
                 }
                 // 时间授权不在这里写：已搬到 softwareEnforced。
                 503 | 506 | 507 | 508 | 509 => {

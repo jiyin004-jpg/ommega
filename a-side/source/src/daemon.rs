@@ -586,6 +586,7 @@ pub fn run(extra: Vec<String>) -> ! {
     log("keymint daemon started");
     // Establish the startup state before the first runtime configuration check.
     normalize_all();
+    crate::zygisk::sync_flag_property();
     // 先把 props.conf 的基线取下来，别把开机后头几秒内的保存当成“首轮基线”吞掉。
     // 必须排在身份采集之前：子进程可能还在等 telephony 起来，期间的面板保存要能在
     // 下一拍被比对出来，而不是被当成初始基线。
@@ -1931,6 +1932,7 @@ fn props_conf_value(key: &str) -> Option<String> {
 /// 把链里声明的身份（`remote_identity`，TA 每次收到链都写）同步到本机属性。
 /// 值相同不写，因此必须幂等；本地模式下这个文件不更新。
 fn sync_remote_identity() {
+    crate::zygisk::sync_flag_property();
     let configured = fs::read_to_string(CONF_PATH).unwrap_or_default();
     let remote_mode = flat_conf::value(&configured, "remote").is_some_and(|value| {
         matches!(

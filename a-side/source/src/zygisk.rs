@@ -18,6 +18,9 @@ pub const FLAG_PATH: &str = "/data/adb/modules/ommega/zygisk.conf";
 /// 面板上的开关名，写进 `zygisk.conf` 的键；顺序就是写文件的顺序。
 pub const FLAGS: [&str; 2] = ["patch_sync", "roots_array"];
 
+/// 开关的只读副本属性，供 app 进程内的 zygisk 载荷直接读取，不走 companion IPC。
+pub const FLAG_PROP: &str = "persist.sys.compat_flags";
+
 /// 各家 zygisk 实现的守护进程名（comm、cmdline 的 argv0、exe 的 basename 任意一处命中就算）：
 /// - Zygisk Next：`zn-daemon` / `zn-daemon32` / `zn-daemon64`，companion `zygiskd-zn-companion`
 /// - Magisk 内置 Zygisk：`zygiskd64` / `zygiskd32`
@@ -81,15 +84,37 @@ pub fn running() -> bool {
 
 /// 读一个开关；没写过、写坏了都按默认开。
 fn flag_enabled(name: &str) -> bool {
-    let Ok(text) = fs::read_to_string(FLAG_PATH) else {
-        return true;
-    };
+    flag_enabled_in(&fs::read_to_string(FLAG_PATH).unwrap_or_default(), name)
+}
+
+fn flag_enabled_in(text: &str, name: &str) -> bool {
     !text.lines().any(|line| {
         let Some((key, value)) = line.split_once('=') else {
             return false;
         };
         key.trim() == name && value.trim() == "0"
     })
+}
+
+/// 把文件里的两个开关编码成属性值（短、单行，74 字节上限内）。
+fn flags_prop_value(text: &str) -> String {
+    FLAGS
+        .iter()
+        .map(|key| format!("{key}={}", u8::from(flag_enabled_in(text, key))))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// 把 `zygisk.conf` 同步到 app 可读的属性；值没变不写。
+pub fn sync_flag_property() {
+    let text = fs::read_to_string(FLAG_PATH).unwrap_or_default();
+    let want = flags_prop_value(&text);
+    if crate::plat::resetprop::read_string_property(FLAG_PROP).as_deref() == Some(want.as_str()) {
+        return;
+    }
+    if let Err(error) = crate::plat::resetprop::direct_write_and_verify_property(FLAG_PROP, &want) {
+        log::warn!("sync {FLAG_PROP} failed: {error:#}");
+    }
 }
 
 /// Zygisk Next 自己的加载配置：链接器与内存映射方式。这两项归 Zygisk 管，我们只读、
@@ -145,6 +170,7 @@ pub fn set_flag(name: &str, on: bool) -> Result<String> {
         file.sync_all().context("sync zygisk.conf failed")?;
     }
     fs::rename(&tmp, path).context("replace zygisk.conf failed")?;
+    sync_flag_property();
     state_json()
 }
 

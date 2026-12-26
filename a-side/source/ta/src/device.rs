@@ -202,6 +202,8 @@ pub struct RemoteAttestParams {
     pub active_datetime_ms: Option<i64>,
     pub origination_expire_ms: Option<i64>,
     pub usage_expire_ms: Option<i64>,
+    /// 使用次数上限（证书授权列表 tag 405），`setMaxUsageCount(1)` 会带上。
+    pub usage_count_limit: Option<u32>,
     /// challenge 是本端替调用方补的（调用方没给 ATTESTATION_CHALLENGE）。
     /// 中继据此决定不往叶子里写证明扩展：没有 challenge 就没有证明，
     /// 真 TA 在这种情况下也只发 KeyUsage。

@@ -598,7 +598,7 @@ fn reload_runtime_config(trigger: WatchTrigger) {
             // the TA when it actually changed.
             if pif_changed {
                 if let Err(error) =
-                    crate::keymaster::keymint_device::reapply_pif_attestation_patchlevels()
+                    crate::keymaster::keymint_device::reapply_attestation_patch_levels()
                 {
                     log::warn!("failed to apply PIF attestation patch levels: {error:#}");
                 }
