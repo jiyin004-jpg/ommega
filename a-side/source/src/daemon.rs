@@ -937,6 +937,7 @@ fn watch_props_conf() -> bool {
     // 一直停在开机时写的旧值上，用户以为清掉了。
     normalize_vbmeta_digest();
     normalize_identity_props();
+    normalize_extra_props();
     refresh_patch_levels();
     true
 }
@@ -1952,17 +1953,129 @@ fn normalize_all() {
     normalize_identity_props();
 }
 
+fn prop_handled_specifically(key: &str) -> bool {
+    key == patch_policy::OS_PROP
+        || key == patch_policy::VENDOR_PROP
+        || patch_policy::BOOT_PROPS.contains(&key)
+        || key == "ro.bootimage.build.date.utc"
+        || key == "ro.boot.vbmeta.digest"
+        || key == "ro.boot.vbmeta.public_key_digest"
+        || key == "ro.serialno"
+        || IDENTITY_PROPS.iter().any(|(_, prop)| *prop == key)
+        || PRODUCT_ATTEST_PROPS.contains(&key)
+}
+
+fn is_extra_prop_key(key: &str) -> bool {
+    if prop_handled_specifically(key) || key.starts_with("ro.boot.") {
+        return false;
+    }
+    key.starts_with("ro.") || key.starts_with("persist.") || key.starts_with("sys.")
+}
+
+fn props_conf_has_overrides() -> bool {
+    fs::read_to_string(PROPS_CONF)
+        .unwrap_or_default()
+        .lines()
+        .any(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return false;
+            }
+            let Some((_, value)) = line.split_once(':') else {
+                return false;
+            };
+            !value.trim().is_empty()
+        })
+}
+
+/// props.conf 中不由专用逻辑处理的其余属性（包括 bootimage 日期字符串）。
+fn normalize_extra_props() {
+    if !props_stage_ready() {
+        return;
+    }
+    let props = fs::read_to_string(PROPS_CONF).unwrap_or_default();
+    let pif_on = patch_policy::pif_ui_enabled();
+    let mut baseline = load_props_baseline();
+    let mut baseline_changed = false;
+    let mut active: Vec<String> = Vec::new();
+    if !pif_on {
+        for line in props.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, raw)) = line.split_once(':') else {
+                continue;
+            };
+            let key = key.trim();
+            let value = raw.trim();
+            let value = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+                &value[1..value.len() - 1]
+            } else {
+                value
+            };
+            if value.is_empty() || !is_extra_prop_key(key) {
+                continue;
+            }
+            active.push(key.to_string());
+            let current = resetprop::read_string_property(key).unwrap_or_default();
+            if current == value {
+                continue;
+            }
+            if !baseline.iter().any(|(saved_key, _)| saved_key == key) {
+                baseline.push((key.to_string(), current.clone()));
+                baseline_changed = true;
+            }
+            set_prop(key, value);
+            log(&format!("extra prop: {key} set to {value} (props.conf)"));
+        }
+    }
+    let restore: Vec<String> = baseline
+        .iter()
+        .map(|(key, _)| key.clone())
+        .filter(|key| is_extra_prop_key(key) && !active.contains(key))
+        .collect();
+    for key in restore {
+        let Some(index) = baseline.iter().position(|(saved_key, _)| *saved_key == key) else {
+            continue;
+        };
+        let (_, saved) = baseline.remove(index);
+        baseline_changed = true;
+        let current = resetprop::read_string_property(&key).unwrap_or_default();
+        if current != saved && !saved.is_empty() {
+            set_prop(&key, &saved);
+            log(&format!(
+                "extra prop: {key} was {current}, restored to {saved} (props.conf baseline)"
+            ));
+        }
+    }
+    if baseline_changed {
+        save_props_baseline(&baseline);
+    }
+}
+
 /// service 阶段一次性应用补丁与伪装参数属性。
 pub fn apply_boot_props_once() -> anyhow::Result<()> {
     if let Some(parent) = Path::new(PROPS_STAGE_MARKER).parent() {
         fs::create_dir_all(parent)?;
     }
     fs::write(PROPS_STAGE_MARKER, b"1\n")?;
+    let refresh_processes = props_conf_has_overrides() || patch_policy::pif_ui_enabled();
     crate::zygisk::sync_flag_property();
     refresh_patch_levels();
     normalize_vbmeta_digest();
     normalize_vbmeta_public_key();
     normalize_identity_props();
+    normalize_extra_props();
+    if refresh_processes {
+        std::thread::sleep(Duration::from_millis(200));
+        let targets = ["com.google.android.gms", "com.android.vending"];
+        if let Err(error) = crate::ommega_data::kill_package_processes(&targets) {
+            log(&format!(
+                "refresh GMS/Play store after props failed: {error:#}"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1970,6 +2083,9 @@ pub fn apply_boot_props_once() -> anyhow::Result<()> {
 ///
 /// 系统属性另行处理：只在 PIF 没开、且 `props.conf` 写了补丁项时同步。
 fn refresh_patch_levels() {
+    if !props_stage_ready() {
+        return;
+    }
     let candidates = patch_policy::collect();
     let (levels, source) = patch_policy::resolve(&candidates);
     match patch_policy::write_state(&levels, source) {
