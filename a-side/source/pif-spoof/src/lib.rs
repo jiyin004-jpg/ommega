@@ -35,9 +35,7 @@ mod property_area;
 const PROFILE_PATH: &str = "/data/misc/keystore/ommega/data/pif_fingerprint.json";
 const DATE_PROFILE_PATH: &str = "/data/misc/keystore/ommega/data/pif_date.json";
 const NATIVE_PATCH_PATH: &str = "/data/misc/keystore/ommega/data/native_patch.props";
-const GMS_PROCESS: &str = "com.google.android.gms.unstable";
 const GMS_PACKAGE: &str = "com.google.android.gms";
-const VENDING_PROCESS: &str = "com.android.vending";
 const VENDING_PACKAGE: &str = "com.android.vending";
 /// 受信根证书数组的作用范围：GMS 整包（含点子进程）、Play 商店、我们自己的测试包。
 const RES_CERT_PACKAGES: [&str; 3] = [GMS_PACKAGE, VENDING_PACKAGE, "dev.ommega.resprobe"];
@@ -226,10 +224,7 @@ impl ZygiskModule for PifSpoofModule {
         // 改 ro 属性它不会跟着变。每个 app 进程都按当前属性改一次堆，这样面板切
         // PIF 之后新起的进程立刻读得到新值（GMS 那种目标进程随后还会按 profile 覆盖）。
         let flags = read_flags(&mut api);
-        let native_pif_package = process.as_deref().is_some_and(|name| {
-            process_in_package(name, GMS_PACKAGE) || process_in_package(name, VENDING_PACKAGE)
-        });
-        if flags.patch_sync && !native_pif_package {
+        if flags.patch_sync && pif_target.is_none() {
             match sync_security_patch(&mut env) {
                 Ok(true) => log_android("security patch synced to the live property"),
                 Ok(false) => {}
@@ -249,17 +244,7 @@ impl ZygiskModule for PifSpoofModule {
         }
 
         if pif_target.is_none() {
-            let mut native_installed = false;
-            if native_pif_package
-                && let Some(patch) = load_native_patch(&mut api)
-                && let Ok(mut current) = self.pending.lock()
-            {
-                let init = initialize_native_property_spoof(&patch);
-                prepare_property_spoof(&mut api, init);
-                *current = Some(PendingSpoof::Native { patch });
-                native_installed = true;
-            }
-            if !hook_installed && !native_installed {
+            if !hook_installed {
                 api.set_option(ZygiskOption::DlCloseModuleLibrary);
             }
             return;
@@ -1854,9 +1839,9 @@ unsafe extern "C" fn property_value_callback(
 
 fn target_process(process: Option<&str>, data_dir: Option<&str>) -> Option<PifTarget> {
     let process = process?;
-    let target = if process_name_matches(process, GMS_PROCESS) {
+    let target = if process_in_package(process, GMS_PACKAGE) {
         PifTarget::Gms
-    } else if process_name_matches(process, VENDING_PROCESS) {
+    } else if process_in_package(process, VENDING_PACKAGE) {
         PifTarget::PlayStore
     } else {
         return None;
@@ -1894,13 +1879,6 @@ fn process_in_package(process: &str, package: &str) -> bool {
         suffix.is_empty()
             || (suffix.len() > 1 && (suffix.starts_with(':') || suffix.starts_with('.')))
     })
-}
-
-fn process_name_matches(process: &str, base: &str) -> bool {
-    process == base
-        || process
-            .strip_prefix(base)
-            .is_some_and(|suffix| suffix.starts_with(':') && suffix.len() > 1)
 }
 
 fn is_package_data_dir(path: &str, package: &str) -> bool {
@@ -2601,10 +2579,20 @@ mod tests {
     }
 
     #[test]
-    fn targets_gms_unstable_and_play_store_only() {
+    fn targets_gms_package_and_play_store_package() {
         for (process, directory, expected) in [
             (
-                GMS_PROCESS,
+                "com.google.android.gms.unstable",
+                "/data/user/0/com.google.android.gms",
+                PifTarget::Gms,
+            ),
+            (
+                "com.google.android.gms",
+                "/data/user/0/com.google.android.gms",
+                PifTarget::Gms,
+            ),
+            (
+                "com.google.android.gms:persistent",
                 "/data/user/0/com.google.android.gms",
                 PifTarget::Gms,
             ),
@@ -2614,12 +2602,12 @@ mod tests {
                 PifTarget::Gms,
             ),
             (
-                VENDING_PROCESS,
+                VENDING_PACKAGE,
                 "/data/user/0/com.android.vending",
                 PifTarget::PlayStore,
             ),
             (
-                VENDING_PROCESS,
+                VENDING_PACKAGE,
                 "/data/data/com.android.vending",
                 PifTarget::PlayStore,
             ),
@@ -2635,24 +2623,22 @@ mod tests {
         }
         for (process, directory) in [
             (
-                "com.google.android.gms",
-                "/data/user/0/com.google.android.gms",
-            ),
-            (
                 "com.google.android.gms.unstable:",
                 "/data/user/0/com.google.android.gms",
             ),
+            ("com.android.vending:", "/data/user/0/com.android.vending"),
+            (VENDING_PACKAGE, "/data/user/0/com.google.android.gms"),
             (
-                "com.android.vending.evil",
+                "com.google.android.gms.unstable",
                 "/data/user/0/com.android.vending",
             ),
-            ("com.android.vending:", "/data/user/0/com.android.vending"),
-            (VENDING_PROCESS, "/data/user/0/com.google.android.gms"),
-            (GMS_PROCESS, "/data/user/0/com.android.vending"),
         ] {
             assert_eq!(target_process(Some(process), Some(directory)), None);
         }
-        assert_eq!(target_process(Some("com.google.android.gms"), None), None);
+        assert_eq!(
+            target_process(Some("com.google.android.gms"), None),
+            Some(PifTarget::Gms)
+        );
         assert_eq!(target_process(None, None), None);
     }
 
