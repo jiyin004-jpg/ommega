@@ -1787,39 +1787,126 @@ const IDENTITY_PROPS: [(&str, &str); 9] = [
     ("release", "ro.build.version.release"),
 ];
 
-/// 伪装清掉后，机型/指纹/系统版本这些属性也得回 build.prop 的真值。
-///
-/// 分区级那份（ro.product.system.* 等）不在 build.prop 明文里，读不到就不动 —— 宁可不改也比
-/// 写一个错值强。
+const PRODUCT_ATTEST_PROPS: [&str; 5] = [
+    "ro.product.brand_for_attestation",
+    "ro.product.device_for_attestation",
+    "ro.product.name_for_attestation",
+    "ro.product.manufacturer_for_attestation",
+    "ro.product.model_for_attestation",
+];
+
+const PROPS_BASELINE: &str = "/data/adb/ommega/conf/props.baseline";
+
+fn load_props_baseline() -> Vec<(String, String)> {
+    fs::read_to_string(PROPS_BASELINE)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            Some((key.trim().to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+fn save_props_baseline(entries: &[(String, String)]) {
+    if entries.is_empty() {
+        let _ = fs::remove_file(PROPS_BASELINE);
+        return;
+    }
+    let mut text = String::new();
+    for (key, value) in entries {
+        text.push_str(key);
+        text.push('=');
+        text.push_str(value);
+        text.push('\n');
+    }
+    let _ = fs::write(PROPS_BASELINE, text);
+}
+
+/// 身份属性：props.conf 写了就实时下发，清掉后优先恢复首次覆盖前记下的原值，
+/// 没有记录时再回 build.prop / bootloader 真值。
 fn normalize_identity_props() {
-    for (field, prop) in IDENTITY_PROPS {
-        // 序列号和 vbmeta 摘要不来自 build.prop，各有专门来源，见下。
-        if matches!(field, "serial" | "vbmeta_digest") {
-            continue;
+    let props = fs::read_to_string(PROPS_CONF).unwrap_or_default();
+    let authored = |key: &str| {
+        flat_conf::value(&props, key)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let mut baseline = load_props_baseline();
+    let mut baseline_changed = false;
+    let mut sync_prop = |prop: &str| {
+        let current = resetprop::read_string_property(prop).unwrap_or_default();
+        if let Some(value) = authored(prop) {
+            if current != value {
+                if !baseline.iter().any(|(key, _)| key == prop) {
+                    baseline.push((prop.to_string(), current.clone()));
+                    baseline_changed = true;
+                }
+                set_prop(prop, &value);
+                log(&format!("identity: {prop} set to {value} (props.conf)"));
+            }
+            return;
         }
-        if props_conf_value(prop).is_some() {
-            continue;
+        if let Some(index) = baseline.iter().position(|(key, _)| key == prop) {
+            let (_, saved) = baseline.remove(index);
+            baseline_changed = true;
+            if !saved.is_empty() && current != saved {
+                set_prop(prop, &saved);
+                log(&format!(
+                    "identity: {prop} was {current}, restored to {saved} (props.conf baseline)"
+                ));
+            }
+            return;
         }
         let Some(truth) = crate::plat::vbmeta::build_prop_value(prop) else {
-            continue;
+            return;
         };
-        let current = resetprop::read_string_property(prop).unwrap_or_default();
         if current == truth {
-            continue;
+            return;
         }
         set_prop(prop, &truth);
         log(&format!(
             "identity: {prop} was {current}, restored to {truth} (build.prop)"
         ));
+    };
+    for (field, prop) in IDENTITY_PROPS {
+        // 序列号和 vbmeta 摘要不来自 build.prop，各有专门来源，见下。
+        if matches!(field, "serial" | "vbmeta_digest") {
+            continue;
+        }
+        sync_prop(prop);
+    }
+    for prop in PRODUCT_ATTEST_PROPS {
+        sync_prop(prop);
     }
     // 序列号没有 build.prop 来源：它只在 bootloader 传下来的 ro.boot.serialno 里。
     // 不还原的话，换了一台 B 之后旧序列号会一直留着，私卡绑定那套还拿它去比。
-    if props_conf_value("ro.serialno").is_none() {
+    let current = resetprop::read_string_property("ro.serialno").unwrap_or_default();
+    if let Some(value) = authored("ro.serialno") {
+        if current != value {
+            if !baseline.iter().any(|(key, _)| key == "ro.serialno") {
+                baseline.push(("ro.serialno".to_string(), current.clone()));
+                baseline_changed = true;
+            }
+            set_prop("ro.serialno", &value);
+            log(&format!(
+                "identity: ro.serialno set to {value} (props.conf)"
+            ));
+        }
+    } else if let Some(index) = baseline.iter().position(|(key, _)| key == "ro.serialno") {
+        let (_, saved) = baseline.remove(index);
+        baseline_changed = true;
+        if !saved.is_empty() && current != saved {
+            set_prop("ro.serialno", &saved);
+            log(&format!(
+                "identity: ro.serialno was {current}, restored to {saved} (props.conf baseline)"
+            ));
+        }
+    } else {
         let truth = resetprop::read_string_property("ro.boot.serialno")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
         if let Some(truth) = truth {
-            let current = resetprop::read_string_property("ro.serialno").unwrap_or_default();
             if current != truth {
                 set_prop("ro.serialno", &truth);
                 log(&format!(
@@ -1827,6 +1914,9 @@ fn normalize_identity_props() {
                 ));
             }
         }
+    }
+    if baseline_changed {
+        save_props_baseline(&baseline);
     }
 }
 
@@ -2075,6 +2165,9 @@ fn sync_remote_identity() {
             continue;
         }
         if let Some(prop) = identity_prop(key) {
+            if props_conf_value(prop).is_some() {
+                continue;
+            }
             // 写失败也照样记账：`ro.product.*` 未必写得进去，不记账就会每 10 秒
             // 重试一轮。身份值真变了（B 换机器）时比对不命中，自然还会再写一次。
             set_prop(prop, value);
