@@ -861,6 +861,11 @@ fn watch_props_conf() -> bool {
     // `None` = 还没取过基线。
     static LAST: Mutex<Option<Baseline>> = Mutex::new(None);
 
+    if !props_stage_ready() && crate::global::boot_done_present() {
+        if let Err(error) = apply_boot_props_once() {
+            log(&format!("apply boot props failed: {error:#}"));
+        }
+    }
     const PIF_PROFILE: &str = crate::consts::PIF_PROFILE;
     const PIF_DATE_PROFILE: &str = crate::consts::PIF_DATE_PROFILE;
     let current = fs::read_to_string(PROPS_CONF).ok();
