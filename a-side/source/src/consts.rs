@@ -53,6 +53,8 @@ pub const PATCH_STATE: &str = "/data/misc/keystore/ommega/patch.state";
 pub const PROPS_CONF: &str = "/data/adb/ommega/conf/props.conf";
 /// 内置 PIF 的 profile（面板写、app 与 TA 读）。
 pub const PIF_PROFILE: &str = "/data/misc/keystore/ommega/data/pif_fingerprint.json";
+/// 仅 PIF 日期配置（只改三项补丁日期，不碰指纹等其他属性）。
+pub const PIF_DATE_PROFILE: &str = "/data/misc/keystore/ommega/data/pif_date.json";
 /// daemon 用 system 子进程解析出的 IMEI/IMEI2/MEID。
 ///
 /// 单独落在 `data/`（0600 keystore）而不是 `config.toml`：这是设备标识，

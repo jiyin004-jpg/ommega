@@ -854,26 +854,30 @@ fn idle_tick(last_sync: &mut std::time::Instant) {
 fn watch_props_conf() -> bool {
     use std::sync::Mutex;
     type Stamp = Option<std::time::SystemTime>;
-    /// props.conf 的内容、它的修改时间、PIF profile 的修改时间、config.toml 的修改时间、
-    /// 以及“zygisk 在不在跑”：PIF 只有 zygisk 跑起来才算一档来源，开关翻转也得重算。
-    type Baseline = (Option<String>, Stamp, Stamp, Stamp, bool);
+    /// props.conf 的内容、它的修改时间、PIF profile 的修改时间、仅 PIF 日期的修改时间、
+    /// config.toml 的修改时间、以及“zygisk 在不在跑”：PIF 只有 zygisk 跑起来才算一档来源，
+    /// 开关翻转也得重算。
+    type Baseline = (Option<String>, Stamp, Stamp, Stamp, Stamp, bool);
     // `None` = 还没取过基线。
     static LAST: Mutex<Option<Baseline>> = Mutex::new(None);
 
-    // 每拍都把属性对齐 `patch.state`（幂等 + 一分钟节流）：daemon 是唯一写属性的
-    // 地方，写入失败时下一拍还能重试；万一某次"变化"没被检测到（文件删太快、时钟
-    // 抖动、进程刚好卡了一下），属性最多晚一分钟也会跟上，不会一直停在旧值。
-    if let Some(levels) = patch_policy::read_state() {
+    // 每拍对齐 props.conf 的补丁覆盖项（幂等 + 一分钟节流）。PIF 开着时
+    // `prop_override_levels` 返回 None，不碰系统属性。
+    if let Some(levels) = patch_policy::prop_override_levels() {
         apply_patch_props(&levels);
     }
 
     const PIF_PROFILE: &str = crate::consts::PIF_PROFILE;
+    const PIF_DATE_PROFILE: &str = crate::consts::PIF_DATE_PROFILE;
     let current = fs::read_to_string(PROPS_CONF).ok();
     let mtime = fs::metadata(PROPS_CONF)
         .and_then(|meta| meta.modified())
         .ok();
     // PIF 开关/机型变了也要重算：它优先级最高，面板保存不会碰 props.conf。
     let pif_mtime = fs::metadata(PIF_PROFILE)
+        .and_then(|meta| meta.modified())
+        .ok();
+    let pif_date_mtime = fs::metadata(PIF_DATE_PROFILE)
         .and_then(|meta| meta.modified())
         .ok();
     // config.toml 的 [trust] 也是补丁的一档来源：手改它之后 daemon 要重算，
@@ -889,13 +893,28 @@ fn watch_props_conf() -> bool {
     match guard.as_ref() {
         None => {
             // 基线：开机时 normalize_all() 已经按当前内容算过一次。
-            *guard = Some((current, mtime, pif_mtime, config_mtime, zygisk_running));
+            *guard = Some((
+                current,
+                mtime,
+                pif_mtime,
+                pif_date_mtime,
+                config_mtime,
+                zygisk_running,
+            ));
             return false;
         }
-        Some((previous, previous_mtime, previous_pif, previous_config, previous_zygisk)) => {
+        Some((
+            previous,
+            previous_mtime,
+            previous_pif,
+            previous_pif_date,
+            previous_config,
+            previous_zygisk,
+        )) => {
             if *previous == current
                 && mtime == *previous_mtime
                 && pif_mtime == *previous_pif
+                && pif_date_mtime == *previous_pif_date
                 && config_mtime == *previous_config
                 && zygisk_running == *previous_zygisk
             {
@@ -903,7 +922,14 @@ fn watch_props_conf() -> bool {
             }
         }
     }
-    *guard = Some((current, mtime, pif_mtime, config_mtime, zygisk_running));
+    *guard = Some((
+        current,
+        mtime,
+        pif_mtime,
+        pif_date_mtime,
+        config_mtime,
+        zygisk_running,
+    ));
     drop(guard);
 
     log("property configuration changed; refreshing runtime state");
@@ -1817,10 +1843,9 @@ fn normalize_all() {
     normalize_identity_props();
 }
 
-/// 三处补丁：采集 → 解析 → 落 `patch.state` → 写属性。
+/// 三处补丁：采集 → 解析 → 落 `patch.state`（出证/上报消费）。
 ///
-/// 优先级只在 `patch_policy` 里定义一次（PIF → 伪装参数 → config.toml → 真值），
-/// 这里不做任何判断，也不自己去读属性。
+/// 系统属性另行处理：只在 PIF 没开、且 `props.conf` 写了补丁项时同步。
 fn refresh_patch_levels() {
     let candidates = patch_policy::collect();
     let (levels, source) = patch_policy::resolve(&candidates);
@@ -1835,7 +1860,9 @@ fn refresh_patch_levels() {
         Ok(false) => {}
         Err(error) => log(&format!("patch levels: cannot write state: {error}")),
     }
-    apply_patch_props(&levels);
+    if let Some(prop_levels) = patch_policy::prop_override_levels() {
+        apply_patch_props(&prop_levels);
+    }
 }
 
 /// 把解析结果写进属性。boot 的多个变体连同编译日期一起写，检测器读哪个都一致。

@@ -326,17 +326,19 @@ pub(super) fn install(values: &PropertyValues) -> Result<usize, String> {
             areas.push(area);
         }
     }
-    // These core properties must be present; otherwise native hooks handle
+    // Full profiles require the core properties; otherwise native hooks handle
     // already-private or unsupported vendor mappings instead of partial spoofing.
-    for name in [
-        b"ro.build.fingerprint".as_slice(),
-        b"ro.product.first_api_level".as_slice(),
-    ] {
-        if !expected
-            .iter()
-            .any(|(_, matched, _)| matched.to_bytes() == name)
-        {
-            return Err("core property has no supported shared mapping".to_string());
+    if values.full_profile() {
+        for name in [
+            b"ro.build.fingerprint".as_slice(),
+            b"ro.product.first_api_level".as_slice(),
+        ] {
+            if !expected
+                .iter()
+                .any(|(_, matched, _)| matched.to_bytes() == name)
+            {
+                return Err("core property has no supported shared mapping".to_string());
+            }
         }
     }
     super::ensure_single_threaded()?;

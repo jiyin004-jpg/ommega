@@ -9,14 +9,18 @@
 //!
 //! 1. **PIF**：内置补丁伪装开着（profile 里 `spoof_props` 没关）时，三个补丁
 //!    全用它的 `security_patch`。
-//! 2. **面板伪装参数**（`props.conf`）：逐项独立，缺的往下落。
-//! 3. **config.toml 的显式值**（`boot_patchlevel` 等，`auto`/`latest` 不算）。
-//! 4. **设备真值**：boot 走 AVB → vendor → 编译日期；os/vendor 走 build.prop。
+//! 2. **仅 PIF 日期**：与 PIF 互斥，三项补丁各自用配置里的年月（日取 01）。
+//! 3. **面板伪装参数**（`props.conf`）：逐项独立，缺的往下落。
+//! 4. **config.toml 的显式值**（`boot_patchlevel` 等，`auto`/`latest` 不算）。
+//! 5. **设备真值**：boot 走 AVB → vendor → 编译日期；os/vendor 走 build.prop。
 //!
-//! 结果写进 `patch.state`（三行 + `source`），属性写入、远程上报、本地出证
-//! 都只消费这一份，不再各自去读属性或重新推导。
+//! 结果写进 `patch.state`（三行 + `source`），远程上报、本地出证消费这一份。
+//! 系统属性不走这一份：只在 PIF 未启用、且 `props.conf` 写了对应补丁项时
+//! 才用 resetprop 同步，由 `prop_override_levels` 单独算。
 
 use std::fs;
+
+use pif_common::PifDateProfile;
 
 use crate::{
     consts, flat_conf,
@@ -51,6 +55,7 @@ pub enum PatchSource {
     #[default]
     None,
     Pif,
+    PifDate,
     Authored,
     Config,
     Truth,
@@ -61,6 +66,7 @@ impl PatchSource {
         match self {
             PatchSource::None => "none",
             PatchSource::Pif => "pif",
+            PatchSource::PifDate => "pif_date",
             PatchSource::Authored => "props.conf",
             PatchSource::Config => "config.toml",
             PatchSource::Truth => "device",
@@ -74,7 +80,8 @@ impl PatchSource {
             PatchSource::Truth => 1,
             PatchSource::Config => 2,
             PatchSource::Authored => 3,
-            PatchSource::Pif => 4,
+            PatchSource::PifDate => 4,
+            PatchSource::Pif => 5,
         }
     }
 }
@@ -84,6 +91,8 @@ impl PatchSource {
 pub struct Candidates {
     /// PIF profile 里的 `security_patch`（已校验过属性伪装开关）。
     pub pif: Option<String>,
+    /// 仅 PIF 日期配置（与 PIF 互斥）。
+    pub pif_date: Option<PifDateProfile>,
     pub authored_os: Option<String>,
     pub authored_vendor: Option<String>,
     pub authored_boot: Option<String>,
@@ -109,6 +118,14 @@ pub fn resolve(c: &Candidates) -> (PatchLevels, PatchSource) {
             boot: normalize_day(&pif),
         };
         return (levels, PatchSource::Pif);
+    }
+    if let Some(date) = c.pif_date.as_ref() {
+        let levels = PatchLevels {
+            os: normalize_os(&date.os_patch),
+            vendor: normalize_day(&date.vendor_patch),
+            boot: normalize_day(&date.boot_patch),
+        };
+        return (levels, PatchSource::PifDate);
     }
     let pick = |authored: &Option<String>, declared: &Option<String>, truth: &Option<String>| {
         if let Some((value, source)) = authored
@@ -239,6 +256,17 @@ pub fn collect() -> Candidates {
         .ok()
         .and_then(|text| toml::from_str::<crate::config::ConfigFile>(&text).ok())
         .map(|file| file.trust);
+    let zygisk_running = crate::zygisk::running();
+    let pif = if zygisk_running {
+        pif_patchlevel()
+    } else {
+        None
+    };
+    let pif_date = if zygisk_running && pif.is_none() {
+        crate::pif_date::load().ok().flatten()
+    } else {
+        None
+    };
     // boot 真值：AVB 是镜像事实，读不到退 vendor，再退编译日期（只信年月）。
     let truth_boot = vbmeta::boot_image_patchlevel_date()
         .ok()
@@ -249,11 +277,8 @@ pub fn collect() -> Candidates {
     Candidates {
         // zygisk 没跑就没有进程内注入，PIF 只是面板上一份配置，不能算补丁来源：
         // 否则会出现「证书/属性用着 PIF 的日期，但 PIF 实际上根本没生效」。
-        pif: if crate::zygisk::running() {
-            pif_patchlevel()
-        } else {
-            None
-        },
+        pif,
+        pif_date,
         authored_os: flat_conf::value(&props, OS_PROP),
         authored_vendor: flat_conf::value(&props, VENDOR_PROP),
         authored_boot: BOOT_PROPS
@@ -280,6 +305,42 @@ pub fn pif_patchlevel() -> Option<String> {
         .ok()
         .flatten()
         .and_then(|loaded| loaded.patch_date())
+}
+
+/// PIF 界面是否启用（内置 PIF 或仅 PIF 日期）。
+pub fn pif_ui_enabled() -> bool {
+    crate::pif_date::file_exists()
+        || crate::pif_profile::load()
+            .ok()
+            .flatten()
+            .is_some_and(|loaded| loaded.enabled())
+}
+
+/// 需要 resetprop 的补丁属性：PIF 开着时不做；PIF 没开时只取 `props.conf`
+/// 里明确写了的项，没写的项不下发。
+pub fn prop_override_levels() -> Option<PatchLevels> {
+    resolve_prop_overrides(pif_ui_enabled(), &flat_conf::props_text())
+}
+
+fn resolve_prop_overrides(pif_enabled: bool, props: &str) -> Option<PatchLevels> {
+    if pif_enabled {
+        return None;
+    }
+    let os = flat_conf::value(props, OS_PROP)
+        .and_then(|value| clean(&value))
+        .and_then(|value| normalize_os(&value));
+    let vendor = flat_conf::value(props, VENDOR_PROP)
+        .and_then(|value| clean(&value))
+        .and_then(|value| normalize_day(&value));
+    let boot = BOOT_PROPS
+        .iter()
+        .find_map(|key| flat_conf::value(props, key))
+        .and_then(|value| clean(&value))
+        .and_then(|value| normalize_day(&value));
+    if os.is_none() && vendor.is_none() && boot.is_none() {
+        return None;
+    }
+    Some(PatchLevels { os, vendor, boot })
 }
 /// 把最终值落进 `patch.state`。三行 + 来源，消费方只读这里。
 pub fn write_state(levels: &PatchLevels, source: PatchSource) -> std::io::Result<bool> {
@@ -429,6 +490,38 @@ mod tests {
         candidates.truth_boot = Some("2026-05-01".into());
         let (levels, _) = resolve(&candidates);
         assert_eq!(levels.boot.as_deref(), Some("2026-05-01"));
+    }
+
+    #[test]
+    fn pif_date_overrides_authored_and_keeps_three_months() {
+        let mut candidates = c(None);
+        candidates.pif_date = Some(PifDateProfile::new("2026-12", "2026-11", "2026-10").unwrap());
+        candidates.authored_boot = Some("2026-08-01".into());
+        let (levels, source) = resolve(&candidates);
+        assert_eq!(source, PatchSource::PifDate);
+        assert_eq!(levels.os.as_deref(), Some("2026-12-01"));
+        assert_eq!(levels.vendor.as_deref(), Some("2026-11-01"));
+        assert_eq!(levels.boot.as_deref(), Some("2026-10-01"));
+    }
+
+    #[test]
+    fn full_pif_beats_pif_date() {
+        let mut candidates = c(Some("2026-09-05"));
+        candidates.pif_date = Some(PifDateProfile::new("2026-12", "2026-11", "2026-10").unwrap());
+        let (levels, source) = resolve(&candidates);
+        assert_eq!(source, PatchSource::Pif);
+        assert_eq!(levels.boot.as_deref(), Some("2026-09-01"));
+    }
+
+    #[test]
+    fn prop_overrides_only_follow_props_conf_when_pif_is_off() {
+        let props = "ro.build.version.security_patch: 2026-07-15\nro.vendor.build.security_patch: 2026-06-20\n";
+        let levels = resolve_prop_overrides(false, props).unwrap();
+        assert_eq!(levels.os.as_deref(), Some("2026-07-01"));
+        assert_eq!(levels.vendor.as_deref(), Some("2026-06-01"));
+        assert_eq!(levels.boot, None);
+        assert!(resolve_prop_overrides(true, props).is_none());
+        assert!(resolve_prop_overrides(false, "").is_none());
     }
 
     #[test]

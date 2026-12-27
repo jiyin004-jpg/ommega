@@ -41,6 +41,7 @@ pub mod logging;
 pub mod macros;
 pub mod ommega_data;
 pub mod patch_policy;
+pub mod pif_date;
 pub mod pif_profile;
 pub mod pif_spoof;
 pub mod pif_state;

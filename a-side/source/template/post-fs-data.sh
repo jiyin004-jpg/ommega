@@ -364,6 +364,15 @@ fi
 # 里的开机期声明。一行一项 `键: 值`；值可以带引号，不带空格；**空值 = 不覆盖**
 # （那一项就由模块自己的默认值决定）。
 PROP_OVERRIDES=$CONF_DIR/props.conf
+# 补丁项的 resetprop 只在 PIF 未启用时做；PIF 开着时补丁走进程 hook。
+_pif_ui_on=0
+if [ -f "$TARGET_DIR/data/pif_date.json" ]; then
+  _pif_ui_on=1
+elif [ -f "$TARGET_DIR/data/pif_fingerprint.json" ]; then
+  if ! grep -q '"spoof_build":false' "$TARGET_DIR/data/pif_fingerprint.json" 2>/dev/null || ! grep -q '"spoof_props":false' "$TARGET_DIR/data/pif_fingerprint.json" 2>/dev/null; then
+    _pif_ui_on=1
+  fi
+fi
 if [ -r "$PROP_OVERRIDES" ]; then
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in ''|'#'*) continue ;; esac
@@ -376,6 +385,11 @@ if [ -r "$PROP_OVERRIDES" ]; then
       \"*\") p_val=${p_val#\"}; p_val=${p_val%\"} ;;
     esac
     case "$p_key" in
+      ro.build.version.security_patch|ro.vendor.build.security_patch|ro.boot.build.security_patch|ro.boot.image.build.security_patch|ro.vendor.boot_security_patch|ro.bootimage.build.date.utc|ro.bootimage.build.date)
+        if [ "$_pif_ui_on" = 1 ]; then
+          log_line "ommega: skip patch key $p_key from props.conf (PIF active)"
+          continue
+        fi ;;
       # digest 只喂给 keymint 填证书，boot 补丁只进 HAL info，两者都不参与 FBE 解密，
       # 可以早写；其余 ro.boot.*（启动状态三连）本脚本前面已经设过。
       # ro.boot.image.build.security_patch 是 AProbe A13 拿来当期望值的那条，面板现在
@@ -398,6 +412,7 @@ if [ -r "$PROP_OVERRIDES" ]; then
     log_line "ommega: override $p_key=$p_val (boot stage)"
   done < "$PROP_OVERRIDES"
 fi
+unset _pif_ui_on
 
 # ---- 能力声明隐藏（flat config 键 hide_strongbox / hide_device_ids）----
 # 完全自己挂：不往模块 system/ 里放 XML，也不依赖任何 metamodule。

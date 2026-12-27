@@ -17,7 +17,7 @@ use jni::{
     JNIEnv,
     objects::{JObject, JString, JValue},
 };
-use pif_common::{BuildClass, MAX_PROFILE_BYTES, PifProfile};
+use pif_common::{BuildClass, MAX_PROFILE_BYTES, PifDateProfile, PifProfile};
 use zygisk_api::{
     ZygiskModule,
     api::{
@@ -33,6 +33,7 @@ mod attest_roots;
 mod property_area;
 
 const PROFILE_PATH: &str = "/data/misc/keystore/ommega/data/pif_fingerprint.json";
+const DATE_PROFILE_PATH: &str = "/data/misc/keystore/ommega/data/pif_date.json";
 const GMS_PROCESS: &str = "com.google.android.gms.unstable";
 const GMS_PACKAGE: &str = "com.google.android.gms";
 const VENDING_PROCESS: &str = "com.android.vending";
@@ -138,9 +139,19 @@ impl PifTarget {
     }
 }
 
+enum PendingSpoof {
+    Profile {
+        profile: Box<PifProfile>,
+        target: PifTarget,
+    },
+    Date {
+        date: PifDateProfile,
+    },
+}
+
 #[derive(Default)]
 struct PifSpoofModule {
-    profile: Mutex<Option<(PifProfile, PifTarget)>>,
+    pending: Mutex<Option<PendingSpoof>>,
 }
 
 impl ZygiskModule for PifSpoofModule {
@@ -218,73 +229,51 @@ impl ZygiskModule for PifSpoofModule {
                 None
             }
         };
-        let Some(profile) = loaded else {
-            log_android("PIF profile is disabled or unavailable");
-            // 本进程的 ArtMethod 已经被我们改过，卸载荷会让 data_ 指向野地址。
-            if !hook_installed {
-                api.set_option(ZygiskOption::DlCloseModuleLibrary);
+        let pending = if let Some(profile) = loaded {
+            if !target.spoof_build(&profile) && !target.spoof_props(&profile) {
+                log_android("PIF spoofing is disabled for this process");
+                if !hook_installed {
+                    api.set_option(ZygiskOption::DlCloseModuleLibrary);
+                }
+                return;
             }
-            return;
+            if target.spoof_props(&profile) {
+                let init = initialize_property_spoof(&profile);
+                prepare_property_spoof(&mut api, init);
+            }
+            PendingSpoof::Profile {
+                profile: Box::new(profile),
+                target,
+            }
+        } else {
+            let date = match api.with_companion(read_date_from_companion) {
+                Ok(Ok(date)) => date,
+                Ok(Err(error)) => {
+                    log_android(&format!(
+                        "PIF date companion returned an invalid profile: {error}"
+                    ));
+                    None
+                }
+                Err(error) => {
+                    log_android(&format!("PIF date companion connection failed: {error}"));
+                    None
+                }
+            };
+            let Some(date) = date else {
+                log_android("PIF profile and date profile are disabled or unavailable");
+                // 本进程的 ArtMethod 已经被我们改过，卸载荷会让 data_ 指向野地址。
+                if !hook_installed {
+                    api.set_option(ZygiskOption::DlCloseModuleLibrary);
+                }
+                return;
+            };
+            let init = initialize_date_property_spoof(&date);
+            prepare_property_spoof(&mut api, init);
+            PendingSpoof::Date { date }
         };
-
-        if !target.spoof_build(&profile) && !target.spoof_props(&profile) {
-            log_android("PIF spoofing is disabled for this process");
-            if !hook_installed {
-                api.set_option(ZygiskOption::DlCloseModuleLibrary);
-            }
-            return;
-        }
-
-        if target.spoof_props(&profile) {
-            initialize_property_spoof(&profile).unwrap_or_else(|error| {
-                log_android(&format!(
-                    "PIF property table initialization failed: {error}"
-                ));
-            });
-            // Only the aarch64 private-property-area path assigns to this; on
-            // other ABIs it stays `false` and the PLT/inline hooks below run.
-            #[allow(unused_mut)]
-            let mut private_properties = false;
-            #[cfg(target_arch = "aarch64")]
-            if let Some(values) = PROPERTY_SPOOF.get() {
-                match property_area::install(values) {
-                    Ok(count) => {
-                        private_properties = true;
-                        log_android(&format!(
-                            "PIF private property areas installed ({count} properties)"
-                        ));
-                    }
-                    Err(error) => log_android(&format!(
-                        "PIF private property areas unavailable; using hooks: {error}"
-                    )),
-                }
-            }
-            if !private_properties {
-                // Zygisk only permits its API (including PLT registration) before
-                // app specialization. Java fields are applied afterwards.
-                match install_property_hook(&mut api, &profile) {
-                    Ok(count) => log_android(&format!(
-                        "PIF native PLT hooks installed for {count} imported symbol(s)"
-                    )),
-                    Err(error) => log_android(&format!(
-                        "PIF native PLT hooks unavailable; continuing with inline/Java spoof: {error}"
-                    )),
-                }
-                // Cover native libraries loaded after specialization as well.
-                match install_inline_property_hook() {
-                    Ok(bytes) if bytes > 0 => log_android(&format!(
-                        "PIF inline property callback hook installed ({bytes} bytes)"
-                    )),
-                    Ok(_) => log_android("PIF inline property callback hook already installed"),
-                    Err(error) => log_android(&format!(
-                        "PIF inline property callback hook unavailable: {error}"
-                    )),
-                }
-            }
-        }
         api.set_option(ZygiskOption::ForceDenylistUnmount);
-        if let Ok(mut current) = self.profile.lock() {
-            *current = Some((profile, target));
+        if let Ok(mut current) = self.pending.lock() {
+            *current = Some(pending);
         } else {
             log_android("PIF profile state lock is poisoned");
         }
@@ -296,25 +285,48 @@ impl ZygiskModule for PifSpoofModule {
         mut env: JNIEnv<'a>,
         _args: &'a AppSpecializeArgs<'a>,
     ) {
-        let Some((profile, target)) = self
-            .profile
+        let Some(pending) = self
+            .pending
             .lock()
             .ok()
             .and_then(|mut current| current.take())
         else {
             return;
         };
-        if target.spoof_build(&profile) {
-            match apply_build_fields(&mut env, &profile, target) {
-                Ok(()) => log_android(match target {
-                    PifTarget::Gms => {
-                        "PIF GMS Build fields, TYPE flags and launch SDK readback verified"
+        match pending {
+            PendingSpoof::Profile { profile, target } => {
+                if target.spoof_build(&profile) {
+                    match apply_build_fields(&mut env, &profile, target) {
+                        Ok(()) => log_android(match target {
+                            PifTarget::Gms => {
+                                "PIF GMS Build fields, TYPE flags and launch SDK readback verified"
+                            }
+                            PifTarget::PlayStore => {
+                                "PIF Play Store Build fields and TYPE flags readback verified"
+                            }
+                        }),
+                        Err(error) => {
+                            log_android(&format!("failed to apply PIF Build fields: {error}"))
+                        }
                     }
-                    PifTarget::PlayStore => {
-                        "PIF Play Store Build fields and TYPE flags readback verified"
+                } else if target.spoof_props(&profile) {
+                    let value = profile_patch_value(&profile);
+                    match set_security_patch(&mut env, &value) {
+                        Ok(()) => log_android("PIF Build.VERSION.SECURITY_PATCH synced"),
+                        Err(error) => log_android(&format!(
+                            "failed to apply PIF Build.VERSION.SECURITY_PATCH: {error}"
+                        )),
                     }
-                }),
-                Err(error) => log_android(&format!("failed to apply PIF Build fields: {error}")),
+                }
+            }
+            PendingSpoof::Date { date } => {
+                let value = PifDateProfile::day01(&date.os_patch);
+                match set_security_patch(&mut env, &value) {
+                    Ok(()) => log_android("PIF date Build.VERSION.SECURITY_PATCH synced"),
+                    Err(error) => log_android(&format!(
+                        "failed to apply PIF date Build.VERSION.SECURITY_PATCH: {error}"
+                    )),
+                }
             }
         }
 
@@ -359,7 +371,7 @@ fn install_attestation_roots(api: &mut ZygiskApi<'_, V4>, env: &mut JNIEnv<'_>) 
     }
 }
 
-struct PropertyValues {
+struct ProfilePropertyValues {
     fingerprint: CString,
     manufacturer: CString,
     model: CString,
@@ -375,33 +387,83 @@ struct PropertyValues {
     api_level: CString,
 }
 
+struct DatePropertyValues {
+    os_patch: CString,
+    vendor_patch: CString,
+    boot_patch: CString,
+}
+
+enum PropertyValuesKind {
+    Profile(Box<ProfilePropertyValues>),
+    DateOnly(DatePropertyValues),
+}
+
+struct PropertyValues {
+    kind: PropertyValuesKind,
+}
+
 impl PropertyValues {
     fn from_profile(profile: &PifProfile) -> Result<Self, String> {
         profile.validate()?;
-        let patch_value = if profile.patch_day01 {
-            pif_common::first_of_month(&profile.security_patch)
-        } else {
-            profile.security_patch.clone()
-        };
+        let patch_value = profile_patch_value(profile);
         Ok(Self {
-            fingerprint: property_string("fingerprint", &profile.fingerprint)?,
-            manufacturer: property_string("manufacturer", &profile.manufacturer)?,
-            model: property_string("model", &profile.model)?,
-            brand: property_string("brand", &profile.brand)?,
-            product: property_string("product", &profile.product)?,
-            device: property_string("device", &profile.device)?,
-            release: property_string("release", &profile.release)?,
-            id: property_string("id", &profile.id)?,
-            incremental: property_string("incremental", &profile.incremental)?,
-            build_type: property_string("build_type", &profile.build_type)?,
-            tags: property_string("tags", &profile.tags)?,
-            // 默认按 profile 原值给（PIF 冒充的是那一台，2026-11-05 就返回 05）；
-            // profile 里开了 patch_day01 才抹成当月 1 号。系统属性和证书不受影响。
-            security_patch: property_string("security_patch", &patch_value)?,
-            api_level: property_string("api_level", &profile.initial_sdk_int().to_string())?,
+            kind: PropertyValuesKind::Profile(Box::new(ProfilePropertyValues {
+                fingerprint: property_string("fingerprint", &profile.fingerprint)?,
+                manufacturer: property_string("manufacturer", &profile.manufacturer)?,
+                model: property_string("model", &profile.model)?,
+                brand: property_string("brand", &profile.brand)?,
+                product: property_string("product", &profile.product)?,
+                device: property_string("device", &profile.device)?,
+                release: property_string("release", &profile.release)?,
+                id: property_string("id", &profile.id)?,
+                incremental: property_string("incremental", &profile.incremental)?,
+                build_type: property_string("build_type", &profile.build_type)?,
+                tags: property_string("tags", &profile.tags)?,
+                // 默认按 profile 原值给（PIF 冒充的是那一台，2026-11-05 就返回 05）；
+                // profile 里开了 patch_day01 才抹成当月 1 号。系统属性和证书不受影响。
+                security_patch: property_string("security_patch", &patch_value)?,
+                api_level: property_string("api_level", &profile.initial_sdk_int().to_string())?,
+            })),
         })
     }
 
+    fn from_date(date: &PifDateProfile) -> Result<Self, String> {
+        date.validate()?;
+        Ok(Self {
+            kind: PropertyValuesKind::DateOnly(DatePropertyValues {
+                os_patch: property_string("os_patch", &PifDateProfile::day01(&date.os_patch))?,
+                vendor_patch: property_string(
+                    "vendor_patch",
+                    &PifDateProfile::day01(&date.vendor_patch),
+                )?,
+                boot_patch: property_string(
+                    "boot_patch",
+                    &PifDateProfile::day01(&date.boot_patch),
+                )?,
+            }),
+        })
+    }
+
+    fn full_profile(&self) -> bool {
+        matches!(&self.kind, PropertyValuesKind::Profile(_))
+    }
+
+    fn value_for(&self, name: &[u8]) -> Option<&CStr> {
+        match &self.kind {
+            PropertyValuesKind::Profile(profile) => profile.value_for(name),
+            PropertyValuesKind::DateOnly(date) => match name {
+                b"ro.build.version.security_patch" => Some(date.os_patch.as_c_str()),
+                b"ro.vendor.build.security_patch" => Some(date.vendor_patch.as_c_str()),
+                b"ro.boot.build.security_patch"
+                | b"ro.boot.image.build.security_patch"
+                | b"ro.vendor.boot_security_patch" => Some(date.boot_patch.as_c_str()),
+                _ => None,
+            },
+        }
+    }
+}
+
+impl ProfilePropertyValues {
     fn value_for(&self, name: &[u8]) -> Option<&CStr> {
         if name.ends_with(b".build.fingerprint") {
             return Some(self.fingerprint.as_c_str());
@@ -452,6 +514,14 @@ impl PropertyValues {
     }
 }
 
+fn profile_patch_value(profile: &PifProfile) -> String {
+    if profile.patch_day01 {
+        pif_common::first_of_month(&profile.security_patch)
+    } else {
+        profile.security_patch.clone()
+    }
+}
+
 fn property_string(name: &str, value: &str) -> Result<CString, String> {
     CString::new(value).map_err(|_| format!("PIF {name} contains an embedded NUL"))
 }
@@ -491,12 +561,59 @@ struct HookTarget {
     inode: libc::ino_t,
 }
 
-fn install_property_hook(
-    api: &mut ZygiskApi<'_, V4>,
-    profile: &PifProfile,
-) -> Result<usize, String> {
-    initialize_property_spoof(profile)?;
+fn prepare_property_spoof(api: &mut ZygiskApi<'_, V4>, init: Result<(), String>) {
+    if let Err(error) = init {
+        log_android(&format!(
+            "PIF property table initialization failed: {error}"
+        ));
+    }
+    if PROPERTY_SPOOF.get().is_none() {
+        return;
+    }
+    // Only the aarch64 private-property-area path assigns to this; on
+    // other ABIs it stays `false` and the PLT/inline hooks below run.
+    #[allow(unused_mut)]
+    let mut private_properties = false;
+    #[cfg(target_arch = "aarch64")]
+    if let Some(values) = PROPERTY_SPOOF.get() {
+        match property_area::install(values) {
+            Ok(count) if count > 0 => {
+                private_properties = true;
+                log_android(&format!(
+                    "PIF private property areas installed ({count} properties)"
+                ));
+            }
+            Ok(_) => log_android("PIF private property areas matched no properties"),
+            Err(error) => log_android(&format!(
+                "PIF private property areas unavailable; using hooks: {error}"
+            )),
+        }
+    }
+    if !private_properties {
+        // Zygisk only permits its API (including PLT registration) before
+        // app specialization. Java fields are applied afterwards.
+        match install_property_hook(api) {
+            Ok(count) => log_android(&format!(
+                "PIF native PLT hooks installed for {count} imported symbol(s)"
+            )),
+            Err(error) => log_android(&format!(
+                "PIF native PLT hooks unavailable; continuing with inline/Java spoof: {error}"
+            )),
+        }
+        // Cover native libraries loaded after specialization as well.
+        match install_inline_property_hook() {
+            Ok(bytes) if bytes > 0 => log_android(&format!(
+                "PIF inline property callback hook installed ({bytes} bytes)"
+            )),
+            Ok(_) => log_android("PIF inline property callback hook already installed"),
+            Err(error) => log_android(&format!(
+                "PIF inline property callback hook unavailable: {error}"
+            )),
+        }
+    }
+}
 
+fn install_property_hook(api: &mut ZygiskApi<'_, V4>) -> Result<usize, String> {
     let targets = read_hook_targets()?;
     if targets.is_empty() {
         return Err("no file-backed ELF mappings were found".to_string());
@@ -618,6 +735,15 @@ fn initialize_property_spoof(profile: &PifProfile) -> Result<(), String> {
     // A module instance normally handles one specialization.  If a loader
     // invokes it concurrently, retaining the first validated snapshot is
     // preferable to exposing a partially initialized property table.
+    let _ = PROPERTY_SPOOF.set(values);
+    Ok(())
+}
+
+fn initialize_date_property_spoof(date: &PifDateProfile) -> Result<(), String> {
+    if PROPERTY_SPOOF.get().is_some() {
+        return Ok(());
+    }
+    let values = PropertyValues::from_date(date)?;
     let _ = PROPERTY_SPOOF.set(values);
     Ok(())
 }
@@ -1715,6 +1841,31 @@ fn read_profile_from_companion(
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
+/// op 3：取仅 PIF 日期配置（没有配置时返回 None）。
+fn read_date_from_companion(
+    stream: &mut std::os::unix::net::UnixStream,
+) -> std::io::Result<Option<PifDateProfile>> {
+    stream.write_all(&[3])?;
+    stream.set_read_timeout(Some(IPC_TIMEOUT))?;
+    let mut length = [0u8; 4];
+    stream.read_exact(&mut length)?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length == 0 {
+        return Ok(None);
+    }
+    if length > MAX_PROFILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "companion PIF date profile exceeds the 4 KiB limit",
+        ));
+    }
+    let mut contents = vec![0u8; length];
+    stream.read_exact(&mut contents)?;
+    PifDateProfile::from_json(&contents)
+        .map(Some)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 /// op 2：取要追加到 framework 资源数组里的证书，一行一份 PEM。
 fn read_certs_from_companion(
     stream: &mut std::os::unix::net::UnixStream,
@@ -1762,6 +1913,10 @@ fn companion(stream: &mut std::os::unix::net::UnixStream) {
             log_android(&format!("PIF companion rejected profile: {error}"));
             Vec::new()
         }),
+        [3] => load_date_for_companion().unwrap_or_else(|error| {
+            log_android(&format!("PIF date companion rejected profile: {error}"));
+            Vec::new()
+        }),
         [2] => load_certs_for_companion().unwrap_or_else(|error| {
             log_android(&format!(
                 "attestation companion rejected certificates: {error}"
@@ -1782,8 +1937,11 @@ fn companion(stream: &mut std::os::unix::net::UnixStream) {
 }
 
 fn load_profile_for_companion() -> Result<Vec<u8>, String> {
-    let metadata = fs::symlink_metadata(PROFILE_PATH)
-        .map_err(|error| format!("failed to inspect profile: {error}"))?;
+    let metadata = match fs::symlink_metadata(PROFILE_PATH) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("failed to inspect profile: {error}")),
+    };
     if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
         return Err("profile path is not a regular file".to_string());
     }
@@ -1796,6 +1954,28 @@ fn load_profile_for_companion() -> Result<Vec<u8>, String> {
     let canonical = profile.to_canonical_json()?.into_bytes();
     if contents != canonical {
         return Err("profile file is not canonical JSON".to_string());
+    }
+    Ok(canonical)
+}
+
+fn load_date_for_companion() -> Result<Vec<u8>, String> {
+    let metadata = match fs::symlink_metadata(DATE_PROFILE_PATH) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("failed to inspect date profile: {error}")),
+    };
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err("date profile path is not a regular file".to_string());
+    }
+    if metadata.len() > MAX_PROFILE_BYTES as u64 {
+        return Err("date profile file exceeds the 4 KiB limit".to_string());
+    }
+    let contents = fs::read(DATE_PROFILE_PATH)
+        .map_err(|error| format!("failed to read date profile: {error}"))?;
+    let profile = PifDateProfile::from_json(&contents)?;
+    let canonical = profile.to_canonical_json()?.into_bytes();
+    if contents != canonical {
+        return Err("date profile file is not canonical JSON".to_string());
     }
     Ok(canonical)
 }
@@ -1894,7 +2074,13 @@ fn apply_build_fields(
                     .find_class("android/os/Build$VERSION")
                     .map_err(|error| format!("cannot find android.os.Build.VERSION: {error}"))?;
 
+                let patch_value = profile_patch_value(profile);
                 for (name, value, owner) in target.build_fields(profile) {
+                    let value = if name == "SECURITY_PATCH" {
+                        patch_value.as_str()
+                    } else {
+                        value
+                    };
                     let class = match owner {
                         BuildClass::Build => &build,
                         BuildClass::Version => &version,
@@ -2042,12 +2228,20 @@ fn is_app_process(uid: i32) -> bool {
 /// 子进程继承的是开机那份；运行时改属性只有 exec 出来的进程看得见，所以要在每个
 /// app 进程里按现在的属性改一次堆。
 fn sync_security_patch(env: &mut JNIEnv<'_>) -> Result<bool, String> {
-    // 进这个函数之前可能挂着别人的异常（framework 初始化阶段很常见），JNI 调用
-    // 带着挂起异常跑会直接崩进程，先清掉。
-    clear_exception(env);
     let Some(value) = live_property(c"ro.build.version.security_patch") else {
         return Ok(false);
     };
+    set_security_patch_if_changed(env, &value)
+}
+
+fn set_security_patch(env: &mut JNIEnv<'_>, value: &str) -> Result<(), String> {
+    set_security_patch_if_changed(env, value).map(|_| ())
+}
+
+fn set_security_patch_if_changed(env: &mut JNIEnv<'_>, value: &str) -> Result<bool, String> {
+    // 进这个函数之前可能挂着别人的异常（framework 初始化阶段很常见），JNI 调用
+    // 带着挂起异常跑会直接崩进程，先清掉。
+    clear_exception(env);
     let version = env
         .find_class("android/os/Build$VERSION")
         .map_err(|error| format!("cannot find android.os.Build$VERSION: {error}"))?;
@@ -2066,7 +2260,7 @@ fn sync_security_patch(env: &mut JNIEnv<'_>) -> Result<bool, String> {
         return Ok(false);
     }
     let patched = env
-        .new_string(&value)
+        .new_string(value)
         .map_err(|error| format!("cannot build the security patch string: {error}"))?;
     let object = JObject::from(patched);
     env.set_static_field(
@@ -2433,6 +2627,37 @@ mod tests {
         assert!(values.value_for(b"ro.boot.verifiedbootstate").is_none());
         assert!(values.value_for(b"ro.vendor.api_level").is_none());
         assert!(values.value_for(b"ro.board.api_level").is_none());
+    }
+
+    #[test]
+    fn date_profile_only_spoofs_the_three_patch_properties() {
+        let date = PifDateProfile::new("2026-12", "2026-11", "2026-10").unwrap();
+        let values = PropertyValues::from_date(&date).unwrap();
+        assert!(!values.full_profile());
+        assert_eq!(
+            values
+                .value_for(b"ro.build.version.security_patch")
+                .unwrap()
+                .to_bytes(),
+            b"2026-12-01"
+        );
+        assert_eq!(
+            values
+                .value_for(b"ro.vendor.build.security_patch")
+                .unwrap()
+                .to_bytes(),
+            b"2026-11-01"
+        );
+        for name in [
+            b"ro.boot.build.security_patch".as_slice(),
+            b"ro.boot.image.build.security_patch".as_slice(),
+            b"ro.vendor.boot_security_patch".as_slice(),
+        ] {
+            assert_eq!(values.value_for(name).unwrap().to_bytes(), b"2026-10-01");
+        }
+        assert!(values.value_for(b"ro.build.fingerprint").is_none());
+        assert!(values.value_for(b"ro.product.model").is_none());
+        assert!(values.value_for(b"ro.build.version.release").is_none());
     }
 
     #[test]

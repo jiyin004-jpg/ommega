@@ -8,6 +8,7 @@ pub const MAX_PROP_BYTES: usize = 4 * 1024;
 pub const MAX_PROFILE_BYTES: usize = 4 * 1024;
 pub const MAX_VALUE_BYTES: usize = 126;
 pub const PROFILE_VERSION: u32 = 2;
+pub const PIF_DATE_VERSION: u32 = 1;
 pub const DEFAULT_INITIAL_SDK_INT: i32 = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -255,6 +256,108 @@ pub fn parse_catalog(contents: &[u8]) -> Result<Vec<DeviceEntry>, String> {
     Ok(entries)
 }
 
+/// 只伪装三项补丁日期的配置（不涉及指纹等其他属性）。
+/// 日期只存年月，落到证书和属性时统一取当月 1 号。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PifDateProfile {
+    pub version: u32,
+    pub os_patch: String,
+    pub vendor_patch: String,
+    pub boot_patch: String,
+}
+
+impl PifDateProfile {
+    pub fn new(os: &str, vendor: &str, boot: &str) -> Result<Self, String> {
+        let profile = Self {
+            version: PIF_DATE_VERSION,
+            os_patch: normalize_year_month(os)?,
+            vendor_patch: normalize_year_month(vendor)?,
+            boot_patch: normalize_year_month(boot)?,
+        };
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != PIF_DATE_VERSION {
+            return Err(format!(
+                "unsupported PIF date profile version {}",
+                self.version
+            ));
+        }
+        validate_year_month("os_patch", &self.os_patch)?;
+        validate_year_month("vendor_patch", &self.vendor_patch)?;
+        validate_year_month("boot_patch", &self.boot_patch)?;
+        Ok(())
+    }
+
+    pub fn to_canonical_json(&self) -> Result<String, String> {
+        self.validate()?;
+        let json = serde_json::to_string(self)
+            .map_err(|error| format!("failed to serialize PIF date profile: {error}"))?;
+        if json.len() > MAX_PROFILE_BYTES {
+            return Err("serialized PIF date profile exceeds the 4 KiB limit".to_string());
+        }
+        Ok(json)
+    }
+
+    pub fn from_json(contents: &[u8]) -> Result<Self, String> {
+        if contents.len() > MAX_PROFILE_BYTES {
+            return Err("PIF date profile exceeds the 4 KiB limit".to_string());
+        }
+        let profile: Self = serde_json::from_slice(contents)
+            .map_err(|error| format!("invalid PIF date profile JSON: {error}"))?;
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    /// 落进证书/属性的日历日期：当月 1 号。
+    pub fn day01(value: &str) -> String {
+        format!("{value}-01")
+    }
+}
+
+/// 输入支持 `YYYY-MM`、`YYYYMM`、`YYYY-MM-DD`、`YYYYMMDD`，输出统一成 `YYYY-MM`。
+pub fn normalize_year_month(value: &str) -> Result<String, String> {
+    let text = value.trim();
+    let head = match text.len() {
+        7 => text.to_string(),
+        6 if text.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{}-{}", &text[..4], &text[4..])
+        }
+        10 if text.as_bytes().get(7) == Some(&b'-') => {
+            validate_security_patch_date(text)?;
+            text[..7].to_string()
+        }
+        8 if text.bytes().all(|b| b.is_ascii_digit()) => {
+            let dashed = format!("{}-{}-{}", &text[..4], &text[4..6], &text[6..]);
+            validate_security_patch_date(&dashed)?;
+            dashed[..7].to_string()
+        }
+        _ => return Err("patch date must use YYYY-MM or YYYYMM".to_string()),
+    };
+    validate_year_month("patch date", &head)?;
+    Ok(head)
+}
+
+fn validate_year_month(name: &str, value: &str) -> Result<(), String> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 7
+        || bytes[4] != b'-'
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..].iter().all(u8::is_ascii_digit)
+    {
+        return Err(format!("{name} must use YYYY-MM"));
+    }
+    let year = value[0..4].parse::<u32>().map_err(|_| "invalid year")?;
+    let month = value[5..7].parse::<u32>().map_err(|_| "invalid month")?;
+    if year < 2000 || !(1..=12).contains(&month) {
+        return Err(format!("{name} is not a valid year-month"));
+    }
+    Ok(())
+}
+
 /// 补丁日期统一成当月 1 号（安全补丁的惯例）。
 ///
 /// PIF 的设备表给的是 `2026-11-05` 这种（Google 每月 5 号发），而我们证书和
@@ -289,6 +392,28 @@ mod first_of_month_tests {
     fn odd_input_is_left_alone() {
         assert_eq!(first_of_month("auto"), "auto");
         assert_eq!(first_of_month("2026-11"), "2026-11");
+    }
+
+    #[test]
+    fn date_profile_accepts_year_month_and_normalizes_day() {
+        let profile = super::PifDateProfile::new("2026-12", "2026-11-05", "2026-10-01").unwrap();
+        assert_eq!(profile.os_patch, "2026-12");
+        assert_eq!(profile.vendor_patch, "2026-11");
+        assert_eq!(profile.boot_patch, "2026-10");
+        let json = profile.to_canonical_json().unwrap();
+        assert_eq!(
+            super::PifDateProfile::from_json(json.as_bytes()).unwrap(),
+            profile
+        );
+        assert_eq!(
+            super::PifDateProfile::new("202602", "20261205", "202610")
+                .unwrap()
+                .os_patch,
+            "2026-02"
+        );
+        for bad in ["2026", "2026-13", "1999-12", "2026-1", "202613"] {
+            assert!(super::PifDateProfile::new(bad, "2026-12", "2026-12").is_err());
+        }
     }
 }
 

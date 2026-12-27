@@ -914,23 +914,35 @@
         <div class="card">
           <h2 data-i18n="pif.title"></h2>
           <p class="hint" data-i18n="settings.pif.note" role="note"></p>
-          <div class="row"><div class="name"><b id="pif-enable-label" data-i18n="pif.enable"></b><small data-i18n="pif.zygisk"></small></div>
-            <button type="button" class="sw" id="pif-enable" data-key="pif_enable" role="switch" aria-labelledby="pif-enable-label" aria-checked="false" disabled></button></div>
-          <fieldset class="tool-fieldset" id="pif-options" hidden>
-            <div id="pif-flags"></div>
-            <div class="row"><div class="name"><b id="pif-day01-label" data-i18n="pif.day01"></b><small data-i18n="pif.day01.hint"></small></div>
-              <button type="button" class="sw" id="pif-day01" role="switch" aria-labelledby="pif-day01-label" aria-checked="false"></button></div>
-            <div class="row"><div class="name"><b id="pif-device-label" data-i18n="pif.device"></b><small data-i18n="pif.device.hint"></small></div>
-              <button class="lang-pick choice-trigger" type="button" id="pif-device-trigger" data-choice="pif-device" aria-haspopup="dialog" aria-expanded="false" aria-controls="settings-choice" aria-labelledby="pif-device-label pif-device-value" disabled><span id="pif-device-value"></span></button>
-              <select id="pif-device" data-empty="pif.none" hidden></select></div>
-            <div class="pif-device-actions"><button type="button" class="btn sm" id="pif-refresh" data-i18n="pif.refresh"></button></div>
+          <div class="row"><div class="name"><b id="pif-date-enable-label" data-i18n="pif.date.mode"></b><small data-i18n="pif.date.mode.hint"></small></div>
+            <button type="button" class="sw" id="pif-date-enable" role="switch" aria-labelledby="pif-date-enable-label" aria-checked="false" disabled></button></div>
+          <div id="pif-builtin-panel">
+            <div class="row"><div class="name"><b id="pif-enable-label" data-i18n="pif.enable"></b><small data-i18n="pif.zygisk"></small></div>
+              <button type="button" class="sw" id="pif-enable" data-key="pif_enable" role="switch" aria-labelledby="pif-enable-label" aria-checked="false" disabled></button></div>
+            <fieldset class="tool-fieldset" id="pif-options" hidden>
+              <div id="pif-flags"></div>
+              <div class="row"><div class="name"><b id="pif-day01-label" data-i18n="pif.day01"></b><small data-i18n="pif.day01.hint"></small></div>
+                <button type="button" class="sw" id="pif-day01" role="switch" aria-labelledby="pif-day01-label" aria-checked="false"></button></div>
+              <div class="row"><div class="name"><b id="pif-device-label" data-i18n="pif.device"></b><small data-i18n="pif.device.hint"></small></div>
+                <button class="lang-pick choice-trigger" type="button" id="pif-device-trigger" data-choice="pif-device" aria-haspopup="dialog" aria-expanded="false" aria-controls="settings-choice" aria-labelledby="pif-device-label pif-device-value" disabled><span id="pif-device-value"></span></button>
+                <select id="pif-device" data-empty="pif.none" hidden></select></div>
+              <div class="pif-device-actions"><button type="button" class="btn sm" id="pif-refresh" data-i18n="pif.refresh"></button></div>
+            </fieldset>
+          </div>
+          <fieldset class="tool-fieldset" id="pif-date-options" hidden>
+            <div class="row stacked"><div class="name"><b data-i18n="pif.date.os"></b><small data-i18n="pif.date.os.hint"></small></div>
+              <input type="text" autocomplete="off" id="pif-date-os" autocapitalize="none" placeholder="2026-12" inputmode="numeric"></div>
+            <div class="row stacked"><div class="name"><b data-i18n="pif.date.vendor"></b><small data-i18n="pif.date.vendor.hint"></small></div>
+              <input type="text" autocomplete="off" id="pif-date-vendor" autocapitalize="none" placeholder="2026-12" inputmode="numeric"></div>
+            <div class="row stacked"><div class="name"><b data-i18n="pif.date.boot"></b><small data-i18n="pif.date.boot.hint"></small></div>
+              <input type="text" autocomplete="off" id="pif-date-boot" autocapitalize="none" placeholder="2026-12" inputmode="numeric"></div>
           </fieldset>
           <div class="acts">
             <button type="button" class="btn" id="pif-cancel" data-i18n="pif.cancel" disabled></button>
             <button type="button" class="btn primary" id="pif-apply" data-i18n="pif.apply" disabled></button>
           </div>
         </div>
-        <div class="card">
+        <div class="card" id="pif-current-card">
           <h2 data-i18n="pif.current"></h2>
           <div class="kv"><span data-i18n="pif.state"></span><span id="pif-state">-</span></div>
           <div class="kv"><span data-i18n="pif.model"></span><span id="pif-model">-</span></div>
@@ -1153,6 +1165,14 @@ var LANG = "zh-CN";
       "pif.applied": "PIF 已应用：{model}", "pif.disabledToast": "PIF 已关闭",
       "pif.noDevice": "先选择目标机型", "pif.fetchFail": "读取 PIF 设备表失败：{msg}",
       "pif.abi": "当前 ABI 没有 PIF 载荷（仅支持 arm64-v8a / x86_64）",
+      "pif.date.mode": "仅 PIF 日期",
+      "pif.date.mode.hint": "开着只改系统、厂商、启动三项补丁日期，不改指纹等其他属性；关着用设备模板。两者互斥，应用哪边另一边就关",
+      "pif.date.os": "系统补丁年月", "pif.date.os.hint": "ro.build.version.security_patch，格式 YYYY-MM 或 YYYYMM",
+      "pif.date.vendor": "厂商补丁年月", "pif.date.vendor.hint": "ro.vendor.build.security_patch，格式 YYYY-MM 或 YYYYMM",
+      "pif.date.boot": "启动补丁年月", "pif.date.boot.hint": "ro.boot.*.security_patch，格式 YYYY-MM 或 YYYYMM",
+      "pif.date.applied": "仅 PIF 日期已应用", "pif.date.disabledToast": "仅 PIF 日期已关闭",
+      "pif.date.missing": "先填齐三项目期（YYYY-MM 或 YYYYMM）", "pif.date.bad": "{field}格式不对，要 YYYY-MM 或 YYYYMM",
+      "pif.date.stateFail": "读取仅 PIF 日期配置失败",
       "rkp.title": "本机 RKP Keybox 签发",
       "rkp.hint": "签发结果先暂存在本机。选择导入后才会替换当前 Keybox。",
       "rkp.status": "前置条件", "rkp.protocol": "签发协议", "rkp.protocol.auto": "自动选择",
@@ -1202,6 +1222,14 @@ var LANG = "zh-CN";
       "pif.applied": "PIF applied: {model}", "pif.disabledToast": "PIF disabled",
       "pif.noDevice": "Select a target device first", "pif.fetchFail": "Failed to load the PIF catalog: {msg}",
       "pif.abi": "No PIF payload for this ABI (only arm64-v8a / x86_64)",
+      "pif.date.mode": "PIF date only",
+      "pif.date.mode.hint": "On: customize only the OS, vendor and boot patch dates and leave fingerprints untouched. Off: use a device profile. They are mutually exclusive; applying one turns the other off.",
+      "pif.date.os": "OS patch month", "pif.date.os.hint": "ro.build.version.security_patch, format YYYY-MM or YYYYMM",
+      "pif.date.vendor": "Vendor patch month", "pif.date.vendor.hint": "ro.vendor.build.security_patch, format YYYY-MM or YYYYMM",
+      "pif.date.boot": "Boot patch month", "pif.date.boot.hint": "ro.boot.*.security_patch, format YYYY-MM or YYYYMM",
+      "pif.date.applied": "PIF date applied", "pif.date.disabledToast": "PIF date disabled",
+      "pif.date.missing": "Fill in all three patch months (YYYY-MM or YYYYMM)", "pif.date.bad": "{field} must use YYYY-MM or YYYYMM",
+      "pif.date.stateFail": "Unable to load the PIF date configuration",
       "rkp.title": "Local RKP Keybox issuance",
       "rkp.hint": "Results are staged on the device. Importing a result replaces the current Keybox.",
       "rkp.status": "Prerequisites", "rkp.protocol": "Issuance protocol", "rkp.protocol.auto": "Automatic",
@@ -2302,6 +2330,7 @@ function wireTabs(){
         if (activeTab !== 2 || pane.hidden) return;
         if (pane.id === "settings-pif"){
           refreshPifState().catch(function(){});
+          refreshPifDateState().catch(function(){});
           // 只读本地缓存的设备表：打开页面不联网。想拉最新的就点「刷新列表」。
           loadPifDevices().catch(function(e){
             if (!pane.hidden && activeTab === 2) toast(t("pif.fetchFail", {msg: e.message}), true);
@@ -3743,23 +3772,66 @@ function writePifCache(st){
 var pifDraftDirty = false;
 var pifBusy = false;
 var pifStateRequest = 0;
+var PIF_DATE_FIELDS = [
+  ["pif-date-os", "os_patch", "pif.date.os"],
+  ["pif-date-vendor", "vendor_patch", "pif.date.vendor"],
+  ["pif-date-boot", "boot_patch", "pif.date.boot"]
+];
+var pifDateState = null;
+var pifDateDraftDirty = false;
+var pifDateRequest = 0;
+var pifDateLast = {os_patch: "", vendor_patch: "", boot_patch: ""};
+function pifDateModeOn(){
+  var sw = document.getElementById("pif-date-enable");
+  return !!sw && sw.getAttribute("aria-checked") === "true";
+}
+function normalizePifDate(v){
+  v = String(v || "").trim();
+  if (/^\d{6}$/.test(v)) return v.slice(0, 4) + "-" + v.slice(4);
+  if (/^\d{8}$/.test(v)) return v.slice(0, 4) + "-" + v.slice(4, 6) + "-" + v.slice(6);
+  return v;
+}
+function pifDateInputs(){
+  var values = {};
+  var valid = true;
+  PIF_DATE_FIELDS.forEach(function(pair){
+    var v = normalizePifDate(document.getElementById(pair[0]).value);
+    values[pair[1]] = v;
+    if (!/^\d{4}-(0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?$/.test(v)) valid = false;
+  });
+  return {values: values, valid: valid};
+}
+function syncPifModePanels(){
+  var dateMode = pifDateModeOn();
+  document.getElementById("pif-builtin-panel").hidden = dateMode;
+  document.getElementById("pif-current-card").hidden = dateMode;
+  var dateOptions = document.getElementById("pif-date-options");
+  dateOptions.hidden = !dateMode;
+  dateOptions.disabled = pifBusy;
+}
 function syncPifControls(){
-  var ready = pifState !== null;
+  var ready = pifState !== null && pifDateState !== null;
+  var dateMode = pifDateModeOn();
   var enabled = pifSwitchOn("pif_enable");
   var options = document.getElementById("pif-options");
-  options.hidden = !ready || !enabled;
+  options.hidden = pifState === null || !enabled;
   options.disabled = pifBusy;
-  document.getElementById("pif-enable").disabled = !ready || pifBusy;
-  document.getElementById("pif-cancel").disabled = !pifDraftDirty || pifBusy;
-  document.getElementById("pif-apply").disabled = !ready || pifBusy ||
-    (enabled ? !document.getElementById("pif-device").value : !pifState.enabled);
+  document.getElementById("pif-enable").disabled = pifState === null || pifBusy;
+  document.getElementById("pif-date-enable").disabled = !ready || pifBusy;
+  document.getElementById("pif-cancel").disabled = !(pifDraftDirty || pifDateDraftDirty) || pifBusy;
+  var applyDisabled = !ready || pifBusy;
+  if (dateMode) applyDisabled = applyDisabled || !pifDateInputs().valid;
+  else if (enabled) applyDisabled = applyDisabled || !document.getElementById("pif-device").value;
+  else applyDisabled = applyDisabled || (!pifState.enabled && !pifDateState.enabled);
+  document.getElementById("pif-apply").disabled = applyDisabled;
+  syncPifModePanels();
 }
 function editPifDraft(){
   pifDraftDirty = true;
   syncPifControls();
 }
 function restorePifDraft(){
-  var on = pifState.enabled;
+  var on = !!(pifState && pifState.enabled);
   document.getElementById("pif-enable").setAttribute("aria-checked", String(on));
   var sel = document.getElementById("pif-device");
   if (on && pifState.product){
@@ -3786,6 +3858,16 @@ function restorePifDraft(){
   paintSettingChoice(sel);
   syncPifControls();
 }
+function restorePifDateDraft(){
+  var on = !!(pifDateState && pifDateState.enabled);
+  document.getElementById("pif-date-enable").setAttribute("aria-checked", String(on));
+  PIF_DATE_FIELDS.forEach(function(pair){
+    var source = on ? pifDateState[pair[1]] : pifDateLast[pair[1]];
+    document.getElementById(pair[0]).value = source || "";
+  });
+  pifDateDraftDirty = false;
+  syncPifControls();
+}
 function paintPifState(st, restoreDraft){
   if (!st || typeof st.enabled !== "boolean") throw new Error(t("pif.stateFail"));
   pifState = st;
@@ -3799,11 +3881,10 @@ function paintPifState(st, restoreDraft){
   if (restoreDraft || !pifDraftDirty) restorePifDraft();
   else syncPifControls();
 }
-function refreshPifState(){
-  if (pifBusy) return Promise.resolve();
+function refreshPifState(forceRestore){
   var request = ++pifStateRequest;
   return runCli(["--webui-get-pif-fingerprint-state"]).then(function(r){
-    if (request === pifStateRequest) paintPifState(cliValue(r));
+    if (request === pifStateRequest) paintPifState(cliValue(r), forceRestore === true);
   }).catch(function(error){
     if (request === pifStateRequest){
       if (!pifState) setT(document.getElementById("pif-state"), "pif.stateFail");
@@ -3865,6 +3946,54 @@ function disablePif(){
   return runCli(["--webui-disable-pif-fingerprint"]).then(function(r){
     paintPifState(cliValue(r), true);
     toast(t("pif.disabledToast"));
+  });
+}
+function paintPifDateState(st, restoreDraft){
+  if (!st || typeof st.enabled !== "boolean") throw new Error(t("pif.date.stateFail"));
+  pifDateState = st;
+  if (st.enabled){
+    pifDateLast = {
+      os_patch: st.os_patch || "",
+      vendor_patch: st.vendor_patch || "",
+      boot_patch: st.boot_patch || ""
+    };
+  }
+  if (restoreDraft || !pifDateDraftDirty) restorePifDateDraft();
+  else syncPifControls();
+}
+function refreshPifDateState(forceRestore){
+  var request = ++pifDateRequest;
+  return runCli(["--webui-get-pif-date-state"]).then(function(r){
+    if (request === pifDateRequest) paintPifDateState(cliValue(r), forceRestore === true);
+  });
+}
+function applyPifDate(){
+  var inputs = pifDateInputs();
+  PIF_DATE_FIELDS.forEach(function(pair){
+    var value = inputs.values[pair[1]];
+    if (!value) throw new Error(t("pif.date.missing"));
+    if (!/^\d{4}-(0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?$/.test(value)){
+      throw new Error(t("pif.date.bad", {field: t(pair[2])}));
+    }
+    document.getElementById(pair[0]).value = value;
+  });
+  return runCli(["--webui-apply-pif-date",
+    inputs.values.os_patch, inputs.values.vendor_patch, inputs.values.boot_patch]).then(function(r){
+    paintPifDateState(cliValue(r), true);
+    toast(t("pif.date.applied"));
+  });
+}
+function disablePifDate(){
+  return runCli(["--webui-disable-pif-date"]).then(function(r){
+    paintPifDateState(cliValue(r), true);
+    toast(t("pif.date.disabledToast"));
+  });
+}
+function applyPifPanel(){
+  if (pifDateModeOn()) return applyPifDate();
+  if (pifSwitchOn("pif_enable")) return applyPif();
+  return disablePif().then(function(){
+    return (pifDateState && pifDateState.enabled) ? disablePifDate() : null;
   });
 }
 function paintRkpStatus(st){
@@ -4834,7 +4963,12 @@ if (typeof window !== "undefined" && window && typeof window.addEventListener ==
       var flags = document.getElementById("pif-flags");
       Object.keys(PIF_FIELDS).forEach(function(key){ flags.appendChild(buildPifSwitch(key, true)); });
       document.getElementById("pif-enable").onclick = function(){
-        this.setAttribute("aria-checked", String(!pifSwitchOn("pif_enable")));
+        var next = !pifSwitchOn("pif_enable");
+        this.setAttribute("aria-checked", String(next));
+        if (next && pifDateModeOn()){
+          document.getElementById("pif-date-enable").setAttribute("aria-checked", "false");
+          pifDateDraftDirty = true;
+        }
         editPifDraft();
       };
       bindZygiskFlag("zygisk-sync", "patch_sync",
@@ -4850,7 +4984,10 @@ if (typeof window !== "undefined" && window && typeof window.addEventListener ==
         editPifDraft();
       };
       document.getElementById("pif-device").addEventListener("change", editPifDraft);
-      document.getElementById("pif-cancel").onclick = restorePifDraft;
+      document.getElementById("pif-cancel").onclick = function(){
+        if (pifState) restorePifDraft();
+        if (pifDateState) restorePifDateDraft();
+      };
       document.getElementById("pif-state-retry").onclick = function(){
         runBusy("pif-state-retry", t("kb.auto.working"), refreshPifState);
       };
@@ -4862,10 +4999,33 @@ if (typeof window !== "undefined" && window && typeof window.addEventListener ==
       document.getElementById("pif-apply").onclick = function(){
         pifBusy = true;
         pifStateRequest++;
+        pifDateRequest++;
         syncPifControls();
-        runBusy("pif-apply", t("kb.auto.working"), pifSwitchOn("pif_enable") ? applyPif : disablePif)
+        runBusy("pif-apply", t("kb.auto.working"), applyPifPanel)
+          .then(function(){
+            return Promise.all([
+              refreshPifState(true).catch(function(){}),
+              refreshPifDateState(true).catch(function(){})
+            ]);
+          })
           .then(function(){ pifBusy = false; syncPifControls(); });
       };
+      document.getElementById("pif-date-enable").onclick = function(){
+        var next = !pifDateModeOn();
+        this.setAttribute("aria-checked", String(next));
+        if (next && pifSwitchOn("pif_enable")){
+          document.getElementById("pif-enable").setAttribute("aria-checked", "false");
+          pifDraftDirty = true;
+        }
+        pifDateDraftDirty = true;
+        syncPifControls();
+      };
+      PIF_DATE_FIELDS.forEach(function(pair){
+        document.getElementById(pair[0]).addEventListener("input", function(){
+          pifDateDraftDirty = true;
+          syncPifControls();
+        });
+      });
       document.getElementById("rkp-check").onclick = function(){
         runBusy("rkp-check", t("kb.auto.working"), refreshRkpStatus);
       };

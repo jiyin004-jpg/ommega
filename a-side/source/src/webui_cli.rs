@@ -7,7 +7,7 @@
 
 use anyhow::{bail, Result};
 
-use crate::{local_rkp, local_rkp_artifacts, pif_spoof, zygisk};
+use crate::{local_rkp, local_rkp_artifacts, pif_date, pif_spoof, zygisk};
 
 pub fn try_run() -> Option<i32> {
     let mut args = std::env::args().skip(1);
@@ -26,6 +26,9 @@ pub fn try_run() -> Option<i32> {
         "--webui-disable-pif-fingerprint" => {
             no_args(&mut args).and_then(|()| pif_spoof::disable_fingerprint())
         }
+        "--webui-get-pif-date-state" => no_args(&mut args).and_then(|()| pif_date::state_json()),
+        "--webui-apply-pif-date" => apply_pif_date(&mut args),
+        "--webui-disable-pif-date" => no_args(&mut args).and_then(|()| pif_date::disable()),
         "--webui-zygisk-state" => no_args(&mut args).and_then(|()| zygisk::state_json()),
         "--webui-set-zygisk-flag" => set_zygisk_flag(&mut args),
         "--webui-rkp-status" => no_args(&mut args).and_then(|()| local_rkp::status()),
@@ -117,6 +120,23 @@ fn apply_pif(args: &mut impl Iterator<Item = String>) -> Result<String> {
         spoof_vending_build,
         patch_day01,
     )
+}
+
+fn apply_pif_date(args: &mut impl Iterator<Item = String>) -> Result<String> {
+    require_root()?;
+    let os = args
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("usage: --webui-apply-pif-date <os> <vendor> <boot>"))?;
+    let vendor = args
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("usage: --webui-apply-pif-date <os> <vendor> <boot>"))?;
+    let boot = args
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("usage: --webui-apply-pif-date <os> <vendor> <boot>"))?;
+    if args.next().is_some() {
+        bail!("--webui-apply-pif-date takes exactly three arguments");
+    }
+    pif_date::apply(&os, &vendor, &boot)
 }
 
 fn is_bool_flag(value: &str) -> bool {

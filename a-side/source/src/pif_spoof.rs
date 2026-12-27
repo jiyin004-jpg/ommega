@@ -41,7 +41,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// PIF 会注入的包：GMS 整包（含 `.unstable` 这些点子进程）和 Play 商店。开关变化时
 /// 把这些包下的进程都刷掉，免得进程内已经打上的补丁留到下次重启。
-const TARGET_PACKAGES: [&str; 2] = ["com.google.android.gms", "com.android.vending"];
+pub(crate) const TARGET_PACKAGES: [&str; 2] = ["com.google.android.gms", "com.android.vending"];
 
 #[derive(Debug, Clone)]
 enum FeedResource {
@@ -167,11 +167,13 @@ pub fn apply_fingerprint(
     profile.patch_day01 = patch_day01;
 
     let _lock = ommega_data::lock_data_operation(true)?;
-    // 已经是这份配置：不写盘、不杀 GMS/商店进程（重复点应用不该反复打断系统）
-    if load_profile(&profile_path())?.as_ref() == Some(&profile) {
+    // 已经是这份配置且没有互斥的仅日期配置：不写盘、不杀进程
+    if load_profile(&profile_path())?.as_ref() == Some(&profile) && !crate::pif_date::file_exists()
+    {
         return state_json(Some(&profile));
     }
     persist_profile(&profile)?;
+    crate::pif_date::remove_profile()?;
     ommega_data::kill_package_processes(&TARGET_PACKAGES)
         .context("refresh processes after PIF update")?;
     state_json(Some(&profile))
@@ -490,7 +492,11 @@ fn enforce_profile_metadata(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn remove_profile() -> Result<()> {
+pub(crate) fn profile_file_exists() -> bool {
+    fs::symlink_metadata(profile_path()).is_ok()
+}
+
+pub(crate) fn remove_profile() -> Result<()> {
     let path = profile_path();
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_file() => {
