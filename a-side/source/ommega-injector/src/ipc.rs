@@ -247,6 +247,15 @@ pub fn abstract_rpc_reachable() -> bool {
     probe_abstract_rpc() == AbstractProbe::Reachable
 }
 
+/// Is the abstract rendezvous point denied to this process by policy?
+///
+/// Unlike `Absent`, `Denied` cannot clear by waiting: the caller's SELinux domain is
+/// fixed for the life of the process. Callers should stop retrying immediately
+/// instead of burning the full timeout.
+pub fn abstract_rpc_denied() -> bool {
+    probe_abstract_rpc() == AbstractProbe::Denied
+}
+
 fn ensure_rpc_cache(connect_context: &'static str) -> Result<()> {
     loop {
         let (generation, attempt) = {
