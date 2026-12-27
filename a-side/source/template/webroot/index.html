@@ -4603,9 +4603,9 @@ async function writePropsKV(change){
   }
   // Keep the old file visible until the complete save is ready for the supervisor.
   var dir = PROPS.replace(/\/[^\/]*$/, "");
-  var cmd = "set -e; mkdir -p " + shQuote(dir) +
-    "; tmp=$(mktemp " + shQuote(PROPS + ".XXXXXXXX") + ")" +
-    "; trap 'rm -f \"$tmp\"' EXIT" +
+  var tmp = PROPS + ".tmp." + Date.now() + "_" + Math.floor(Math.random() * 1000000);
+  var cmd = "set -e; tmp=" + shQuote(tmp) +
+    "; trap 'rm -f \"$tmp\"' EXIT; mkdir -p " + shQuote(dir) +
     "; printf '%s' " + shQuote(b64(text)) + " | base64 -d > \"$tmp\"" +
     "; chmod 0644 \"$tmp\"; mv -f \"$tmp\" " + shQuote(PROPS);
   var r = await exec(cmd);
@@ -4631,7 +4631,9 @@ function syncedProps(){
 }
 function normalizePatchDateInput(text){
   var value = String(text || "").trim();
+  if (/^\d{6}$/.test(value)) return value.slice(0, 4) + "-" + value.slice(4, 6) + "-01";
   if (/^\d{8}$/.test(value)) return value.slice(0, 4) + "-" + value.slice(4, 6) + "-" + value.slice(6);
+  if (/^\d{4}-\d{2}$/.test(value)) return value + "-01";
   return value;
 }
 function manualProps(){
