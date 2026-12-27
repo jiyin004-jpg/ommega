@@ -34,6 +34,7 @@ mod property_area;
 
 const PROFILE_PATH: &str = "/data/misc/keystore/ommega/data/pif_fingerprint.json";
 const DATE_PROFILE_PATH: &str = "/data/misc/keystore/ommega/data/pif_date.json";
+const NATIVE_PATCH_PATH: &str = "/data/misc/keystore/ommega/data/native_patch.props";
 const GMS_PROCESS: &str = "com.google.android.gms.unstable";
 const GMS_PACKAGE: &str = "com.google.android.gms";
 const VENDING_PROCESS: &str = "com.android.vending";
@@ -147,6 +148,53 @@ enum PendingSpoof {
     Date {
         date: PifDateProfile,
     },
+    Native {
+        patch: NativePatch,
+    },
+}
+
+struct NativePatch {
+    os_patch: String,
+    vendor_patch: String,
+    boot_patch: String,
+    bootimage_date: Option<String>,
+    bootimage_date_utc: Option<String>,
+}
+
+impl NativePatch {
+    fn parse(contents: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(contents)
+            .map_err(|_| "native patch record is not UTF-8".to_string())?;
+        let mut os_patch = None;
+        let mut vendor_patch = None;
+        let mut boot_patch = None;
+        let mut bootimage_date = None;
+        let mut bootimage_date_utc = None;
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            match key.trim() {
+                "os" => os_patch = Some(value.to_string()),
+                "vendor" => vendor_patch = Some(value.to_string()),
+                "boot" => boot_patch = Some(value.to_string()),
+                "date" => bootimage_date = Some(value.to_string()),
+                "utc" => bootimage_date_utc = Some(value.to_string()),
+                _ => {}
+            }
+        }
+        Ok(Self {
+            os_patch: os_patch.ok_or("native patch record has no os patch")?,
+            vendor_patch: vendor_patch.ok_or("native patch record has no vendor patch")?,
+            boot_patch: boot_patch.ok_or("native patch record has no boot patch")?,
+            bootimage_date,
+            bootimage_date_utc,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -178,7 +226,10 @@ impl ZygiskModule for PifSpoofModule {
         // 改 ro 属性它不会跟着变。每个 app 进程都按当前属性改一次堆，这样面板切
         // PIF 之后新起的进程立刻读得到新值（GMS 那种目标进程随后还会按 profile 覆盖）。
         let flags = read_flags(&mut api);
-        if flags.patch_sync {
+        let native_pif_package = process.as_deref().is_some_and(|name| {
+            process_in_package(name, GMS_PACKAGE) || process_in_package(name, VENDING_PACKAGE)
+        });
+        if flags.patch_sync && !native_pif_package {
             match sync_security_patch(&mut env) {
                 Ok(true) => log_android("security patch synced to the live property"),
                 Ok(false) => {}
@@ -198,7 +249,17 @@ impl ZygiskModule for PifSpoofModule {
         }
 
         if pif_target.is_none() {
-            if !hook_installed {
+            let mut native_installed = false;
+            if native_pif_package
+                && let Some(patch) = load_native_patch(&mut api)
+                && let Ok(mut current) = self.pending.lock()
+            {
+                let init = initialize_native_property_spoof(&patch);
+                prepare_property_spoof(&mut api, init);
+                *current = Some(PendingSpoof::Native { patch });
+                native_installed = true;
+            }
+            if !hook_installed && !native_installed {
                 api.set_option(ZygiskOption::DlCloseModuleLibrary);
             }
             return;
@@ -259,17 +320,22 @@ impl ZygiskModule for PifSpoofModule {
                     None
                 }
             };
-            let Some(date) = date else {
-                log_android("PIF profile and date profile are disabled or unavailable");
+            if let Some(date) = date {
+                let init = initialize_date_property_spoof(&date);
+                prepare_property_spoof(&mut api, init);
+                PendingSpoof::Date { date }
+            } else if let Some(patch) = load_native_patch(&mut api) {
+                let init = initialize_native_property_spoof(&patch);
+                prepare_property_spoof(&mut api, init);
+                PendingSpoof::Native { patch }
+            } else {
+                log_android("PIF profile, date profile and native patch are unavailable");
                 // 本进程的 ArtMethod 已经被我们改过，卸载荷会让 data_ 指向野地址。
                 if !hook_installed {
                     api.set_option(ZygiskOption::DlCloseModuleLibrary);
                 }
                 return;
-            };
-            let init = initialize_date_property_spoof(&date);
-            prepare_property_spoof(&mut api, init);
-            PendingSpoof::Date { date }
+            }
         };
         api.set_option(ZygiskOption::ForceDenylistUnmount);
         if let Ok(mut current) = self.pending.lock() {
@@ -328,6 +394,12 @@ impl ZygiskModule for PifSpoofModule {
                     )),
                 }
             }
+            PendingSpoof::Native { patch } => match set_security_patch(&mut env, &patch.os_patch) {
+                Ok(()) => log_android("native Build.VERSION.SECURITY_PATCH preserved"),
+                Err(error) => log_android(&format!(
+                    "failed to preserve native Build.VERSION.SECURITY_PATCH: {error}"
+                )),
+            },
         }
 
         if PROPERTY_SPOOF.get().is_some() {
@@ -391,6 +463,8 @@ struct DatePropertyValues {
     os_patch: CString,
     vendor_patch: CString,
     boot_patch: CString,
+    bootimage_date: Option<CString>,
+    bootimage_date_utc: Option<CString>,
 }
 
 enum PropertyValuesKind {
@@ -440,6 +514,26 @@ impl PropertyValues {
                     "boot_patch",
                     &PifDateProfile::day01(&date.boot_patch),
                 )?,
+                bootimage_date: None,
+                bootimage_date_utc: None,
+            }),
+        })
+    }
+
+    fn from_native(patch: &NativePatch) -> Result<Self, String> {
+        let optional = |name: &str, value: &Option<String>| {
+            value
+                .as_deref()
+                .map(|value| property_string(name, value))
+                .transpose()
+        };
+        Ok(Self {
+            kind: PropertyValuesKind::DateOnly(DatePropertyValues {
+                os_patch: property_string("os_patch", &patch.os_patch)?,
+                vendor_patch: property_string("vendor_patch", &patch.vendor_patch)?,
+                boot_patch: property_string("boot_patch", &patch.boot_patch)?,
+                bootimage_date: optional("bootimage_date", &patch.bootimage_date)?,
+                bootimage_date_utc: optional("bootimage_date_utc", &patch.bootimage_date_utc)?,
             }),
         })
     }
@@ -457,6 +551,8 @@ impl PropertyValues {
                 b"ro.boot.build.security_patch"
                 | b"ro.boot.image.build.security_patch"
                 | b"ro.vendor.boot_security_patch" => Some(date.boot_patch.as_c_str()),
+                b"ro.bootimage.build.date" => date.bootimage_date.as_deref(),
+                b"ro.bootimage.build.date.utc" => date.bootimage_date_utc.as_deref(),
                 _ => None,
             },
         }
@@ -744,6 +840,15 @@ fn initialize_date_property_spoof(date: &PifDateProfile) -> Result<(), String> {
         return Ok(());
     }
     let values = PropertyValues::from_date(date)?;
+    let _ = PROPERTY_SPOOF.set(values);
+    Ok(())
+}
+
+fn initialize_native_property_spoof(patch: &NativePatch) -> Result<(), String> {
+    if PROPERTY_SPOOF.get().is_some() {
+        return Ok(());
+    }
+    let values = PropertyValues::from_native(patch)?;
     let _ = PROPERTY_SPOOF.set(values);
     Ok(())
 }
@@ -1866,6 +1971,47 @@ fn read_date_from_companion(
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
+/// op 4：取设备原生补丁日期，用于 GMS / Play 商店的 Build.SECURITY_PATCH。
+fn read_native_patch_from_companion(
+    stream: &mut std::os::unix::net::UnixStream,
+) -> std::io::Result<Option<NativePatch>> {
+    stream.write_all(&[4])?;
+    stream.set_read_timeout(Some(IPC_TIMEOUT))?;
+    let mut length = [0u8; 4];
+    stream.read_exact(&mut length)?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length == 0 {
+        return Ok(None);
+    }
+    if length > MAX_PROFILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "companion native patch record exceeds the 4 KiB limit",
+        ));
+    }
+    let mut contents = vec![0u8; length];
+    stream.read_exact(&mut contents)?;
+    NativePatch::parse(&contents)
+        .map(Some)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+fn load_native_patch(api: &mut ZygiskApi<'_, V4>) -> Option<NativePatch> {
+    match api.with_companion(read_native_patch_from_companion) {
+        Ok(Ok(patch)) => patch,
+        Ok(Err(error)) => {
+            log_android(&format!(
+                "PIF native patch companion returned an invalid record: {error}"
+            ));
+            None
+        }
+        Err(error) => {
+            log_android(&format!("PIF native patch companion failed: {error}"));
+            None
+        }
+    }
+}
+
 /// op 2：取要追加到 framework 资源数组里的证书，一行一份 PEM。
 fn read_certs_from_companion(
     stream: &mut std::os::unix::net::UnixStream,
@@ -1915,6 +2061,12 @@ fn companion(stream: &mut std::os::unix::net::UnixStream) {
         }),
         [3] => load_date_for_companion().unwrap_or_else(|error| {
             log_android(&format!("PIF date companion rejected profile: {error}"));
+            Vec::new()
+        }),
+        [4] => load_native_patch_for_companion().unwrap_or_else(|error| {
+            log_android(&format!(
+                "PIF native patch companion rejected record: {error}"
+            ));
             Vec::new()
         }),
         [2] => load_certs_for_companion().unwrap_or_else(|error| {
@@ -1978,6 +2130,16 @@ fn load_date_for_companion() -> Result<Vec<u8>, String> {
         return Err("date profile file is not canonical JSON".to_string());
     }
     Ok(canonical)
+}
+
+fn load_native_patch_for_companion() -> Result<Vec<u8>, String> {
+    let contents = fs::read(NATIVE_PATCH_PATH)
+        .map_err(|error| format!("failed to read native patch record: {error}"))?;
+    if contents.len() > MAX_PROFILE_BYTES {
+        return Err("native patch record exceeds the 4 KiB limit".to_string());
+    }
+    NativePatch::parse(&contents)?;
+    Ok(contents)
 }
 
 fn load_certs_for_companion() -> Result<Vec<u8>, String> {

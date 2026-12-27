@@ -1802,6 +1802,7 @@ const PRODUCT_ATTEST_PROPS: [&str; 5] = [
 ];
 
 const PROPS_BASELINE: &str = "/data/adb/ommega/conf/props.baseline";
+const NATIVE_PATCH_TRUTH: &str = "/data/misc/keystore/ommega/data/native_patch.props";
 const PROPS_STAGE_MARKER: &str = "/data/adb/ommega/run/props.applied";
 
 fn props_stage_ready() -> bool {
@@ -2054,8 +2055,47 @@ fn normalize_extra_props() {
     }
 }
 
+fn write_native_patch_truth() {
+    let truth = patch_policy::truth_levels();
+    let (Some(os), Some(vendor), Some(boot)) = (truth.os, truth.vendor, truth.boot) else {
+        log("native patch truth unavailable; keeping previous record");
+        return;
+    };
+    let mut text = format!("os={os}\nvendor={vendor}\nboot={boot}\n");
+    for (name, key) in [
+        ("ro.bootimage.build.date", "date"),
+        ("ro.bootimage.build.date.utc", "utc"),
+    ] {
+        let value = resetprop::read_string_property(name).unwrap_or_default();
+        if !value.is_empty() {
+            text.push_str(&format!("{key}={value}\n"));
+        }
+    }
+    if let Some(parent) = Path::new(NATIVE_PATCH_TRUTH).parent() {
+        if let Err(error) = fs::create_dir_all(parent) {
+            log(&format!("native patch truth: cannot create dir: {error}"));
+            return;
+        }
+    }
+    if let Err(error) = fs::write(NATIVE_PATCH_TRUTH, text.as_bytes()) {
+        log(&format!("native patch truth: write failed: {error}"));
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(NATIVE_PATCH_TRUTH, fs::Permissions::from_mode(0o644));
+    match std::process::Command::new("/system/bin/chcon")
+        .args(["u:object_r:keystore_data_file:s0", NATIVE_PATCH_TRUTH])
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => log(&format!("native patch truth: chcon exited with {status}")),
+        Err(error) => log(&format!("native patch truth: chcon failed: {error}")),
+    }
+}
+
 /// service 阶段一次性应用补丁与伪装参数属性。
 pub fn apply_boot_props_once() -> anyhow::Result<()> {
+    write_native_patch_truth();
     if let Some(parent) = Path::new(PROPS_STAGE_MARKER).parent() {
         fs::create_dir_all(parent)?;
     }
