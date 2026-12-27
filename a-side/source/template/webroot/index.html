@@ -4629,16 +4629,26 @@ function syncedProps(){
   var keys = Object.keys(kv);
   return keys.length ? {values:kv, keys:keys} : null;
 }
+function normalizePatchDateInput(text){
+  var value = String(text || "").trim();
+  if (/^\d{8}$/.test(value)) return value.slice(0, 4) + "-" + value.slice(4, 6) + "-" + value.slice(6);
+  return value;
+}
 function manualProps(){
   var hash = document.getElementById("boot-hash").value.trim().toLowerCase();
-  var boot = document.getElementById("patch-boot").value.trim();
-  var sys = document.getElementById("patch-system").value.trim();
-  var vendor = document.getElementById("patch-vendor").value.trim();
+  var boot = normalizePatchDateInput(document.getElementById("patch-boot").value);
+  var sys = normalizePatchDateInput(document.getElementById("patch-system").value);
+  var vendor = normalizePatchDateInput(document.getElementById("patch-vendor").value);
   if (hash && !/^[0-9a-f]{64}$/.test(hash)) throw new Error(t("toast.hashBad"));
   var bad = [[boot, t("patch.boot")], [sys, t("patch.system")], [vendor, t("patch.vendor")]].filter(function(p){
     return p[0] && (!/^\d{4}-\d{2}-\d{2}$/.test(p[0]) || epochToPatchDate(patchDateToEpoch(p[0])) !== p[0]);
   });
   if (bad.length) throw new Error(t("toast.patchBad", {field: bad[0][1]}));
+  [boot, sys, vendor].forEach(function(value, index){
+    if (!value) return;
+    var input = document.getElementById(["patch-boot", "patch-system", "patch-vendor"][index]);
+    input.value = value;
+  });
   var kv = {}, keys = [];
   patchInputs().forEach(function(pair){
     var e = document.getElementById(pair[0]);
