@@ -30,9 +30,9 @@ const REMOTE_PAYLOAD_STATE_PATH: &str = "/data/adb/ommega/conf/injector.payload"
 /// next to the daemon's own state because that directory is the one the daemon can read
 /// for sure; the launcher runs as root, so writing there is fine.
 const DAEMON_PEER_STATE_PATH: &str = "/data/misc/keystore/ommega/rpc.peers";
-// 30s so an injection racing keystore2/keymint (re)start after boot has time
-// for keymint to (re)bind rpc.sock instead of timing out after 10s.
-const READY_TIMEOUT: Duration = Duration::from_secs(30);
+// 预注入等待 RPC 就绪的上限。目标进程里的 payload 自己还会按需连接/重试；
+// 这里只是给刚起的 inproc RPC 一个短暂窗口，绝不能把守护主循环卡住几十秒。
+const READY_TIMEOUT: Duration = Duration::from_secs(3);
 const READY_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 #[repr(C)]
@@ -178,6 +178,17 @@ fn wait_for_rpc_socket(pid: Pid) -> Result<()> {
         if std::fs::metadata(rpc::SOCKET).is_ok() || crate::ipc::abstract_rpc_reachable() {
             return Ok(());
         }
+        // 注入器进程的域（hide_self 之后可能是 root/ksu 或其它）若被 SELinux 拒绝
+        // connectto，等多久都不会变。目标进程里的 payload 用自己的域连接，可能反而
+        // 放行；这里立即放行注入，别每个可选目标干等满超时。
+        if crate::ipc::abstract_rpc_denied() {
+            debug!(
+                "abstract ommega RPC endpoint denied by policy from the injector; \
+                 proceeding without waiting for pid {}",
+                pid
+            );
+            return Ok(());
+        }
         match std::fs::metadata(rpc::SOCKET) {
             Err(err) if !warned => {
                 // Log the real reason (EACCES vs ENOENT etc.) so an Android-17
@@ -194,11 +205,16 @@ fn wait_for_rpc_socket(pid: Pid) -> Result<()> {
         thread::sleep(READY_RETRY_DELAY);
     }
 
-    bail!(
-        "ommega RPC endpoint did not become reachable in time (file={}, abstract={})",
+    // 等不到也不拦注入：目标里的 payload 自己会处理连接失败，可选目标失败只该
+    // 在它自己的日志里体现，不能把整轮注入（和守护主循环）拖住。
+    warn!(
+        "ommega RPC endpoint not reachable after {}s (file={}, abstract={}); injecting pid {} anyway",
+        READY_TIMEOUT.as_secs(),
         rpc::SOCKET,
-        crate::ipc::abstract_rpc_reachable()
+        crate::ipc::abstract_rpc_reachable(),
+        pid
     );
+    Ok(())
 }
 
 pub fn inject_library(pid: Pid) -> Result<()> {

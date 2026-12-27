@@ -663,15 +663,11 @@ run_soter_selftest() {
 
 # SOTER 宿主是 bind-only 的服务：没人要就不起来，所以开关开着时得替客户端先喊一声。
 # 拉不起来只记一行、不死循环重试（启动失败通常是系统那边的问题，本模块管不了）。
+# 不在这里同步等宿主 pid：最多等 10 秒会把整个主循环（含 boot_done 检查）卡住；
+# 下一拍看到进程起来后自然会注入。
 start_soter_service() {
   log "[injector-daemon] soter_inject on; starting $SOTER_PKG"
-  am start-service -a "$SOTER_ACTION" >/dev/null 2>&1
-  i=0
-  while [ -z "$(soter_pid)" ] && [ "$i" -lt 20 ]; do
-    sleep 0.5
-    i=$((i + 1))
-  done
-  [ -n "$(soter_pid)" ] || log "[injector-daemon] $SOTER_PKG did not come up"
+  timeout 5 am start-service -a "$SOTER_ACTION" >/dev/null 2>&1
 }
 
 is_injected() {
@@ -760,21 +756,22 @@ sync_foreground() {
   if [ -z "${TOP_ACTIVITY_PROBED:-}" ]; then
     TOP_ACTIVITY_PROBED=1
     TOP_ACTIVITY_OK=0
-    cmd activity get-top-activity 2>/dev/null | grep -q '^ACTIVITY ' && TOP_ACTIVITY_OK=1
+    timeout 2 cmd activity get-top-activity 2>/dev/null | grep -q '^ACTIVITY ' && TOP_ACTIVITY_OK=1
   fi
   if [ "${TOP_ACTIVITY_OK:-0}" = 1 ]; then
-    pkg=$(cmd activity get-top-activity 2>/dev/null \
+    pkg=$(timeout 2 cmd activity get-top-activity 2>/dev/null \
       | sed -n 's/^ACTIVITY \([a-zA-Z0-9_][a-zA-Z0-9_.]*\)\/.*/\1/p' | head -n1)
   fi
   # 两条 dumpsys 路留着当退路：不同 ROM 用的字段不一样（实测 nubia 是 mCurrentFocus /
   # topResumedActivity，老的是 mResumedActivity）。取包名的 sed 是贪心的 —— 一行里可能有
   # Window{hash u0 pkg/cls} 这种，要的是最后一个 `pkg/` 前的包名。
+  # 每条命令加 timeout：开机/卡顿时 dumpsys 可能长时间不返回，不能拖住主循环。
   if [ -z "$pkg" ]; then
-    pkg=$(dumpsys window displays 2>/dev/null | grep -m1 mCurrentFocus \
+    pkg=$(timeout 2 dumpsys window displays 2>/dev/null | grep -m1 mCurrentFocus \
       | sed -n 's/.* \([a-zA-Z0-9_][a-zA-Z0-9_.]*\)\/[^ }]*.*/\1/p')
   fi
   if [ -z "$pkg" ]; then
-    pkg=$(dumpsys activity activities 2>/dev/null \
+    pkg=$(timeout 2 dumpsys activity activities 2>/dev/null \
       | grep -m1 -E "topResumedActivity|mResumedActivity" \
       | sed -n 's/.* \([a-zA-Z0-9_][a-zA-Z0-9_.]*\)\/[^ }]*.*/\1/p')
   fi
@@ -978,7 +975,9 @@ ensure_keymint_daemon() {
 sync_soter_host_state() {
   local pkg path want prev
   pkg=com.tencent.soter.soterserver
-  path=$(pm path "$pkg" 2>/dev/null | head -n 1 | sed 's/^package://')
+  # 开机早期 `pm path` 可能等 PackageManager 就绪而阻塞；它本来就允许首拍拿不到
+  # （文件为空时主循环会继续重试），所以最多等 3 秒。
+  path=$(timeout 3 pm path "$pkg" 2>/dev/null | head -n 1 | sed 's/^package://')
   [ -n "$path" ] || return 0
   [ -r "$path" ] || return 0
   # 逐个厂商前缀对一遍（不用 -E/-o：不同 ROM 的 toybox/busybox grep 支持面不一样，
@@ -1007,6 +1006,11 @@ trap 'release_lock' EXIT INT TERM HUP
 # getprop 没问题）落成文件，包那侧只 stat。post-fs-data 每次开机先删掉。
 BOOT_DONE_OUT=/data/misc/keystore/ommega/boot_done
 boot_done_written=0
+# 开机完成标记是否已落盘（本次开机）。主循环拿到它之前不要跑会被开机阶段
+# 阻塞的命令（dumpsys / am / soter-hidl 注入等）。
+boot_done_ready() {
+  [ "$boot_done_written" = "1" ] || [ -e "$BOOT_DONE_OUT" ]
+}
 # StrongBox HAL 收敛：首拍必跑，之后平时每 150 秒一次；卡在等解锁时每拍
 # 只看一次 getprop，解锁瞬间就收敛（见主循环开头）。
 shbal_tick=0
@@ -1018,6 +1022,17 @@ while true; do
   # Config and target list live in the single data location
   # (/data/misc/keystore/ommega/); the webroot UI writes them through the
   # ommegadata symlink, so no copy/sync is needed here.
+
+  # 「开机已完成」标记放在循环最前面：inproc/独立 HAL 的 KeyMint 靠它重放
+  # earlyBootEnded，晚写会停在 in_early_boot，重启后首次检测撞 EARLY_BOOT_ONLY。
+  # 后面的步骤即使被外部命令卡住，也不该拖迟这一拍。
+  if [ "$boot_done_written" != "1" ]; then
+    if [ -e "$BOOT_DONE_OUT" ]; then
+      boot_done_written=1
+    elif [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
+      : > "$BOOT_DONE_OUT" 2>/dev/null && boot_done_written=1
+    fi
+  fi
 
   # StrongBox HAL 隔离放在整个循环的第一件事：以前排在靠后，前面任何一条
   # continue（prepare_injector 失败、重新注入等等）都会把它跳过，表现就是
@@ -1062,10 +1077,6 @@ while true; do
   # 再确保 keymint 守护在（它挂了的话，下面所有注入都白做）。
   ensure_keymint_daemon
 
-  if [ "$boot_done_written" != "1" ] && [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
-    : > "$BOOT_DONE_OUT" 2>/dev/null && boot_done_written=1
-  fi
-
   LOG_ON=0
   debug_logging_enabled && LOG_ON=1
 
@@ -1089,7 +1100,9 @@ while true; do
 
   sync_log_flag
   sync_uid_packages
-  if [ $((tick % FOREGROUND_EVERY)) -eq 0 ]; then
+  # 前台应用只是 SOTER 调用者归属的最后兜底。开机阶段 dumpsys 可能卡住很久，
+  # 等开机完成标记落盘后再采，且 sync_foreground 内部每条外部命令都有超时。
+  if [ $((tick % FOREGROUND_EVERY)) -eq 0 ] && boot_done_ready; then
     sync_foreground
   fi
   tick=$((tick + 1))
@@ -1128,7 +1141,8 @@ while true; do
     run_soter_selftest
   fi
 
-  if [ "$sog_once" = "0" ]; then
+  # 本地 SOTER 自检不挡开机主链路；开机完成后再跑（带 timeout，最多 3 秒）。
+  if [ "$sog_once" = "0" ] && boot_done_ready; then
     run_soter_selftest
   fi
 
@@ -1150,8 +1164,8 @@ while true; do
   fi
 
   # 宿主是 bind-only：没人喊就没人起。开着接管但宿主不在的，替客户端喊一声；
-  # 30 秒节流，拉起失败下一轮继续，不能只在开机试一次。
-  if [ "$soter_on" = "1" ] && [ -z "$(soter_pid)" ]; then
+  # 30 秒节流，拉起失败下一轮继续，不能只在开机试一次。开机完成后再喊。
+  if [ "$soter_on" = "1" ] && [ -z "$(soter_pid)" ] && boot_done_ready; then
     now_start=$(date +%s 2>/dev/null || echo 0)
     if [ "$now_start" -gt 0 ] && [ $((now_start - last_soter_start_at)) -ge 30 ]; then
       last_soter_start_at=$now_start
@@ -1159,11 +1173,17 @@ while true; do
     fi
   fi
 
-  if [ "$soter_on" = "1" ]; then
+  # SOTER 的 HIDL 客户端（cryptoeng 这类）注入要查 RPC 就绪，keystore2 还没注上时
+  # 会死等满 30 秒/目标（实测把首拍卡了一分多钟）。等开机完成且 keystore2 已注入
+  # 后再做；运行期仍然每 60 秒点一次，injector 自身是幂等的。
+  if [ "$soter_on" = "1" ] && boot_done_ready; then
     now_hidl=$(date +%s 2>/dev/null || echo 0)
     if [ "$now_hidl" -gt 0 ] && [ $((now_hidl - last_soter_hidl_at)) -ge 60 ]; then
-      last_soter_hidl_at=$now_hidl
-      OMMEGA_INJECT_TARGETS=soter-hidl "$TARGET_INJECTOR" >/dev/null 2>&1
+      hidl_ks_pid=$(get_keystore_pid)
+      if [ -n "$hidl_ks_pid" ] && is_injected "$hidl_ks_pid"; then
+        last_soter_hidl_at=$now_hidl
+        OMMEGA_INJECT_TARGETS=soter-hidl "$TARGET_INJECTOR" >/dev/null 2>&1
+      fi
     fi
   fi
 
