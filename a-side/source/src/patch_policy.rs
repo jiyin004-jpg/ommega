@@ -16,7 +16,7 @@
 //!
 //! 结果写进 `patch.state`（三行 + `source`），远程上报、本地出证消费这一份。
 //! 系统属性不走这一份：只在 PIF 未启用、且 `props.conf` 写了对应补丁项时
-//! 才用 resetprop 同步，由 `prop_override_levels` 单独算。
+//! 才用 resetprop 同步；清空或开启 PIF 时恢复为设备真值。
 
 use std::fs;
 
@@ -316,16 +316,12 @@ pub fn pif_ui_enabled() -> bool {
             .is_some_and(|loaded| loaded.enabled())
 }
 
-/// 需要 resetprop 的补丁属性：PIF 开着时不做；PIF 没开时只取 `props.conf`
-/// 里明确写了的项，没写的项不下发。
-pub fn prop_override_levels() -> Option<PatchLevels> {
-    resolve_prop_overrides(pif_ui_enabled(), &flat_conf::props_text())
+/// `props.conf` 里明确写出的补丁覆盖项，缺项保持 None。
+pub fn authored_levels() -> PatchLevels {
+    authored_levels_from_props(&flat_conf::props_text())
 }
 
-fn resolve_prop_overrides(pif_enabled: bool, props: &str) -> Option<PatchLevels> {
-    if pif_enabled {
-        return None;
-    }
+fn authored_levels_from_props(props: &str) -> PatchLevels {
     let os = flat_conf::value(props, OS_PROP)
         .and_then(|value| clean(&value))
         .and_then(|value| normalize_os(&value));
@@ -337,10 +333,26 @@ fn resolve_prop_overrides(pif_enabled: bool, props: &str) -> Option<PatchLevels>
         .find_map(|key| flat_conf::value(props, key))
         .and_then(|value| clean(&value))
         .and_then(|value| normalize_day(&value));
-    if os.is_none() && vendor.is_none() && boot.is_none() {
-        return None;
+    PatchLevels { os, vendor, boot }
+}
+
+/// 设备真值（ROM 属性/AVB），用于清空伪装参数或开启 PIF 后的属性恢复。
+pub fn truth_levels() -> PatchLevels {
+    let os = vbmeta::build_prop_value(OS_PROP)
+        .or_else(|| property(OS_PROP))
+        .and_then(|value| normalize_os(&value));
+    let vendor = vbmeta::build_prop_value(VENDOR_PROP)
+        .or_else(|| property(VENDOR_PROP))
+        .and_then(|value| normalize_day(&value));
+    let boot = vbmeta::boot_image_patchlevel_date()
+        .ok()
+        .or_else(|| vbmeta::build_prop_value(VENDOR_PROP).filter(|value| clean(value).is_some()))
+        .or_else(vbmeta::bootimage_date_patchlevel);
+    PatchLevels {
+        os,
+        vendor,
+        boot: boot.and_then(|value| normalize_day(&value)),
     }
-    Some(PatchLevels { os, vendor, boot })
 }
 /// 把最终值落进 `patch.state`。三行 + 来源，消费方只读这里。
 pub fn write_state(levels: &PatchLevels, source: PatchSource) -> std::io::Result<bool> {
@@ -514,14 +526,16 @@ mod tests {
     }
 
     #[test]
-    fn prop_overrides_only_follow_props_conf_when_pif_is_off() {
+    fn authored_levels_keep_only_explicit_props_conf_items() {
         let props = "ro.build.version.security_patch: 2026-07-15\nro.vendor.build.security_patch: 2026-06-20\n";
-        let levels = resolve_prop_overrides(false, props).unwrap();
+        let levels = authored_levels_from_props(props);
         assert_eq!(levels.os.as_deref(), Some("2026-07-01"));
         assert_eq!(levels.vendor.as_deref(), Some("2026-06-01"));
         assert_eq!(levels.boot, None);
-        assert!(resolve_prop_overrides(true, props).is_none());
-        assert!(resolve_prop_overrides(false, "").is_none());
+        let empty = authored_levels_from_props("");
+        assert_eq!(empty.os, None);
+        assert_eq!(empty.vendor, None);
+        assert_eq!(empty.boot, None);
     }
 
     #[test]

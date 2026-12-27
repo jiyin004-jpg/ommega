@@ -861,11 +861,7 @@ fn watch_props_conf() -> bool {
     // `None` = 还没取过基线。
     static LAST: Mutex<Option<Baseline>> = Mutex::new(None);
 
-    // 每拍对齐 props.conf 的补丁覆盖项（幂等 + 一分钟节流）。PIF 开着时
-    // `prop_override_levels` 返回 None，不碰系统属性。
-    if let Some(levels) = patch_policy::prop_override_levels() {
-        apply_patch_props(&levels);
-    }
+    sync_patch_props();
 
     const PIF_PROFILE: &str = crate::consts::PIF_PROFILE;
     const PIF_DATE_PROFILE: &str = crate::consts::PIF_DATE_PROFILE;
@@ -1860,9 +1856,49 @@ fn refresh_patch_levels() {
         Ok(false) => {}
         Err(error) => log(&format!("patch levels: cannot write state: {error}")),
     }
-    if let Some(prop_levels) = patch_policy::prop_override_levels() {
-        apply_patch_props(&prop_levels);
+    sync_patch_props();
+}
+
+/// 补丁属性同步：PIF 开着时不写 PIF 日期；伪装参数里写了的项下发，
+/// 以前下发过但现在已经清空（或开启了 PIF）的项恢复为设备真值。
+fn sync_patch_props() {
+    use std::sync::Mutex;
+    static APPLIED: Mutex<patch_policy::PatchLevels> = Mutex::new(patch_policy::PatchLevels {
+        os: None,
+        vendor: None,
+        boot: None,
+    });
+    let authored = if patch_policy::pif_ui_enabled() {
+        patch_policy::PatchLevels::default()
+    } else {
+        patch_policy::authored_levels()
+    };
+    let truth = patch_policy::truth_levels();
+    let mut applied = match APPLIED.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let restore = |previous: &Option<String>, truth: &Option<String>| -> Option<String> {
+        previous.as_ref().and_then(|_| truth.clone())
+    };
+    let target = patch_policy::PatchLevels {
+        os: authored
+            .os
+            .clone()
+            .or_else(|| restore(&applied.os, &truth.os)),
+        vendor: authored
+            .vendor
+            .clone()
+            .or_else(|| restore(&applied.vendor, &truth.vendor)),
+        boot: authored
+            .boot
+            .clone()
+            .or_else(|| restore(&applied.boot, &truth.boot)),
+    };
+    if target.os.is_some() || target.vendor.is_some() || target.boot.is_some() {
+        apply_patch_props(&target);
     }
+    *applied = authored;
 }
 
 /// 把解析结果写进属性。boot 的多个变体连同编译日期一起写，检测器读哪个都一致。

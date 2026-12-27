@@ -68,19 +68,24 @@ pub fn start() {
         if let Err(error) = refresh_and_apply() {
             log::warn!("initial PIF state load failed: {error:#}");
         }
-        match kmr_common::runtime::file_watch::spawn_path_watcher_including_removal(
-            "pif-state-watch",
-            std::path::PathBuf::from(PROFILE_PATH),
-            |_trigger| {
-                if let Err(error) = refresh_and_apply() {
-                    log::warn!("PIF state refresh after file change failed: {error:#}");
-                }
-            },
-        ) {
-            Ok(()) => {}
-            // The profile does not exist until the panel enables PIF.  The
-            // periodic refresher below still catches its first appearance.
-            Err(error) => log::debug!("PIF state watcher not installed: {error:#}"),
+        for (name, path) in [
+            ("pif-state-watch", PROFILE_PATH),
+            ("patch-state-watch", crate::consts::PATCH_STATE),
+        ] {
+            match kmr_common::runtime::file_watch::spawn_path_watcher_including_removal(
+                name,
+                std::path::PathBuf::from(path),
+                |_trigger| {
+                    if let Err(error) = refresh_and_apply() {
+                        log::warn!("PIF state refresh after file change failed: {error:#}");
+                    }
+                },
+            ) {
+                Ok(()) => {}
+                // The profile does not exist until the panel enables PIF.  The
+                // periodic refresher below still catches its first appearance.
+                Err(error) => log::debug!("{name} not installed: {error:#}"),
+            }
         }
         if let Err(error) = std::thread::Builder::new()
             .name("pif-state-cache".to_string())
