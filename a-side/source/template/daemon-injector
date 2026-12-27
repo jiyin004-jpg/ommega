@@ -1007,6 +1007,24 @@ trap 'release_lock' EXIT INT TERM HUP
 # getprop 没问题）落成文件，包那侧只 stat。post-fs-data 每次开机先删掉。
 BOOT_DONE_OUT=/data/misc/keystore/ommega/boot_done
 boot_done_written=0
+# 标记不能只靠主循环去写：主循环某一拍在开机阶段可能被 `am`/`dumpsys` 这类调用
+# 卡住几十秒（实测 boot_completed 已置 1 后过了一分钟才轮到下一拍写标记），
+# 这期间 inproc KeyMint 一直停在 early boot，重启后第一次进检测器就会撞上
+# EARLY_BOOT_ONLY 检查。单独起一个只轮询这一个属性的子 shell，看到 1 立刻落盘。
+write_boot_done_when_ready() {
+  local i=0
+  while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ]; do
+    i=$((i + 1))
+    [ "$i" -ge 3600 ] && return 0
+    sleep 1
+  done
+  : > "$BOOT_DONE_OUT" 2>/dev/null
+}
+if [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
+  : > "$BOOT_DONE_OUT" 2>/dev/null && boot_done_written=1
+else
+  ( write_boot_done_when_ready ) &
+fi
 # StrongBox HAL 收敛：首拍必跑，之后平时每 150 秒一次；卡在等解锁时每拍
 # 只看一次 getprop，解锁瞬间就收敛（见主循环开头）。
 shbal_tick=0
