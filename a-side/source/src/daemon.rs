@@ -2058,20 +2058,41 @@ fn normalize_vbmeta_public_key() {
 /// vbmeta 摘要（链上的 `verifiedBootHash`）对齐到 bootloader 的真值。
 /// 属性被改过后回不去，`/proc/bootconfig` 只读，拿它当准。
 fn normalize_vbmeta_digest() {
-    // 伪装优先：写了就用写的（并保证属性也真是它），没写才用 bootloader 的真值。
-    let truth = props_conf_value("ro.boot.vbmeta.digest")
-        .or_else(crate::plat::vbmeta::bootloader_vbmeta_digest);
-    let Some(truth) = truth else {
-        return;
-    };
-    let current = resetprop::read_string_property("ro.boot.vbmeta.digest").unwrap_or_default();
-    if current.eq_ignore_ascii_case(&truth) {
-        return;
+    const PROP: &str = "ro.boot.vbmeta.digest";
+    let mut baseline = load_props_baseline();
+    let mut baseline_changed = false;
+    let current = resetprop::read_string_property(PROP).unwrap_or_default();
+    if let Some(value) = props_conf_value(PROP) {
+        if !current.eq_ignore_ascii_case(&value) {
+            if !baseline.iter().any(|(key, _)| key == PROP) {
+                baseline.push((PROP.to_string(), current.clone()));
+                baseline_changed = true;
+            }
+            set_prop(PROP, &value);
+            log(&format!(
+                "vbmeta digest: property was {current}, set to {value}"
+            ));
+        }
+    } else {
+        let truth = if let Some(index) = baseline.iter().position(|(key, _)| key == PROP) {
+            let (_, saved) = baseline.remove(index);
+            baseline_changed = true;
+            (!saved.is_empty()).then_some(saved)
+        } else {
+            crate::plat::vbmeta::bootloader_vbmeta_digest()
+        };
+        if let Some(truth) = truth {
+            if !current.eq_ignore_ascii_case(&truth) {
+                set_prop(PROP, &truth);
+                log(&format!(
+                    "vbmeta digest: property was {current}, restored to {truth}"
+                ));
+            }
+        }
     }
-    set_prop("ro.boot.vbmeta.digest", &truth);
-    log(&format!(
-        "vbmeta digest: property was {current}, set to {truth}"
-    ));
+    if baseline_changed {
+        save_props_baseline(&baseline);
+    }
 }
 
 fn props_conf_value(key: &str) -> Option<String> {
