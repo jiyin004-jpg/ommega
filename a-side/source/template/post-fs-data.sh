@@ -20,7 +20,7 @@ DB_DIR=$STATE_DIR/db
 # 上一次开机落的「boot 已完成」标记：keymint/payload 靠它的存在判断 early boot
 # 已经结束（静态链接读不到属性，见 daemon-injector 里那段注释）。每次开机先清，
 # 由 daemon-injector 看到 sys.boot_completed=1 后再写。
-rm -f "$TARGET_DIR/boot_done" 2>/dev/null
+rm -f "$TARGET_DIR/boot_done" "$RUN_DIR/props.applied" 2>/dev/null
 [ -f "$MODDIR/layout.sh" ] && . "$MODDIR/layout.sh" 2>/dev/null
 
 # keystore 域要读 /data/misc/keystore/ommega，规则得在 keystore2 起来之前就在内核里。
@@ -356,63 +356,7 @@ fi
 # vendor_patchlevel / boot_patchlevel 五个键（见 config.rs 的 RawTrustConfig），
 # 早先这里还按 "vb_key" / "vb_hash" 取值，那两个键不存在，一直是空转——删掉。
 # 补丁那几档更不在这里写：优先级只在 patch_policy 里定义一次，落 patch.state。
-# ---- 面板里设的属性覆盖 ----
-# 单独存一份（$CONF_DIR/props.conf），**不写进这个脚本**：模块一升级，这个脚本
-# 就被新版本整个替掉，写在里面的设置会跟着没（以前就是这么丢的）。
-#
-# 放在最后应用：它是用户在面板上明确点的，优先级高于上面那套默认值和 config.toml
-# 里的开机期声明。一行一项 `键: 值`；值可以带引号，不带空格；**空值 = 不覆盖**
-# （那一项就由模块自己的默认值决定）。
-PROP_OVERRIDES=$CONF_DIR/props.conf
-# 补丁项的 resetprop 只在 PIF 未启用时做；PIF 开着时补丁走进程 hook。
-_pif_ui_on=0
-if [ -f "$TARGET_DIR/data/pif_date.json" ]; then
-  _pif_ui_on=1
-elif [ -f "$TARGET_DIR/data/pif_fingerprint.json" ]; then
-  if ! grep -q '"spoof_build":false' "$TARGET_DIR/data/pif_fingerprint.json" 2>/dev/null || ! grep -q '"spoof_props":false' "$TARGET_DIR/data/pif_fingerprint.json" 2>/dev/null; then
-    _pif_ui_on=1
-  fi
-fi
-if [ -r "$PROP_OVERRIDES" ]; then
-  while IFS= read -r line || [ -n "$line" ]; do
-    case "$line" in ''|'#'*) continue ;; esac
-    p_key=${line%%:*}
-    p_val=${line#*:}
-    p_key=$(printf '%s' "$p_key" | tr -d ' \t\r')
-    p_val=$(printf '%s' "$p_val" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
-    # 值两边手写的引号去掉（面板不写引号，但手改文件可能会带）
-    case "$p_val" in
-      \"*\") p_val=${p_val#\"}; p_val=${p_val%\"} ;;
-    esac
-    case "$p_key" in
-      ro.build.version.security_patch|ro.vendor.build.security_patch|ro.boot.build.security_patch|ro.boot.image.build.security_patch|ro.vendor.boot_security_patch|ro.bootimage.build.date.utc|ro.bootimage.build.date)
-        if [ "$_pif_ui_on" = 1 ]; then
-          log_line "ommega: skip patch key $p_key from props.conf (PIF active)"
-          continue
-        fi ;;
-      # digest 只喂给 keymint 填证书，boot 补丁只进 HAL info，两者都不参与 FBE 解密，
-      # 可以早写；其余 ro.boot.*（启动状态三连）本脚本前面已经设过。
-      # ro.boot.image.build.security_patch 是 AProbe A13 拿来当期望值的那条，面板现在
-      # 会直接把 boot 补丁日期写到这里（不再是只写 bootimage 编译时间），所以得放行。
-      ro.boot.vbmeta.digest|ro.boot.vbmeta.public_key_digest|ro.boot.build.security_patch|ro.boot.image.build.security_patch) : ;;
-      ro.boot.*) log_line "ommega: skip $p_key from props.conf (only the boot patch keys are allowed)"; continue ;;
-      ro.*|persist.*|sys.*) : ;;
-      *) continue ;;
-    esac
-    [ -n "$p_val" ] || continue
-    # 用户在这里显式写的项一律强写：像 ro.boot.build.security_patch 这类属性，
-    # 这台机器的 bootconfig 里压根没有，走「属性存在才写」那套会被直接跳过，
-    # 面板上写了等于没写。
-    # persist.* 必须带 -p：不带只改内存，/data/property 里的镜像不同步，
-    # 两边一对就是检测器眼里的 persistent_suspicious。
-    case "$p_key" in
-      persist.*) resetprop -p "$p_key" "$p_val" ;;
-      *) resetprop "$p_key" "$p_val" ;;
-    esac
-    log_line "ommega: override $p_key=$p_val (boot stage)"
-  done < "$PROP_OVERRIDES"
-fi
-unset _pif_ui_on
+# 面板伪装参数（props.conf）的 resetprop 统一在 service 阶段由 `--apply-props` 应用一次。
 
 # ---- 能力声明隐藏（flat config 键 hide_strongbox / hide_device_ids）----
 # 完全自己挂：不往模块 system/ 里放 XML，也不依赖任何 metamodule。

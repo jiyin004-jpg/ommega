@@ -309,6 +309,12 @@ else
   daemons_alive && update_status "Ommega ✅ 运行中"
 fi
 
+# 伪装参数/补丁属性在 service 阶段统一应用一次（post-fs 不处理）。
+service_km=$(find_module_bin 2>/dev/null)
+if [ -n "$service_km" ] && [ ! -f "$RUN_DIR/props.applied" ]; then
+  "$service_km" --apply-props >/dev/null 2>&1 || true
+fi
+
 # 属性伪装全部在 post-fs-data 一次性做完（含 ro.boot 启动状态三连）。
 # 曾经把三连挪到这里延迟到 keymint 之后，是因为怀疑它会弄死 FBE 解密；
 # 后来查了 AOSP 的 metadata 加密和 keystore2 两条链，以及我们自己的注入过滤

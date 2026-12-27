@@ -1796,6 +1796,18 @@ const PRODUCT_ATTEST_PROPS: [&str; 5] = [
 ];
 
 const PROPS_BASELINE: &str = "/data/adb/ommega/conf/props.baseline";
+const PROPS_STAGE_MARKER: &str = "/data/adb/ommega/run/props.applied";
+
+fn props_stage_ready() -> bool {
+    Path::new(PROPS_STAGE_MARKER).is_file()
+}
+
+fn authored_prop(key: &str) -> Option<String> {
+    if patch_policy::pif_ui_enabled() {
+        return None;
+    }
+    props_conf_value(key)
+}
 
 fn load_props_baseline() -> Vec<(String, String)> {
     fs::read_to_string(PROPS_BASELINE)
@@ -1826,8 +1838,15 @@ fn save_props_baseline(entries: &[(String, String)]) {
 /// 身份属性：props.conf 写了就实时下发，清掉后优先恢复首次覆盖前记下的原值，
 /// 没有记录时再回 build.prop / bootloader 真值。
 fn normalize_identity_props() {
+    if !props_stage_ready() {
+        return;
+    }
     let props = fs::read_to_string(PROPS_CONF).unwrap_or_default();
+    let pif_on = patch_policy::pif_ui_enabled();
     let authored = |key: &str| {
+        if pif_on {
+            return None;
+        }
         flat_conf::value(&props, key)
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
@@ -1928,6 +1947,20 @@ fn normalize_all() {
     normalize_identity_props();
 }
 
+/// service 阶段一次性应用补丁与伪装参数属性。
+pub fn apply_boot_props_once() -> anyhow::Result<()> {
+    if let Some(parent) = Path::new(PROPS_STAGE_MARKER).parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(PROPS_STAGE_MARKER, b"1\n")?;
+    crate::zygisk::sync_flag_property();
+    refresh_patch_levels();
+    normalize_vbmeta_digest();
+    normalize_vbmeta_public_key();
+    normalize_identity_props();
+    Ok(())
+}
+
 /// 三处补丁：采集 → 解析 → 落 `patch.state`（出证/上报消费）。
 ///
 /// 系统属性另行处理：只在 PIF 没开、且 `props.conf` 写了补丁项时同步。
@@ -1951,6 +1984,9 @@ fn refresh_patch_levels() {
 /// 补丁属性同步：PIF 开着时不写 PIF 日期；伪装参数里写了的项下发，
 /// 以前下发过但现在已经清空（或开启了 PIF）的项恢复为设备真值。
 fn sync_patch_props(props_text: &str) {
+    if !props_stage_ready() {
+        return;
+    }
     use std::sync::Mutex;
     static APPLIED: Mutex<patch_policy::PatchLevels> = Mutex::new(patch_policy::PatchLevels {
         os: None,
@@ -2029,8 +2065,11 @@ fn apply_patch_props(levels: &patch_policy::PatchLevels) {
 /// digest（那就是 verifiedBootHash），不给公钥摘要 —— 原生 HAL 自己读分区算。
 /// 不算这一份就只能发全零或者自己派生的假值，两个都是明显指纹。
 fn normalize_vbmeta_public_key() {
+    if !props_stage_ready() {
+        return;
+    }
     // 伪装优先：props.conf 里写了就用写的，没写才按 vbmeta 公钥算真值。
-    if let Some(value) = props_conf_value("ro.boot.vbmeta.public_key_digest") {
+    if let Some(value) = authored_prop("ro.boot.vbmeta.public_key_digest") {
         let current =
             resetprop::read_string_property("ro.boot.vbmeta.public_key_digest").unwrap_or_default();
         if !current.eq_ignore_ascii_case(&value) {
@@ -2058,11 +2097,14 @@ fn normalize_vbmeta_public_key() {
 /// vbmeta 摘要（链上的 `verifiedBootHash`）对齐到 bootloader 的真值。
 /// 属性被改过后回不去，`/proc/bootconfig` 只读，拿它当准。
 fn normalize_vbmeta_digest() {
+    if !props_stage_ready() {
+        return;
+    }
     const PROP: &str = "ro.boot.vbmeta.digest";
     let mut baseline = load_props_baseline();
     let mut baseline_changed = false;
     let current = resetprop::read_string_property(PROP).unwrap_or_default();
-    if let Some(value) = props_conf_value(PROP) {
+    if let Some(value) = authored_prop(PROP) {
         if !current.eq_ignore_ascii_case(&value) {
             if !baseline.iter().any(|(key, _)| key == PROP) {
                 baseline.push((PROP.to_string(), current.clone()));
@@ -2155,7 +2197,7 @@ fn sync_remote_identity() {
         return;
     }
     // 面板手写过身份就以面板为准。
-    if props_conf_value("ro.product.model").is_some() {
+    if authored_prop("ro.product.model").is_some() {
         lock_down_boot_state();
         return;
     }
@@ -2186,7 +2228,7 @@ fn sync_remote_identity() {
             continue;
         }
         if let Some(prop) = identity_prop(key) {
-            if props_conf_value(prop).is_some() {
+            if authored_prop(prop).is_some() {
                 continue;
             }
             // 写失败也照样记账：`ro.product.*` 未必写得进去，不记账就会每 10 秒

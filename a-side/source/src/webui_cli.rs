@@ -29,6 +29,9 @@ pub fn try_run() -> Option<i32> {
         "--webui-get-pif-date-state" => no_args(&mut args).and_then(|()| pif_date::state_json()),
         "--webui-apply-pif-date" => apply_pif_date(&mut args),
         "--webui-disable-pif-date" => no_args(&mut args).and_then(|()| pif_date::disable()),
+        "--apply-props" => require_root()
+            .and_then(|()| crate::daemon::apply_boot_props_once())
+            .map(|()| String::new()),
         "--webui-zygisk-state" => no_args(&mut args).and_then(|()| zygisk::state_json()),
         "--webui-set-zygisk-flag" => set_zygisk_flag(&mut args),
         "--webui-rkp-status" => no_args(&mut args).and_then(|()| local_rkp::status()),
