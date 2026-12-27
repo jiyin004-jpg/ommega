@@ -4577,6 +4577,8 @@ async function fetchDeviceBoot(){
   var b = hit.boot;
   document.getElementById("boot-hash").value = b.boot_hash || "";
   document.getElementById("patch-boot").value = patchDate(b.patch_boot);
+  document.getElementById("patch-system").value = patchDate(b.patch_system);
+  document.getElementById("patch-vendor").value = patchDate(b.patch_vendor);
   updatePatchDirty();
   var major = androidMajor(b.os_version);
   var name = (hit.machine_id || hit.device_id) + (major ? " (Android " + major + ")" : "") + (hit.version ? " · v" + hit.version : "");
@@ -4615,8 +4617,20 @@ async function writePropsKV(change){
 function syncedProps(){
   var pick = LAST_PICK || {}, b = pick.boot || {};
   var kv = {};
+  var keys = ["ro.boot.vbmeta.digest", "ro.build.version.security_patch", "ro.vendor.build.security_patch"]
+    .concat(BOOT_PATCH_PROPS, ["ro.bootimage.build.date.utc", "ro.bootimage.build.date"]);
   var hash = String(b.boot_hash || "").toLowerCase();
   if (/^[0-9a-f]{64}$/.test(hash)) kv["ro.boot.vbmeta.digest"] = hash;
+  var systemPatch = patchDate(b.patch_system);
+  if (systemPatch) kv["ro.build.version.security_patch"] = systemPatch;
+  var vendorPatch = patchDate(b.patch_vendor);
+  if (vendorPatch){
+    kv["ro.vendor.build.security_patch"] = vendorPatch;
+    if (ATTEST_PROPS.indexOf("ro.vendor.build.security_patch_for_attestation") >= 0){
+      keys.push("ro.vendor.build.security_patch_for_attestation");
+      kv["ro.vendor.build.security_patch_for_attestation"] = vendorPatch;
+    }
+  }
   var bootPatch = patchDate(b.patch_boot);
   if (bootPatch){
     var bootEpoch = patchDateToEpoch(bootPatch);
@@ -4626,7 +4640,6 @@ function syncedProps(){
       kv["ro.bootimage.build.date"] = epochToPatchDateText(bootEpoch);
     }
   }
-  var keys = Object.keys(kv);
   return keys.length ? {values:kv, keys:keys} : null;
 }
 function normalizePatchDateInput(text){
