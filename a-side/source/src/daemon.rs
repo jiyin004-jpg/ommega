@@ -861,11 +861,10 @@ fn watch_props_conf() -> bool {
     // `None` = 还没取过基线。
     static LAST: Mutex<Option<Baseline>> = Mutex::new(None);
 
-    sync_patch_props();
-
     const PIF_PROFILE: &str = crate::consts::PIF_PROFILE;
     const PIF_DATE_PROFILE: &str = crate::consts::PIF_DATE_PROFILE;
     let current = fs::read_to_string(PROPS_CONF).ok();
+    sync_patch_props(current.as_deref().unwrap_or(""));
     let mtime = fs::metadata(PROPS_CONF)
         .and_then(|meta| meta.modified())
         .ok();
@@ -1856,12 +1855,12 @@ fn refresh_patch_levels() {
         Ok(false) => {}
         Err(error) => log(&format!("patch levels: cannot write state: {error}")),
     }
-    sync_patch_props();
+    sync_patch_props(&flat_conf::props_text());
 }
 
 /// 补丁属性同步：PIF 开着时不写 PIF 日期；伪装参数里写了的项下发，
 /// 以前下发过但现在已经清空（或开启了 PIF）的项恢复为设备真值。
-fn sync_patch_props() {
+fn sync_patch_props(props_text: &str) {
     use std::sync::Mutex;
     static APPLIED: Mutex<patch_policy::PatchLevels> = Mutex::new(patch_policy::PatchLevels {
         os: None,
@@ -1871,7 +1870,7 @@ fn sync_patch_props() {
     let authored = if patch_policy::pif_ui_enabled() {
         patch_policy::PatchLevels::default()
     } else {
-        patch_policy::authored_levels()
+        patch_policy::authored_levels_from_props(props_text)
     };
     let truth = patch_policy::truth_levels();
     let mut applied = match APPLIED.lock() {

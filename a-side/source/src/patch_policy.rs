@@ -317,11 +317,7 @@ pub fn pif_ui_enabled() -> bool {
 }
 
 /// `props.conf` 里明确写出的补丁覆盖项，缺项保持 None。
-pub fn authored_levels() -> PatchLevels {
-    authored_levels_from_props(&flat_conf::props_text())
-}
-
-fn authored_levels_from_props(props: &str) -> PatchLevels {
+pub fn authored_levels_from_props(props: &str) -> PatchLevels {
     let os = flat_conf::value(props, OS_PROP)
         .and_then(|value| clean(&value))
         .and_then(|value| normalize_os(&value));
@@ -337,22 +333,30 @@ fn authored_levels_from_props(props: &str) -> PatchLevels {
 }
 
 /// 设备真值（ROM 属性/AVB），用于清空伪装参数或开启 PIF 后的属性恢复。
+/// 同一开机内不变，首次读取后缓存，避免每秒读 boot 分区。
 pub fn truth_levels() -> PatchLevels {
-    let os = vbmeta::build_prop_value(OS_PROP)
-        .or_else(|| property(OS_PROP))
-        .and_then(|value| normalize_os(&value));
-    let vendor = vbmeta::build_prop_value(VENDOR_PROP)
-        .or_else(|| property(VENDOR_PROP))
-        .and_then(|value| normalize_day(&value));
-    let boot = vbmeta::boot_image_patchlevel_date()
-        .ok()
-        .or_else(|| vbmeta::build_prop_value(VENDOR_PROP).filter(|value| clean(value).is_some()))
-        .or_else(vbmeta::bootimage_date_patchlevel);
-    PatchLevels {
-        os,
-        vendor,
-        boot: boot.and_then(|value| normalize_day(&value)),
-    }
+    static TRUTH: std::sync::OnceLock<PatchLevels> = std::sync::OnceLock::new();
+    TRUTH
+        .get_or_init(|| {
+            let os = vbmeta::build_prop_value(OS_PROP)
+                .or_else(|| property(OS_PROP))
+                .and_then(|value| normalize_os(&value));
+            let vendor = vbmeta::build_prop_value(VENDOR_PROP)
+                .or_else(|| property(VENDOR_PROP))
+                .and_then(|value| normalize_day(&value));
+            let boot = vbmeta::boot_image_patchlevel_date()
+                .ok()
+                .or_else(|| {
+                    vbmeta::build_prop_value(VENDOR_PROP).filter(|value| clean(value).is_some())
+                })
+                .or_else(vbmeta::bootimage_date_patchlevel);
+            PatchLevels {
+                os,
+                vendor,
+                boot: boot.and_then(|value| normalize_day(&value)),
+            }
+        })
+        .clone()
 }
 /// 把最终值落进 `patch.state`。三行 + 来源，消费方只读这里。
 pub fn write_state(levels: &PatchLevels, source: PatchSource) -> std::io::Result<bool> {
