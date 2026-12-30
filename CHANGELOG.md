@@ -1,23 +1,23 @@
 # A 端模块更新日志
 
-## 1.8.4
+## 1.8.5
 
 ### 中文
 
-- 支持导入由证明密钥保护的远程包装密钥。
-- 修正高通平台 SOTER 未经过生物认证时仍返回签名的问题，按系统行为返回错误。
-- 修正无效操作句柄等错误回复的格式，与系统行为保持一致。
+- 内置 zygote 注入，不再依赖 Zygisk 环境。
+- 界面新增旧版格式，并做了一些体验优化。
+- 支持仅 PIF 日期设置，补全旧版面板的日期同步与未保存提示。
+- 支持在真机中继模式下导入本地私钥并由真机 TEE 出证，同时保留自动回退。
+- 修正切换出证模式或伪装参数后部分已有密钥无法签名的问题。
+- 同步系统构建日期与安全补丁级别，保持两者一致。
 - 同步最新 PIF 设备表与机型配置。
-- 修正证明证书补丁级别与密钥特征不一致的问题。
-- 优化远程证明模式：远端可用时优先由远端签发，不可用时自动回退本地处理，离线也能正常签名。
-- 补齐远程签发时的证书序列号与使用次数限制等证明字段。
 
 ### English
 
-- Added support for importing wrapped keys protected by a remotely attested wrapping key.
-- Fixed Qualcomm SOTER signing without biometric authentication; requests now fail with the expected error instead of returning a signature.
-- Aligned invalid-operation-handle and related error replies with system behavior.
-- Synced the latest PIF device catalog and device profiles.
-- Fixed mismatches between attestation certificate patch levels and key characteristics.
-- Improved remote attestation: remote issuance is preferred, with automatic local fallback so signing works offline.
-- Added missing attestation fields such as certificate serial and usage limits for remote issuance.
+- Built-in zygote injection without depending on Zygisk.
+- Added the legacy UI style and made some experience improvements.
+- Added date-only PIF configuration and completed date sync and unsaved-change prompts in the legacy panel.
+- Supports importing local private keys on the relay path with real-device TEE attestation and automatic fallback.
+- Fixed some existing keys failing to sign after switching attestation modes or spoof settings.
+- Synced system build dates with security patch levels.
+- Synced the latest PIF device catalog and profiles.
